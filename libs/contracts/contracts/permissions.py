@@ -1,9 +1,9 @@
 """Unified permission contracts, RFC 8785 canonical hashing, and PolicyEngine protocol.
 
 Every outside change — whether from an agent tool call or an agentless workflow
-step — is represented as an ``ActionProposal`` and, once prepared by the
-Control-Plane Action Broker, hashed as a ``FrozenActionEnvelope`` before
-approval or dispatch.
+step — is represented as an ``ActionProposal`` (naming a binding, never an
+account) and, once prepared by the Control-Plane Action Broker, hashed as a
+``FrozenActionEnvelope`` before approval or dispatch.
 
 This module lives in ``libs/contracts`` so ``libs/db`` and ``apps/core`` share
 one canonical representation of action classes, structured targets, grant limits,
@@ -40,6 +40,7 @@ from contracts.definitions import _INVALID_CHARACTER, Slug, ToolRef
 from contracts.text import is_visible
 from contracts.tools import parse_json
 from contracts.uids import (
+    AgentId,
     BindingId,
     CredentialId,
     OutsideAccountId,
@@ -64,6 +65,7 @@ MAX_IDEMPOTENCY_KEY_LENGTH: Final[int] = 256
 MAX_STEP_KEY_LENGTH: Final[int] = 256
 MAX_RATIONALE_LENGTH: Final[int] = 512
 MAX_DISCLOSURE_NOTE_LENGTH: Final[int] = 1024
+MAX_POLICY_REASON_LENGTH: Final[int] = 256
 MAX_SUGGESTED_TARGETS: Final[int] = 64
 MAX_ARGUMENTS_DEPTH: Final[int] = 64
 MAX_ARGUMENTS_NODES: Final[int] = 4096
@@ -71,9 +73,10 @@ MAX_ARGUMENTS_BYTES: Final[int] = 262_144
 _JCS_MAX_DEPTH: Final[int] = MAX_ARGUMENTS_DEPTH + 4
 _JCS_MAX_NODES: Final[int] = MAX_ARGUMENTS_NODES + 128
 _JCS_MAX_BYTES: Final[int] = MAX_ARGUMENTS_BYTES + 81_920
+MAX_JCS_RAW_BYTES: Final[int] = _JCS_MAX_BYTES * 6
 MAX_LIMIT_INT: Final[int] = 2**31 - 1
-MIN_JSON_INT: Final[int] = -(2**63)
-MAX_JSON_INT: Final[int] = 2**63 - 1
+MIN_JSON_INT: Final[int] = -(2**53 - 1)
+MAX_JSON_INT: Final[int] = 2**53 - 1
 _JCS_FIXED_FLOAT_LIMIT: Final[int] = 10**21
 
 _RUN_ID_RE = re.compile(id_pattern("run"))
@@ -228,6 +231,18 @@ def _validate_visible_text(
     return normalized
 
 
+def _validate_optional_visible_text(
+    value: str | None, *, max_length: int, allow_leading_trailing_space: bool = False
+) -> str | None:
+    if value is None:
+        return None
+    return _validate_visible_text(
+        value,
+        max_length=max_length,
+        allow_leading_trailing_space=allow_leading_trailing_space,
+    )
+
+
 def _validate_target_identifier(
     value: str, *, max_length: int, forbid_slash: bool
 ) -> str:
@@ -248,14 +263,16 @@ def _validate_target_identifier(
 
 
 class _JsonBudget:
-    __slots__ = ("max_bytes", "max_nodes", "nodes", "text_bytes")
+    __slots__ = ("label", "max_bytes", "max_nodes", "nodes", "text_bytes")
 
     def __init__(
         self,
         *,
+        label: str = "value",
         max_nodes: int = MAX_ARGUMENTS_NODES,
         max_bytes: int = MAX_ARGUMENTS_BYTES,
     ) -> None:
+        self.label = label
         self.max_nodes = max_nodes
         self.max_bytes = max_bytes
         self.nodes = 0
@@ -264,53 +281,112 @@ class _JsonBudget:
     def consume_node(self) -> None:
         self.nodes += 1
         if self.nodes > self.max_nodes:
-            raise ValueError(f"arguments exceed {self.max_nodes} nodes")
+            raise ValueError(f"{self.label} exceed {self.max_nodes} nodes")
 
     def consume_text(self, text: str) -> None:
-        self.text_bytes += len(text.encode())
+        if self.text_bytes + len(text) > self.max_bytes:
+            raise ValueError(f"{self.label} exceed {self.max_bytes} bytes")
+        try:
+            byte_len = len(text) if text.isascii() else len(text.encode())
+        except UnicodeEncodeError:
+            raise ValueError(
+                f"{self.label} must not contain lone surrogate characters"
+            ) from None
+        self.text_bytes += byte_len
         if self.text_bytes > self.max_bytes:
-            raise ValueError(f"arguments exceed {self.max_bytes} bytes")
+            raise ValueError(f"{self.label} exceed {self.max_bytes} bytes")
 
 
-def _validate_and_freeze_json(value: object, *, depth: int, budget: _JsonBudget) -> Any:
-    if depth > MAX_ARGUMENTS_DEPTH:
-        raise ValueError(f"arguments nested deeper than {MAX_ARGUMENTS_DEPTH} levels")
+def _validate_json_string(value: str, *, budget: _JsonBudget, kind: str) -> str:
+    budget.consume_text(value)
+    if _INVALID_CHARACTER.search(value) is not None:
+        raise ValueError(f"{kind} must not contain NUL or lone surrogate characters")
+    return value
+
+
+def _walk_json_value(
+    value: object,
+    *,
+    depth: int,
+    max_depth: int,
+    budget: _JsonBudget,
+    freeze: bool,
+    promote_jcs_floats: bool,
+) -> Any:
+    """Validate and optionally deep-freeze a JSON value tree.
+
+    Strings and keys are preserved verbatim without Unicode normalization,
+    matching RFC 8785 §3.2.2.2 so outbound payloads retain exact wire fidelity.
+    """
+    if depth > max_depth:
+        raise ValueError(f"{budget.label} nested deeper than {max_depth} levels")
     budget.consume_node()
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
-        if value < MIN_JSON_INT or value > MAX_JSON_INT:
-            raise ValueError("arguments contain an integer outside signed 64-bit range")
-        return value
+        if MIN_JSON_INT <= value <= MAX_JSON_INT:
+            return value
+        if (
+            promote_jcs_floats
+            and -_JCS_FIXED_FLOAT_LIMIT < value < _JCS_FIXED_FLOAT_LIMIT
+        ):
+            as_float = float(value)
+            if math.isfinite(as_float) and int(Decimal(repr(as_float))) == value:
+                return as_float
+        raise ValueError(
+            f"{budget.label} contain an integer outside IEEE-754 safe integer range"
+        )
     if isinstance(value, float):
         if not math.isfinite(value):
-            raise ValueError("arguments must not contain non-finite numbers")
+            raise ValueError(f"{budget.label} must not contain non-finite numbers")
         return value
     if isinstance(value, str):
-        if _INVALID_CHARACTER.search(value) is not None:
-            raise ValueError(
-                "arguments must not contain NUL or lone surrogate characters"
-            )
-        budget.consume_text(value)
-        return value
+        return _validate_json_string(value, budget=budget, kind=budget.label)
     if isinstance(value, Mapping):
-        frozen: dict[str, Any] = {}
+        result: dict[str, Any] = {}
         for k, v in value.items():
-            if not isinstance(k, str) or _INVALID_CHARACTER.search(k) is not None:
-                raise ValueError("argument keys must be valid strings")
-            budget.consume_text(k)
-            frozen[k] = _validate_and_freeze_json(v, depth=depth + 1, budget=budget)
-        return MappingProxyType(frozen)
-    if isinstance(value, (list, tuple)):
-        return tuple(
-            _validate_and_freeze_json(item, depth=depth + 1, budget=budget)
+            if not isinstance(k, str):
+                # Pydantic v2 wraps ValueError (not TypeError) into ValidationError.
+                raise ValueError(  # noqa: TRY004
+                    f"{budget.label} keys must be valid strings"
+                )
+            _validate_json_string(k, budget=budget, kind=f"{budget.label} keys")
+            result[k] = _walk_json_value(
+                v,
+                depth=depth + 1,
+                max_depth=max_depth,
+                budget=budget,
+                freeze=freeze,
+                promote_jcs_floats=promote_jcs_floats,
+            )
+        return MappingProxyType(result) if freeze else result
+    if isinstance(value, list) or (freeze and isinstance(value, tuple)):
+        items = [
+            _walk_json_value(
+                item,
+                depth=depth + 1,
+                max_depth=max_depth,
+                budget=budget,
+                freeze=freeze,
+                promote_jcs_floats=promote_jcs_floats,
+            )
             for item in value
-        )
-    raise ValueError("arguments contain a non-JSON value")
+        ]
+        return tuple(items) if freeze else items
+    raise ValueError(f"{budget.label} contain a non-JSON value")
 
 
-def _freeze_json_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
-    return _validate_and_freeze_json(value, depth=0, budget=_JsonBudget())
+def _freeze_json_mapping(
+    value: Mapping[str, Any], *, label: str = "arguments"
+) -> Mapping[str, Any]:
+    return _walk_json_value(
+        value,
+        depth=0,
+        max_depth=MAX_ARGUMENTS_DEPTH,
+        budget=_JsonBudget(label=label),
+        freeze=True,
+        promote_jcs_floats=False,
+    )
 
 
 def _thaw_json_value(value: object) -> Any:
@@ -324,62 +400,36 @@ def _thaw_json_value(value: object) -> Any:
 # RFC 8785 (JCS) canonical JSON serialization & parsing
 
 
-def _normalize_jcs_parsed(
-    value: object, *, depth: int, budget: _JsonBudget
-) -> JsonValue:
-    """Validate a decoded JCS JSON tree and restore exact whole-number floats in (-1e21, 1e21)."""
-    if depth > _JCS_MAX_DEPTH:
-        raise ValueError("nested too deeply")
-    budget.consume_node()
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        if MIN_JSON_INT <= value <= MAX_JSON_INT:
-            return value
-        if -_JCS_FIXED_FLOAT_LIMIT < value < _JCS_FIXED_FLOAT_LIMIT:
-            as_float = float(value)
-            if math.isfinite(as_float) and int(Decimal(repr(as_float))) == value:
-                return as_float
-        raise ValueError("integer out of range")
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("non-finite float")
-        return value
-    if isinstance(value, str):
-        if _INVALID_CHARACTER.search(value) is not None:
-            raise ValueError("invalid character")
-        budget.consume_text(value)
-        return value
-    if isinstance(value, dict):
-        result: dict[str, JsonValue] = {}
-        for k, v in value.items():
-            if not isinstance(k, str) or _INVALID_CHARACTER.search(k) is not None:
-                raise ValueError("invalid key")
-            budget.consume_text(k)
-            result[k] = _normalize_jcs_parsed(v, depth=depth + 1, budget=budget)
-        return result
-    if isinstance(value, list):
-        return [
-            _normalize_jcs_parsed(item, depth=depth + 1, budget=budget)
-            for item in value
-        ]
-    raise ValueError("unsupported value")
-
-
 def parse_jcs_json(content: bytes | str) -> JsonValue:
     """Parse JSON strictly for JCS, rejecting duplicate keys, non-finite numbers, and invalid characters."""
-    try:
-        text = content.decode("utf-8") if isinstance(content, bytes) else content
-    except UnicodeDecodeError:
-        raise ValueError("not valid JSON") from None
+    if isinstance(content, bytes):
+        if len(content) > MAX_JCS_RAW_BYTES:
+            raise ValueError("not valid JSON")
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("not valid JSON") from None
+    else:
+        if len(content) > MAX_JCS_RAW_BYTES:
+            raise ValueError("not valid JSON")
+        if _INVALID_CHARACTER.search(content) is not None:
+            raise ValueError("not valid JSON")
+        if not content.isascii() and len(content.encode("utf-8")) > MAX_JCS_RAW_BYTES:
+            raise ValueError("not valid JSON")
+        text = content
     if _INVALID_CHARACTER.search(text) is not None:
         raise ValueError("not valid JSON")
     parsed: JsonValue = parse_json(text)
     try:
-        return _normalize_jcs_parsed(
+        return _walk_json_value(
             parsed,
             depth=0,
-            budget=_JsonBudget(max_nodes=_JCS_MAX_NODES, max_bytes=_JCS_MAX_BYTES),
+            max_depth=_JCS_MAX_DEPTH,
+            budget=_JsonBudget(
+                label="value", max_nodes=_JCS_MAX_NODES, max_bytes=_JCS_MAX_BYTES
+            ),
+            freeze=False,
+            promote_jcs_floats=True,
         )
     except ValueError:
         raise ValueError("not valid JSON") from None
@@ -426,19 +476,19 @@ def _encode_jcs(
         return
     if isinstance(value, int):
         if value < MIN_JSON_INT or value > MAX_JSON_INT:
-            raise ValueError("integer outside signed 64-bit range for JCS")
+            raise ValueError("integer outside IEEE-754 safe integer range for JCS")
         chunks.append(str(value))
         return
     if isinstance(value, float):
         chunks.append(_format_jcs_float(value))
         return
     if isinstance(value, str):
-        if _INVALID_CHARACTER.search(value) is not None:
-            raise ValueError("string contains NUL or lone surrogate")
-        budget.consume_text(value)
+        _validate_json_string(value, budget=budget, kind="string")
         chunks.append(json.dumps(value, ensure_ascii=False))
         return
     if isinstance(value, (list, tuple)):
+        if budget.nodes + len(value) > budget.max_nodes:
+            raise ValueError(f"{budget.label} exceed {budget.max_nodes} nodes")
         chunks.append("[")
         for idx, item in enumerate(value):
             if idx:
@@ -447,13 +497,13 @@ def _encode_jcs(
         chunks.append("]")
         return
     if isinstance(value, Mapping):
+        if budget.nodes + len(value) > budget.max_nodes:
+            raise ValueError(f"{budget.label} exceed {budget.max_nodes} nodes")
         entries: list[tuple[bytes, str, object]] = []
         for k, v in value.items():
             if not isinstance(k, str):
                 raise TypeError("object keys must be strings")
-            if _INVALID_CHARACTER.search(k) is not None:
-                raise ValueError("object key contains NUL or lone surrogate")
-            budget.consume_text(k)
+            _validate_json_string(k, budget=budget, kind="object key")
             entries.append((k.encode("utf-16-be"), k, v))
         entries.sort(key=lambda entry: entry[0])
         chunks.append("{")
@@ -471,16 +521,20 @@ def _encode_jcs(
 def canonical_jcs(value: object) -> str:
     """Serialize a JSON-compatible value per RFC 8785 (JSON Canonicalization Scheme).
 
-    Object keys are ordered by UTF-16 code units, numbers follow ECMAScript
-    serialization (``-0.0`` becomes ``0``), integers are bounded to signed
-    64-bit range, and invalid values or non-JSON types raise ``ValueError`` or
-    ``TypeError`` without echoing input.
+    Object keys are ordered by UTF-16 code units, strings are preserved verbatim
+    without Unicode normalization (RFC 8785 §3.2.2.2), numbers follow ECMAScript
+    binary64 serialization (``-0.0`` becomes ``0``), integers are bounded to the
+    IEEE-754 safe integer range ``[-(2**53 - 1), 2**53 - 1]`` (larger 64-bit IDs
+    must be passed as strings), and invalid values or non-JSON types raise
+    ``ValueError`` or ``TypeError`` without echoing input.
     """
     chunks: list[str] = []
     _encode_jcs(
         value,
         depth=0,
-        budget=_JsonBudget(max_nodes=_JCS_MAX_NODES, max_bytes=_JCS_MAX_BYTES),
+        budget=_JsonBudget(
+            label="value", max_nodes=_JCS_MAX_NODES, max_bytes=_JCS_MAX_BYTES
+        ),
         chunks=chunks,
     )
     return "".join(chunks)
@@ -522,9 +576,7 @@ class TargetRef(BaseModel):
     @field_validator("display_label")
     @classmethod
     def _check_display_label(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return _validate_visible_text(
+        return _validate_optional_visible_text(
             value,
             max_length=MAX_DISPLAY_LABEL_LENGTH,
             allow_leading_trailing_space=True,
@@ -648,9 +700,7 @@ class SuggestedGrantHint(BaseModel):
     @field_validator("rationale")
     @classmethod
     def _check_rationale(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return _validate_visible_text(
+        return _validate_optional_visible_text(
             value, max_length=MAX_RATIONALE_LENGTH, allow_leading_trailing_space=True
         )
 
@@ -668,11 +718,14 @@ class SuggestedGrantHint(BaseModel):
 class ActionProposal(BaseModel):
     """Normalized outside-action proposal submitted to the Control-Plane Action Broker.
 
+    Names ``binding_id`` and never ``account_id`` (ADR 015: callers never pick
+    an account directly, and ``platform_worker`` cannot read binding accounts).
     Deliberately carries neither a caller-supplied ``tainted`` flag nor
     caller-supplied ``subject_ids``; taint is read exclusively from Postgres
     ``runs.tainted_at`` and subject keys are derived server-side. ``arguments``
-    is deeply frozen and omitted from ``repr`` so outbound payloads are neither
-    mutated after validation nor echoed into logs.
+    is deeply frozen, preserved verbatim without Unicode normalization, and
+    omitted from ``repr`` so outbound payloads are neither mutated after
+    validation nor echoed into logs.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -680,20 +733,20 @@ class ActionProposal(BaseModel):
     project_id: ProjectId
     run_id: RunId
     binding_id: BindingId
-    account_id: OutsideAccountId
     caller_kind: CallerKind
     action_class: ActionClass
     tool_ref: ToolRef
     target: TargetRef
     arguments: Mapping[str, Any] = Field(repr=False)
     idempotency_key: str
+    agent_id: AgentId | None = None
     step_key: str | None = None
     suggested_grant: SuggestedGrantHint | None = None
 
     @field_validator("arguments", mode="after")
     @classmethod
     def _check_arguments(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
-        return _freeze_json_mapping(value)
+        return _freeze_json_mapping(value, label="arguments")
 
     @field_serializer("arguments")
     def _serialize_arguments(self, value: Mapping[str, Any]) -> dict[str, Any]:
@@ -707,25 +760,34 @@ class ActionProposal(BaseModel):
     @field_validator("step_key")
     @classmethod
     def _check_step_key(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return _validate_visible_text(value, max_length=MAX_STEP_KEY_LENGTH)
+        return _validate_optional_visible_text(value, max_length=MAX_STEP_KEY_LENGTH)
+
+    @model_validator(mode="after")
+    def _check_caller_agent(self) -> Self:
+        if self.caller_kind == CallerKind.workflow_step and self.agent_id is not None:
+            raise ValueError("workflow_step proposals must not set agent_id")
+        return self
 
 
 class FrozenActionEnvelope(BaseModel):
     """Deeply immutable outbound action payload frozen and hashed before approval/dispatch.
 
-    ``arguments`` is deeply frozen into ``MappingProxyType``/``tuple`` on
-    construction and omitted from ``repr`` to prevent post-hash mutation and
+    Binds ``run_id`` and ``caller_kind`` alongside broker-resolved ``account_id``,
+    ``credential_id``, ``tool_fingerprint``, and ``disclosure_note`` so a one-time
+    approval digest cannot match another run, caller kind, credential, or altered
+    payload. ``arguments`` is deeply frozen into ``MappingProxyType``/``tuple``
+    on construction and omitted from ``repr`` to prevent post-hash mutation and
     accidental payload logging.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
     project_id: ProjectId
+    run_id: RunId
     binding_id: BindingId
     account_id: OutsideAccountId
     credential_id: CredentialId
+    caller_kind: CallerKind
     action_class: ActionClass
     tool_ref: ToolRef
     tool_fingerprint: Sha256Hex
@@ -736,7 +798,7 @@ class FrozenActionEnvelope(BaseModel):
     @field_validator("arguments", mode="after")
     @classmethod
     def _check_arguments(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
-        return _freeze_json_mapping(value)
+        return _freeze_json_mapping(value, label="arguments")
 
     @field_serializer("arguments")
     def _serialize_arguments(self, value: Mapping[str, Any]) -> dict[str, Any]:
@@ -745,9 +807,7 @@ class FrozenActionEnvelope(BaseModel):
     @field_validator("disclosure_note")
     @classmethod
     def _check_disclosure_note(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return _validate_visible_text(
+        return _validate_optional_visible_text(
             value,
             max_length=MAX_DISCLOSURE_NOTE_LENGTH,
             allow_leading_trailing_space=True,
@@ -758,9 +818,11 @@ def canonical_action_envelope(envelope: FrozenActionEnvelope) -> str:
     """Return the RFC 8785 (JCS) canonical JSON string of a ``FrozenActionEnvelope``."""
     payload: dict[str, Any] = {
         "project_id": envelope.project_id,
+        "run_id": envelope.run_id,
         "binding_id": envelope.binding_id,
         "account_id": envelope.account_id,
         "credential_id": envelope.credential_id,
+        "caller_kind": envelope.caller_kind.value,
         "action_class": envelope.action_class.value,
         "tool_ref": envelope.tool_ref,
         "tool_fingerprint": envelope.tool_fingerprint,
@@ -789,8 +851,68 @@ def hash_action_envelope(envelope: FrozenActionEnvelope) -> str:
 # PolicyEngine protocol & fail-closed default
 
 
+class PolicyEvaluationRequest(BaseModel):
+    """Unified input to ``PolicyEngine.evaluate`` for external and local tool calls.
+
+    External outside-changing actions populate ``binding_id``, ``action_class``,
+    and ``target`` (via ``from_proposal``). Worker-side local read-only or
+    workspace tool calls omit all three while supplying ``project_id``,
+    ``run_id``, ``caller_kind``, ``tool_ref``, ``arguments``, and optional
+    ``agent_id`` (for ``agent_override`` policy compilation).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    project_id: ProjectId
+    run_id: RunId
+    caller_kind: CallerKind
+    tool_ref: ToolRef
+    arguments: Mapping[str, Any] = Field(repr=False)
+    agent_id: AgentId | None = None
+    binding_id: BindingId | None = None
+    action_class: ActionClass | None = None
+    target: TargetRef | None = None
+
+    @field_validator("arguments", mode="after")
+    @classmethod
+    def _check_arguments(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
+        return _freeze_json_mapping(value, label="arguments")
+
+    @field_serializer("arguments")
+    def _serialize_arguments(self, value: Mapping[str, Any]) -> dict[str, Any]:
+        return _thaw_json_value(value)
+
+    @model_validator(mode="after")
+    def _check_request_shape(self) -> Self:
+        if self.caller_kind == CallerKind.workflow_step and self.agent_id is not None:
+            raise ValueError("workflow_step policy requests must not set agent_id")
+        external_fields = (self.binding_id, self.action_class, self.target)
+        if any(field is not None for field in external_fields) and not all(
+            field is not None for field in external_fields
+        ):
+            raise ValueError(
+                "binding_id, action_class, and target must be set together for external actions"
+            )
+        return self
+
+    @classmethod
+    def from_proposal(cls, proposal: ActionProposal) -> Self:
+        """Build a ``PolicyEvaluationRequest`` from an external ``ActionProposal``."""
+        return cls(
+            project_id=proposal.project_id,
+            run_id=proposal.run_id,
+            caller_kind=proposal.caller_kind,
+            tool_ref=proposal.tool_ref,
+            arguments=proposal.arguments,
+            agent_id=proposal.agent_id,
+            binding_id=proposal.binding_id,
+            action_class=proposal.action_class,
+            target=proposal.target,
+        )
+
+
 class PolicyVerdict(BaseModel):
-    """Result of evaluating an ``ActionProposal`` against a ``PolicyEngine``."""
+    """Result of evaluating a ``PolicyEvaluationRequest`` against a ``PolicyEngine``."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
@@ -802,7 +924,7 @@ class PolicyVerdict(BaseModel):
     @field_validator("reason")
     @classmethod
     def _check_reason(cls, value: str) -> str:
-        return _validate_visible_text(value, max_length=256)
+        return _validate_visible_text(value, max_length=MAX_POLICY_REASON_LENGTH)
 
     @field_validator("remedy_notice", mode="after")
     @classmethod
@@ -811,7 +933,7 @@ class PolicyVerdict(BaseModel):
     ) -> Mapping[str, Any] | None:
         if value is None:
             return None
-        return _freeze_json_mapping(value)
+        return _freeze_json_mapping(value, label="remedy_notice")
 
     @field_serializer("remedy_notice")
     def _serialize_remedy_notice(
@@ -837,11 +959,11 @@ class PolicyEngine(Protocol):
 
     def evaluate(
         self,
-        proposal: ActionProposal,
+        request: PolicyEvaluationRequest,
         *,
         tainted: bool,
     ) -> PolicyVerdict:
-        """Evaluate ``proposal`` against the active policy and run taint state."""
+        """Evaluate ``request`` against the active policy and run taint state."""
         ...
 
     def validate_toml(self, toml_source: str) -> PolicyValidationResult:
@@ -854,11 +976,11 @@ class DefaultDenyPolicyEngine:
 
     def evaluate(
         self,
-        proposal: ActionProposal,
+        request: PolicyEvaluationRequest,
         *,
         tainted: bool,
     ) -> PolicyVerdict:
-        del proposal, tainted
+        del request, tainted
         return PolicyVerdict(
             decision=PolicyDecision.deny,
             reason="policy_engine_not_configured",

@@ -3,6 +3,7 @@
 import decimal
 import hashlib
 import math
+import sys
 from typing import Any, cast
 
 import pytest
@@ -14,7 +15,18 @@ from contracts.permissions import (
     MAX_ARGUMENTS_BYTES,
     MAX_ARGUMENTS_DEPTH,
     MAX_ARGUMENTS_NODES,
+    MAX_DISCLOSURE_NOTE_LENGTH,
+    MAX_DISPLAY_LABEL_LENGTH,
+    MAX_EXTERNAL_RESOURCE_ID_LENGTH,
+    MAX_IDEMPOTENCY_KEY_LENGTH,
+    MAX_JCS_RAW_BYTES,
     MAX_JSON_INT,
+    MAX_LIMIT_INT,
+    MAX_PATH_SEGMENT_LENGTH,
+    MAX_PATH_SEGMENTS,
+    MAX_POLICY_REASON_LENGTH,
+    MAX_RATIONALE_LENGTH,
+    MAX_STEP_KEY_LENGTH,
     MAX_SUGGESTED_TARGETS,
     MIN_JSON_INT,
     STRICTLY_GATED_ACTION_CLASSES,
@@ -28,6 +40,7 @@ from contracts.permissions import (
     PermissionVerdict,
     PolicyDecision,
     PolicyEngine,
+    PolicyEvaluationRequest,
     PolicyValidationResult,
     PolicyVerdict,
     SubjectKind,
@@ -45,6 +58,7 @@ from contracts.permissions import (
 
 PROJECT_ID = "project-aexample0000000000000001"
 RUN_ID = "run-aexample0000000000000001"
+AGENT_ID = "agent-aexample0000000000000001"
 BINDING_ID = "binding-aexample0000000000000001"
 ACCOUNT_ID = "acct-aexample0000000000000001"
 CREDENTIAL_ID = "cred-aexample0000000000000001"
@@ -68,8 +82,8 @@ def _sample_proposal(**overrides: Any) -> ActionProposal:
         "project_id": PROJECT_ID,
         "run_id": RUN_ID,
         "binding_id": BINDING_ID,
-        "account_id": ACCOUNT_ID,
         "caller_kind": CallerKind.agent,
+        "agent_id": AGENT_ID,
         "action_class": ActionClass.ci_rerun,
         "tool_ref": "github/rerun_check@1",
         "target": _sample_target(),
@@ -83,9 +97,11 @@ def _sample_proposal(**overrides: Any) -> ActionProposal:
 def _sample_envelope(**overrides: Any) -> FrozenActionEnvelope:
     data: dict[str, Any] = {
         "project_id": PROJECT_ID,
+        "run_id": RUN_ID,
         "binding_id": BINDING_ID,
         "account_id": ACCOUNT_ID,
         "credential_id": CREDENTIAL_ID,
+        "caller_kind": CallerKind.agent,
         "action_class": ActionClass.message_send,
         "tool_ref": "slack/post_message@1",
         "target": _sample_target(
@@ -101,9 +117,6 @@ def _sample_envelope(**overrides: Any) -> FrozenActionEnvelope:
     }
     data.update(overrides)
     return FrozenActionEnvelope(**data)
-
-
-# --- Step 1: ActionClass, CallerKind, and allowlists ---
 
 
 def test_action_class_partition_is_exhaustive_and_disjoint() -> None:
@@ -182,12 +195,9 @@ def test_action_class_caller_kind_and_permission_verdict_values() -> None:
     assert {d.value for d in PolicyDecision} == {"allow", "ask", "deny"}
 
 
-# --- Step 2: TargetRef, GrantLimits, and derive_subject_key ---
-
-
-def test_target_or_limits_valid_target_and_nfc_normalization() -> None:
+def test_target_ref_valid_and_nfc_normalization() -> None:
     nfd_id = "cafe\u0301_123"
-    nfd_label = "Re\u0301sume\u0301 PR"
+    nfd_label = " Re\u0301sume\u0301 PR "
     nfd_seg = "org_e\u0301"
     target = TargetRef(
         provider="github",
@@ -197,8 +207,49 @@ def test_target_or_limits_valid_target_and_nfc_normalization() -> None:
         path_segments=(nfd_seg, "repo_1"),
     )
     assert target.external_resource_id == "caf\u00e9_123"
-    assert target.display_label == "R\u00e9sum\u00e9 PR"
+    assert target.display_label == " R\u00e9sum\u00e9 PR "
     assert target.path_segments == ("org_\u00e9", "repo_1")
+
+    # Exact post-NFC length boundary and NFD-shrink acceptance.
+    exact = _sample_target(external_resource_id="a" * MAX_EXTERNAL_RESOURCE_ID_LENGTH)
+    assert len(exact.external_resource_id) == MAX_EXTERNAL_RESOURCE_ID_LENGTH
+
+    nfd_shrinking = "e\u0301" * MAX_EXTERNAL_RESOURCE_ID_LENGTH
+    assert len(nfd_shrinking) == MAX_EXTERNAL_RESOURCE_ID_LENGTH * 2
+    shrunk = _sample_target(external_resource_id=nfd_shrinking)
+    assert shrunk.external_resource_id == "\u00e9" * MAX_EXTERNAL_RESOURCE_ID_LENGTH
+
+    with pytest.raises(ValidationError):
+        _sample_target(external_resource_id="a" * (MAX_EXTERNAL_RESOURCE_ID_LENGTH + 1))
+    with pytest.raises(ValidationError):
+        _sample_target(
+            external_resource_id="a" * (MAX_EXTERNAL_RESOURCE_ID_LENGTH * 4 + 1)
+        )
+
+    # Display label and path segment boundaries.
+    assert (
+        len(
+            _sample_target(display_label="x" * MAX_DISPLAY_LABEL_LENGTH).display_label
+            or ""
+        )
+        == MAX_DISPLAY_LABEL_LENGTH
+    )
+    with pytest.raises(ValidationError):
+        _sample_target(display_label="x" * (MAX_DISPLAY_LABEL_LENGTH + 1))
+
+    max_segs = tuple(f"s{i}" for i in range(MAX_PATH_SEGMENTS))
+    assert (
+        len(_sample_target(path_segments=max_segs).path_segments or ())
+        == MAX_PATH_SEGMENTS
+    )
+    with pytest.raises(ValidationError):
+        _sample_target(path_segments=(*max_segs, "overflow"))
+
+    assert _sample_target(
+        path_segments=("x" * MAX_PATH_SEGMENT_LENGTH,)
+    ).path_segments == ("x" * MAX_PATH_SEGMENT_LENGTH,)
+    with pytest.raises(ValidationError):
+        _sample_target(path_segments=("x" * (MAX_PATH_SEGMENT_LENGTH + 1),))
 
 
 @pytest.mark.parametrize(
@@ -240,7 +291,7 @@ def test_target_or_limits_valid_target_and_nfc_normalization() -> None:
         "repo\ud800id",
     ],
 )
-def test_target_or_limits_rejects_target_injection_in_external_resource_id(
+def test_target_ref_rejects_injection_in_external_resource_id(
     bad_id: str,
 ) -> None:
     with pytest.raises(ValidationError):
@@ -267,7 +318,7 @@ def test_target_or_limits_rejects_target_injection_in_external_resource_id(
         ("org", " padded"),
     ],
 )
-def test_target_or_limits_rejects_bad_path_segments(
+def test_target_ref_rejects_bad_path_segments(
     bad_segments: tuple[str, ...],
 ) -> None:
     with pytest.raises(ValidationError):
@@ -286,21 +337,21 @@ def test_target_or_limits_rejects_bad_path_segments(
         "invis\u200bname",
     ],
 )
-def test_target_or_limits_rejects_invisible_or_blank_display_label(
+def test_target_ref_rejects_invisible_or_blank_display_label(
     bad_label: str,
 ) -> None:
     with pytest.raises(ValidationError):
         _sample_target(display_label=bad_label)
 
 
-def test_target_or_limits_rejects_registered_id_as_provider_or_resource_kind() -> None:
+def test_target_ref_rejects_registered_id_as_provider_or_resource_kind() -> None:
     with pytest.raises(ValidationError):
         _sample_target(provider=PROJECT_ID)
     with pytest.raises(ValidationError):
         _sample_target(resource_kind=ACCOUNT_ID)
 
 
-def test_target_or_limits_grant_limits_valid_and_invalid_pairs() -> None:
+def test_grant_limits_valid_and_invalid_pairs() -> None:
     assert GrantLimits() == GrantLimits(
         per_subject_max=None,
         per_subject_kind=None,
@@ -309,13 +360,13 @@ def test_target_or_limits_grant_limits_valid_and_invalid_pairs() -> None:
         total_max=None,
     )
     limits = GrantLimits(
-        per_subject_max=3,
+        per_subject_max=MAX_LIMIT_INT,
         per_subject_kind=SubjectKind.check,
-        per_window_max=10,
-        window_seconds=3600,
-        total_max=50,
+        per_window_max=MAX_LIMIT_INT,
+        window_seconds=MAX_LIMIT_INT,
+        total_max=MAX_LIMIT_INT,
     )
-    assert limits.per_subject_max == 3
+    assert limits.per_subject_max == MAX_LIMIT_INT
     assert limits.per_subject_kind == SubjectKind.check
 
     # String literal accepted for per_subject_kind.
@@ -333,25 +384,30 @@ def test_target_or_limits_grant_limits_valid_and_invalid_pairs() -> None:
     with pytest.raises(ValidationError):
         GrantLimits(window_seconds=3600)
 
-    # Positive integer bounds; booleans and strings rejected.
+    # Positive integer bounds; booleans, strings, and values > MAX_LIMIT_INT rejected.
     for kwargs in (
         {"per_subject_max": 0, "per_subject_kind": "check"},
         {"per_subject_max": -1, "per_subject_kind": "check"},
         {"per_subject_max": True, "per_subject_kind": "check"},
         {"per_subject_max": "3", "per_subject_kind": "check"},
+        {"per_subject_max": MAX_LIMIT_INT + 1, "per_subject_kind": "check"},
         {"per_window_max": 0, "window_seconds": 60},
+        {"per_window_max": -1, "window_seconds": 60},
+        {"per_window_max": True, "window_seconds": 60},
+        {"per_window_max": MAX_LIMIT_INT + 1, "window_seconds": 60},
         {"per_window_max": 5, "window_seconds": 0},
+        {"per_window_max": 5, "window_seconds": -1},
+        {"per_window_max": 5, "window_seconds": "60"},
+        {"per_window_max": 5, "window_seconds": MAX_LIMIT_INT + 1},
         {"total_max": 0},
         {"total_max": False},
-        {"total_max": 2**31},
+        {"total_max": MAX_LIMIT_INT + 1},
     ):
         with pytest.raises(ValidationError):
             GrantLimits(**kwargs)  # type: ignore[arg-type]
 
 
-def test_target_or_limits_derive_subject_key_is_deterministic_and_label_independent() -> (
-    None
-):
+def test_derive_subject_key_is_deterministic_and_label_independent() -> None:
     t1 = _sample_target(display_label="Old Repo Name")
     t2 = _sample_target(display_label="Renamed Repo Name")
     t3 = _sample_target(display_label=None)
@@ -415,7 +471,7 @@ def test_target_or_limits_derive_subject_key_is_deterministic_and_label_independ
     assert kr.startswith("run:")
 
 
-def test_target_or_limits_derive_subject_key_fails_closed() -> None:
+def test_derive_subject_key_fails_closed() -> None:
     target = _sample_target()
     with pytest.raises(ValueError, match="unknown subject kind"):
         derive_subject_key("workspace", target, {})
@@ -435,9 +491,6 @@ def test_target_or_limits_derive_subject_key_fails_closed() -> None:
         derive_subject_key(SubjectKind.issue, target, {"issue_id": "bad\u202eid"})
 
 
-# --- Step 3 & 4: Proposal, Envelope, JCS Hashing, PolicyEngine ---
-
-
 def test_suggested_grant_hint_enforces_grantable_and_taint_invariants() -> None:
     hint = SuggestedGrantHint(
         action_class=ActionClass.ci_rerun,
@@ -448,6 +501,43 @@ def test_suggested_grant_hint_enforces_grantable_and_taint_invariants() -> None:
         rationale="Retry flaky CI checks up to 3 times.",
     )
     assert hint.allow_when_tainted is True
+    assert (
+        len(
+            SuggestedGrantHint(
+                action_class=ActionClass.ci_rerun,
+                tool_ref="github/rerun_check@1",
+                targets=(_sample_target(),),
+                rationale="r" * MAX_RATIONALE_LENGTH,
+            ).rationale
+            or ""
+        )
+        == MAX_RATIONALE_LENGTH
+    )
+
+    # StrictBool rejects integer coercion on allow_when_tainted.
+    with pytest.raises(ValidationError):
+        SuggestedGrantHint(
+            action_class=ActionClass.ci_rerun,
+            tool_ref="github/rerun_check@1",
+            targets=(_sample_target(),),
+            allow_when_tainted=cast(Any, 1),
+        )
+
+    # Invalid rationale values rejected.
+    for bad_rationale in (
+        "",
+        "   ",
+        "bad\x00rationale",
+        "bad\nrationale",
+        "r" * (MAX_RATIONALE_LENGTH + 1),
+    ):
+        with pytest.raises(ValidationError):
+            SuggestedGrantHint(
+                action_class=ActionClass.ci_rerun,
+                tool_ref="github/rerun_check@1",
+                targets=(_sample_target(),),
+                rationale=bad_rationale,
+            )
 
     # Strictly gated classes are forbidden.
     for gated in STRICTLY_GATED_ACTION_CLASSES:
@@ -488,14 +578,32 @@ def test_suggested_grant_hint_enforces_grantable_and_taint_invariants() -> None:
         )
 
 
-def test_action_proposal_rejects_caller_tainted_subject_ids_and_bad_fields() -> None:
+def test_action_proposal_rejects_account_id_tainted_subject_ids_and_bad_fields() -> (
+    None
+):
     original_args: dict[str, Any] = {
         "check_run_id": 42,
         "nested": {"list": ["a", "b"]},
     }
-    proposal = _sample_proposal(arguments=original_args, step_key="ci.rerun")
+    hint = SuggestedGrantHint(
+        action_class=ActionClass.ci_rerun,
+        tool_ref="github/rerun_check@1",
+        targets=(_sample_target(),),
+    )
+    proposal = _sample_proposal(
+        arguments=original_args, step_key="ci.rerun", suggested_grant=hint
+    )
     assert proposal.caller_kind == CallerKind.agent
+    assert proposal.agent_id == AGENT_ID
     assert proposal.step_key == "ci.rerun"
+    assert proposal.suggested_grant == hint
+
+    # Workflow-step proposals omit agent_id and forbid setting one.
+    wf_proposal = _sample_proposal(caller_kind=CallerKind.workflow_step, agent_id=None)
+    assert wf_proposal.caller_kind == CallerKind.workflow_step
+    assert wf_proposal.agent_id is None
+    with pytest.raises(ValidationError):
+        _sample_proposal(caller_kind=CallerKind.workflow_step, agent_id=AGENT_ID)
 
     # Arguments are deeply frozen and isolated from caller mutation.
     original_args["check_run_id"] = 999
@@ -510,36 +618,57 @@ def test_action_proposal_rejects_caller_tainted_subject_ids_and_bad_fields() -> 
     dumped = proposal.model_dump(mode="json")
     assert dumped["arguments"] == {"check_run_id": 42, "nested": {"list": ["a", "b"]}}
 
-    # Caller must never pass a tainted flag or subject_ids.
+    # Caller must never pass account_id, tainted flag, or subject_ids.
+    with pytest.raises(ValidationError):
+        _sample_proposal(account_id=ACCOUNT_ID)
     with pytest.raises(ValidationError):
         _sample_proposal(tainted=False)
     with pytest.raises(ValidationError):
         _sample_proposal(subject_ids={"check_id": "spoofed"})
 
-    # Invalid step_key rejected.
+    # idempotency_key and step_key boundaries and invalid inputs.
+    assert (
+        len(
+            _sample_proposal(
+                idempotency_key="k" * MAX_IDEMPOTENCY_KEY_LENGTH
+            ).idempotency_key
+        )
+        == MAX_IDEMPOTENCY_KEY_LENGTH
+    )
+    with pytest.raises(ValidationError):
+        _sample_proposal(idempotency_key="k" * (MAX_IDEMPOTENCY_KEY_LENGTH + 1))
+    assert (
+        len(_sample_proposal(step_key="s" * MAX_STEP_KEY_LENGTH).step_key or "")
+        == MAX_STEP_KEY_LENGTH
+    )
+    with pytest.raises(ValidationError):
+        _sample_proposal(step_key="s" * (MAX_STEP_KEY_LENGTH + 1))
     with pytest.raises(ValidationError):
         _sample_proposal(step_key="bad\x00step")
     with pytest.raises(ValidationError):
         _sample_proposal(step_key=" leading")
 
-    # Non-finite floats, NUL/surrogates, non-JSON values, out-of-range ints,
-    # excessive depth, and excessive node/byte counts rejected in arguments.
-    with pytest.raises(ValidationError):
-        _sample_proposal(arguments={"x": math.nan})
-    with pytest.raises(ValidationError):
-        _sample_proposal(arguments={"x": math.inf})
-    with pytest.raises(ValidationError):
-        _sample_proposal(arguments={"x": -math.inf})
-    with pytest.raises(ValidationError):
-        _sample_proposal(arguments={"x": "bad\x00value"})
-    with pytest.raises(ValidationError):
-        _sample_proposal(arguments={"x": "bad\ud800value"})
-    with pytest.raises(ValidationError):
-        _sample_proposal(arguments={"x": MAX_JSON_INT + 1})
-    with pytest.raises(ValidationError):
-        _sample_proposal(arguments={"x": MIN_JSON_INT - 1})
-    with pytest.raises(ValidationError):
-        _sample_proposal(arguments={"x": 10**5000})
+    # Non-finite floats, NUL/surrogates, non-JSON values, bad dict keys,
+    # out-of-range ints, excessive depth, and excessive node/byte counts rejected.
+    for bad_args in (
+        {"x": math.nan},
+        {"x": math.inf},
+        {"x": -math.inf},
+        {"x": "bad\x00value"},
+        {"x": "bad\ud800value"},
+        {"x": b"bytes"},
+        {"x": {1, 2}},
+        {"x": object()},
+        {1: "non-string-key"},
+        {"nested": {1: "non-string-key"}},
+        {"bad\x00key": 1},
+        {"bad\ud800key": 1},
+        {"x": MAX_JSON_INT + 1},
+        {"x": MIN_JSON_INT - 1},
+        {"x": 10**5000},
+    ):
+        with pytest.raises(ValidationError):
+            _sample_proposal(arguments=bad_args)
 
     deep: dict[str, Any] = {"leaf": 1}
     for _ in range(MAX_ARGUMENTS_DEPTH):
@@ -551,13 +680,12 @@ def test_action_proposal_rejects_caller_tainted_subject_ids_and_bad_fields() -> 
         _sample_proposal(arguments={"items": [0] * (MAX_ARGUMENTS_NODES + 1)})
     with pytest.raises(ValidationError):
         _sample_proposal(arguments={"blob": "x" * (MAX_ARGUMENTS_BYTES + 1)})
-
-    # Oversized raw visible text rejected before normalization.
+    # Multibyte UTF-8 strings count UTF-8 bytes, not character count.
     with pytest.raises(ValidationError):
-        _sample_target(external_resource_id="a" * 5000)
+        _sample_proposal(arguments={"blob": "\u00e9" * (MAX_ARGUMENTS_BYTES // 2 + 1)})
 
 
-def test_frozen_envelope_and_policy_verdict_validators() -> None:
+def test_frozen_envelope_and_policy_models_validators() -> None:
     raw_args: dict[str, Any] = {"text": "CI is green.", "meta": {"tags": ["ok"]}}
     env = _sample_envelope(arguments=raw_args)
     raw_args["text"] = "tampered"
@@ -572,6 +700,17 @@ def test_frozen_envelope_and_policy_verdict_validators() -> None:
         "meta": {"tags": ["ok"]},
     }
 
+    assert (
+        len(
+            _sample_envelope(
+                disclosure_note="d" * MAX_DISCLOSURE_NOTE_LENGTH
+            ).disclosure_note
+            or ""
+        )
+        == MAX_DISCLOSURE_NOTE_LENGTH
+    )
+    with pytest.raises(ValidationError):
+        _sample_envelope(disclosure_note="d" * (MAX_DISCLOSURE_NOTE_LENGTH + 1))
     with pytest.raises(ValidationError):
         _sample_envelope(arguments={"x": math.nan})
     with pytest.raises(ValidationError):
@@ -579,13 +718,87 @@ def test_frozen_envelope_and_policy_verdict_validators() -> None:
     with pytest.raises(ValidationError):
         _sample_envelope(disclosure_note="   ")
 
+    # PolicyEvaluationRequest covers both external proposals (including nested
+    # frozen tuples) and local read-only calls.
+    nested_proposal = _sample_proposal(
+        arguments={"items": ["a", "b"], "nested": {"tags": [1, 2]}}
+    )
+    ext_req = PolicyEvaluationRequest.from_proposal(nested_proposal)
+    assert ext_req.agent_id == AGENT_ID
+    assert ext_req.binding_id == BINDING_ID
+    assert ext_req.action_class == ActionClass.ci_rerun
+    assert ext_req.arguments["items"] == ("a", "b")
+    assert ext_req.arguments["nested"]["tags"] == (1, 2)
+    assert ext_req.model_dump(mode="json")["arguments"] == {
+        "items": ["a", "b"],
+        "nested": {"tags": [1, 2]},
+    }
+    assert "items" not in repr(ext_req)
+
+    local_req = PolicyEvaluationRequest(
+        project_id=PROJECT_ID,
+        run_id=RUN_ID,
+        caller_kind=CallerKind.agent,
+        agent_id=AGENT_ID,
+        tool_ref="github/read_issue@1",
+        arguments={"number": 42},
+    )
+    assert local_req.binding_id is None
+    assert local_req.action_class is None
+    assert local_req.target is None
+    assert local_req.model_dump(mode="json")["arguments"] == {"number": 42}
+
+    wf_req = PolicyEvaluationRequest(
+        project_id=PROJECT_ID,
+        run_id=RUN_ID,
+        caller_kind=CallerKind.workflow_step,
+        tool_ref="github/read_issue@1",
+        arguments={"number": 42},
+    )
+    assert wf_req.caller_kind == CallerKind.workflow_step
+    assert wf_req.agent_id is None
+
+    # Any partial subset of external fields or workflow_step + agent_id fails closed.
+    partial_cases: tuple[dict[str, Any], ...] = (
+        {"binding_id": BINDING_ID},
+        {"action_class": ActionClass.ci_rerun},
+        {"target": _sample_target()},
+        {"binding_id": BINDING_ID, "action_class": ActionClass.ci_rerun},
+        {"binding_id": BINDING_ID, "target": _sample_target()},
+        {"action_class": ActionClass.ci_rerun, "target": _sample_target()},
+    )
+    for partial_kwargs in partial_cases:
+        with pytest.raises(ValidationError):
+            PolicyEvaluationRequest(
+                project_id=PROJECT_ID,
+                run_id=RUN_ID,
+                caller_kind=CallerKind.agent,
+                tool_ref="github/read_issue@1",
+                arguments={},
+                **partial_kwargs,
+            )
+    with pytest.raises(ValidationError):
+        PolicyEvaluationRequest(
+            project_id=PROJECT_ID,
+            run_id=RUN_ID,
+            caller_kind=CallerKind.workflow_step,
+            agent_id=AGENT_ID,
+            tool_ref="github/read_issue@1",
+            arguments={},
+        )
+
+    # PolicyVerdict deeply freezes remedy_notice and uses accurate error labels.
+    raw_notice: dict[str, Any] = {"hint": "ask_human", "steps": ["request_approval"]}
     verdict = PolicyVerdict(
         decision=PolicyDecision.deny,
-        reason="denied_by_policy",
-        remedy_notice={"hint": "ask_human", "steps": ["request_approval"]},
+        reason="r" * MAX_POLICY_REASON_LENGTH,
+        remedy_notice=raw_notice,
     )
+    raw_notice["steps"].append("mutated")
     assert verdict.remedy_notice is not None
     assert verdict.remedy_notice["steps"] == ("request_approval",)
+    with pytest.raises(TypeError):
+        cast(Any, verdict.remedy_notice)["hint"] = "tampered"
     assert verdict.model_dump(mode="json")["remedy_notice"] == {
         "hint": "ask_human",
         "steps": ["request_approval"],
@@ -594,26 +807,56 @@ def test_frozen_envelope_and_policy_verdict_validators() -> None:
         PolicyVerdict(decision=PolicyDecision.deny, reason="bad\nreason")
     with pytest.raises(ValidationError):
         PolicyVerdict(
+            decision=PolicyDecision.deny, reason="r" * (MAX_POLICY_REASON_LENGTH + 1)
+        )
+    with pytest.raises(ValidationError):
+        PolicyVerdict(
+            decision=PolicyDecision.deny,
+            reason="ok_reason",
+            taint_downgraded=cast(Any, 1),
+        )
+    with pytest.raises(ValidationError, match="remedy_notice"):
+        PolicyVerdict(
             decision=PolicyDecision.deny,
             reason="ok_reason",
             remedy_notice={"bad": math.inf},
         )
+    with pytest.raises(ValidationError):
+        PolicyValidationResult(valid=cast(Any, 0))
 
 
-def test_canonical_jcs_rfc8785_ordering_and_number_rules() -> None:
+def test_canonical_jcs_rfc8785_ordering_escaping_and_number_rules() -> None:
     # RFC 8785 §3.2.3: keys sorted by UTF-16 code units.
     # U+1F600 encodes to UTF-16 surrogate pair 0xD83D 0xDE00, which sorts BEFORE
     # U+E000 (0xE000), even though Unicode code point 0x1F600 > 0xE000.
     obj = {"\ue000": 1, "\U0001f600": 2, "a": 3, "\r": 4}
     assert canonical_jcs(obj) == '{"\\r":4,"a":3,"\U0001f600":2,"\ue000":1}'
 
+    # RFC 8785 §3.2.2.2: control characters U+0001..U+001F use short escapes or
+    # lowercase \u00xx, and '/' is not escaped.
+    short_escapes = {
+        0x08: '"\\b"',
+        0x09: '"\\t"',
+        0x0A: '"\\n"',
+        0x0C: '"\\f"',
+        0x0D: '"\\r"',
+    }
+    for code in range(0x01, 0x20):
+        expected = short_escapes.get(code, f'"\\u{code:04x}"')
+        assert canonical_jcs(chr(code)) == expected
+    assert canonical_jcs("a/b") == '"a/b"'
+
     # Numbers: -0.0 -> 0, whole floats -> integer, fractional, negative,
-    # multi-digit scientific mantissa, and ECMAScript exponent thresholds.
+    # subnormals/extremes, and ECMAScript exponent thresholds.
     assert canonical_jcs(-0.0) == "0"
     assert canonical_jcs(1.0) == "1"
     assert canonical_jcs(1.5) == "1.5"
     assert canonical_jcs(123.45) == "123.45"
     assert canonical_jcs(-1.5) == "-1.5"
+    assert canonical_jcs(0.1 + 0.2) == "0.30000000000000004"
+    assert canonical_jcs(5e-324) == "5e-324"
+    assert canonical_jcs(sys.float_info.min) == "2.2250738585072014e-308"
+    assert canonical_jcs(sys.float_info.max) == "1.7976931348623157e+308"
     assert canonical_jcs(1e20) == "100000000000000000000"
     assert canonical_jcs(1e21) == "1e+21"
     assert canonical_jcs(-1e21) == "-1e+21"
@@ -624,6 +867,7 @@ def test_canonical_jcs_rfc8785_ordering_and_number_rules() -> None:
     assert canonical_jcs(1.25e-7) == "1.25e-7"
     assert canonical_jcs(MAX_JSON_INT) == str(MAX_JSON_INT)
     assert canonical_jcs(MIN_JSON_INT) == str(MIN_JSON_INT)
+    assert canonical_jcs(float(MAX_JSON_INT)) == str(MAX_JSON_INT)
     assert canonical_jcs(True) == "true"
     assert canonical_jcs(False) == "false"
     assert canonical_jcs(None) == "null"
@@ -640,48 +884,56 @@ def test_canonical_jcs_rfc8785_ordering_and_number_rules() -> None:
 
 
 @pytest.mark.parametrize(
-    "bad_value",
+    ("bad_value", "expected_exc"),
     [
-        math.nan,
-        math.inf,
-        -math.inf,
-        MAX_JSON_INT + 1,
-        MIN_JSON_INT - 1,
-        pytest.param(10**5000, id="huge-int"),
-        {1: "non-string-key"},
-        b"bytes",
-        {1, 2},
-        "bad\x00nul",
-        "bad\ud800surrogate",
-        {"bad\x00key": 1},
+        (math.nan, ValueError),
+        (math.inf, ValueError),
+        (-math.inf, ValueError),
+        (MAX_JSON_INT + 1, ValueError),
+        (MIN_JSON_INT - 1, ValueError),
+        pytest.param(10**5000, ValueError, id="huge-int"),
+        ({1: "non-string-key"}, TypeError),
+        (b"bytes", TypeError),
+        ({1, 2}, TypeError),
+        ("bad\x00nul", ValueError),
+        ("bad\ud800surrogate", ValueError),
+        ({"bad\x00key": 1}, ValueError),
+        ({"bad\ud800key": 1}, ValueError),
     ],
 )
-def test_canonical_jcs_rejects_invalid_values(bad_value: Any) -> None:
-    with pytest.raises((ValueError, TypeError)):
+def test_canonical_jcs_rejects_invalid_values(
+    bad_value: Any, expected_exc: type[Exception]
+) -> None:
+    with pytest.raises(expected_exc):
         canonical_jcs(bad_value)
 
 
-def test_canonical_jcs_rejects_excessive_depth_and_nodes() -> None:
+def test_canonical_jcs_rejects_excessive_depth_nodes_and_bytes() -> None:
     deep: Any = 1
     for _ in range(MAX_ARGUMENTS_DEPTH + 6):
-        deep = [deep]
+        deep = cast(Any, [deep])
     with pytest.raises(ValueError, match="nested too deeply"):
         canonical_jcs(deep)
 
-    with pytest.raises(ValueError, match="exceed"):
+    with pytest.raises(ValueError, match="value exceed"):
         canonical_jcs([0] * (MAX_ARGUMENTS_NODES + 200))
+
+    with pytest.raises(ValueError, match="value exceed"):
+        canonical_jcs("x" * (MAX_ARGUMENTS_BYTES + 100_000))
 
 
 def test_parse_jcs_json_round_trips_large_floats_and_boundary_envelopes() -> None:
-    # Exact RFC 8785 whole-number floats in (-1e21, -2**63) U [2**63, 1e21) round-trip.
-    for val in (1e20, -1e20, float(2**63)):
+    # Exact RFC 8785 whole-number floats in (-1e21, -2^53) U [2^53, 1e21) round-trip.
+    for val in (float(2**53), 1e20, -1e20, float(2**63)):
         encoded = canonical_jcs(val)
         decoded = parse_jcs_json(encoded)
         assert isinstance(decoded, float)
         assert decoded == val
         assert canonical_jcs(decoded) == encoded
 
-    # Non-representable out-of-int64 integers (e.g. 2**63 + 1, 10**5000) are rejected.
+    # Non-representable integers outside IEEE-754 safe range are rejected.
+    with pytest.raises(ValueError, match="not valid JSON"):
+        parse_jcs_json(str(2**53 + 1))
     with pytest.raises(ValueError, match="not valid JSON"):
         parse_jcs_json(str(2**63 + 1))
     with pytest.raises(ValueError, match="not valid JSON"):
@@ -699,20 +951,34 @@ def test_parse_jcs_json_round_trips_large_floats_and_boundary_envelopes() -> Non
     assert len(hash_action_envelope(byte_env)) == 64
     assert parse_jcs_json(byte_jcs) == byte_env.model_dump(mode="json")
 
+    deep_args: dict[str, Any] = {"leaf": 1}
+    for _ in range(MAX_ARGUMENTS_DEPTH - 2):
+        deep_args = {"n": deep_args}
+    depth_env = _sample_envelope(arguments=deep_args)
+    depth_jcs = canonical_action_envelope(depth_env)
+    assert len(hash_action_envelope(depth_env)) == 64
+    assert parse_jcs_json(depth_jcs) == depth_env.model_dump(mode="json")
+
     float_env = _sample_envelope(arguments={"n": 1e20})
     float_jcs = canonical_action_envelope(float_env)
     reparsed = FrozenActionEnvelope.model_validate(parse_jcs_json(float_jcs))
     assert hash_action_envelope(reparsed) == hash_action_envelope(float_env)
 
 
-def test_parse_jcs_json_rejects_duplicate_keys_escapes_and_non_finite_constants() -> (
-    None
-):
+def test_parse_jcs_json_rejects_bad_inputs_and_enforces_budgets() -> None:
     assert parse_jcs_json('{"b": 1, "a": 2}') == {"b": 1, "a": 2}
     assert parse_jcs_json(b'{"ok": "\xf0\x9f\x98\x80"}') == {"ok": "\U0001f600"}
     assert parse_jcs_json('{"emoji": "\\ud83d\\ude00"}') == {"emoji": "\U0001f600"}
+    assert parse_jcs_json('"hello"') == "hello"
+    assert parse_jcs_json("true") is True
+    assert parse_jcs_json("null") is None
+    assert parse_jcs_json("42") == 42
 
     for bad in (
+        "",
+        b"",
+        "   ",
+        '{"a": 1} extra',
         '{"a": 1, "a": 2}',
         '{"a": NaN}',
         '{"a": Infinity}',
@@ -720,11 +986,37 @@ def test_parse_jcs_json_rejects_duplicate_keys_escapes_and_non_finite_constants(
         '{"a": 1e999}',
         '{"a": "\\u0000"}',
         '{"a": "\\ud800"}',
+        '"\ud800"',
+        '"\u00e9\ud800"',
+        '"\\ude00\\ud83d"',
+        '"\\ud83d\\u0041"',
         '{"\\u0000": 1}',
+        str(-(2**53 + 1)),
+        str(10**21),
+        str(-(10**21)),
         b"\xff\xfe",
+        " " * (MAX_JCS_RAW_BYTES + 1) + "{}",
+        b" " * (MAX_JCS_RAW_BYTES + 1) + b"{}",
+        "[" * (MAX_ARGUMENTS_DEPTH + 6) + "1" + "]" * (MAX_ARGUMENTS_DEPTH + 6),
+        "[" + ",".join(["0"] * (MAX_ARGUMENTS_NODES + 200)) + "]",
+        '"' + ("x" * (MAX_ARGUMENTS_BYTES + 100_000)) + '"',
     ):
         with pytest.raises(ValueError, match="not valid JSON"):
             parse_jcs_json(bad)
+
+
+def test_parse_jcs_json_rejects_multibyte_raw_limit_before_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fail_if_called(_: object) -> Any:
+        raise AssertionError("parse_json should not be called")
+
+    monkeypatch.setattr("contracts.permissions.parse_json", _fail_if_called)
+    oversized_utf8 = '"' + ("\u00e9" * (MAX_JCS_RAW_BYTES // 2 + 1)) + '"'
+    assert len(oversized_utf8) <= MAX_JCS_RAW_BYTES
+    assert len(oversized_utf8.encode("utf-8")) > MAX_JCS_RAW_BYTES
+    with pytest.raises(ValueError, match="not valid JSON"):
+        parse_jcs_json(oversized_utf8)
 
 
 def test_hash_action_envelope_domain_separation_and_tamper_sensitivity() -> None:
@@ -747,9 +1039,26 @@ def test_hash_action_envelope_domain_separation_and_tamper_sensitivity() -> None
     )
     assert hash_action_envelope(reordered) == digest
 
-    # Altering any single byte of arguments, credential_id, tool_fingerprint,
-    # binding_id, account_id, project_id, action_class, tool_ref, any target
-    # subfield, or stripping disclosure_note changes the hash.
+    # Numeric equivalence (0 == 0.0 == -0.0, 1 == 1.0) vs missing/None and NFC/NFD.
+    assert hash_action_envelope(
+        _sample_envelope(arguments={"n": 0})
+    ) == hash_action_envelope(_sample_envelope(arguments={"n": 0.0}))
+    assert hash_action_envelope(
+        _sample_envelope(arguments={"n": 0})
+    ) == hash_action_envelope(_sample_envelope(arguments={"n": -0.0}))
+    assert hash_action_envelope(
+        _sample_envelope(arguments={"n": 1})
+    ) == hash_action_envelope(_sample_envelope(arguments={"n": 1.0}))
+    assert hash_action_envelope(_sample_envelope(arguments={})) != hash_action_envelope(
+        _sample_envelope(arguments={"a": None})
+    )
+    assert hash_action_envelope(
+        _sample_envelope(arguments={"text": "caf\u00e9"})
+    ) != hash_action_envelope(_sample_envelope(arguments={"text": "cafe\u0301"}))
+
+    # Altering any single byte of arguments, run_id, caller_kind, credential_id,
+    # tool_fingerprint, binding_id, account_id, project_id, action_class,
+    # tool_ref, any target subfield, or stripping disclosure_note changes hash.
     base_target = {
         "provider": "slack",
         "resource_kind": "channel",
@@ -759,6 +1068,8 @@ def test_hash_action_envelope_domain_separation_and_tamper_sensitivity() -> None
     }
     mutations: list[dict[str, Any]] = [
         {"arguments": {"text": "CI is green!", "thread_ts": "1700000000.000100"}},
+        {"run_id": "run-aexample0000000000000002"},
+        {"caller_kind": CallerKind.workflow_step},
         {"credential_id": "cred-aexample0000000000000002"},
         {"tool_fingerprint": "b" * 64},
         {"binding_id": "binding-aexample0000000000000002"},
@@ -792,15 +1103,26 @@ def test_default_deny_policy_engine_never_allows() -> None:
     assert isinstance(engine, PolicyEngine)
 
     for action_class in ActionClass:
+        req = PolicyEvaluationRequest.from_proposal(
+            _sample_proposal(action_class=action_class)
+        )
         for tainted in (False, True):
-            verdict = engine.evaluate(
-                _sample_proposal(action_class=action_class), tainted=tainted
-            )
+            verdict = engine.evaluate(req, tainted=tainted)
             assert isinstance(verdict, PolicyVerdict)
             assert verdict.decision == PolicyDecision.deny
             assert verdict.reason == "policy_engine_not_configured"
             assert verdict.taint_downgraded is False
             assert verdict.remedy_notice is None
+
+    local_req = PolicyEvaluationRequest(
+        project_id=PROJECT_ID,
+        run_id=RUN_ID,
+        caller_kind=CallerKind.agent,
+        agent_id=AGENT_ID,
+        tool_ref="github/read_issue@1",
+        arguments={"number": 1},
+    )
+    assert engine.evaluate(local_req, tainted=False).decision == PolicyDecision.deny
 
     validation = engine.validate_toml("[policy]\nversion = 1\n")
     assert isinstance(validation, PolicyValidationResult)
@@ -817,6 +1139,26 @@ def test_validation_errors_do_not_echo_rejected_inputs() -> None:
     with pytest.raises(ValidationError) as exc_info:
         _sample_proposal(idempotency_key=f"{sentinel}\x00")
     assert sentinel not in str(exc_info.value)
+
+    for bad_jcs in (
+        f"{sentinel}\x00",
+        f"{sentinel}\ud800",
+        {f"{sentinel}\ud800": 1},
+    ):
+        with pytest.raises(ValueError) as val_exc:
+            canonical_jcs(bad_jcs)
+        assert not isinstance(val_exc.value, UnicodeEncodeError)
+        assert sentinel not in str(val_exc.value)
+
+    for bad_json in (
+        f'{{"{sentinel}": NaN}}',
+        f'"{sentinel}\ud800"',
+        f'"\u00e9{sentinel}\ud800"',
+    ):
+        with pytest.raises(ValueError) as val_exc:
+            parse_jcs_json(bad_json)
+        assert not isinstance(val_exc.value, UnicodeEncodeError)
+        assert sentinel not in str(val_exc.value)
 
 
 def test_public_exports_are_available_from_contracts_package() -> None:
@@ -837,6 +1179,7 @@ def test_public_exports_are_available_from_contracts_package() -> None:
         "PermissionVerdict",
         "PolicyDecision",
         "PolicyEngine",
+        "PolicyEvaluationRequest",
         "PolicyValidationResult",
         "PolicyVerdict",
         "SubjectKind",
