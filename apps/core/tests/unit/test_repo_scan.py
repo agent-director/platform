@@ -32,6 +32,18 @@ from repo_scan import (
     tree,
 )
 
+# Far above what anything here needs, because a git can need seconds to start on a busy
+# machine. It only ends a wait that would never end.
+HANG_LIMIT_S = 60
+
+
+@pytest.fixture(autouse=True)
+def _patient_git_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The checks of git before a scan have a shorter limit of their own."""
+    # Scaled, not replaced, so that a limit of zero in the code still fails the tests.
+    monkeypatch.setattr(tree, "_PROBE_S", 6 * tree._PROBE_S)
+
+
 GIT_ENV = {
     "PATH": os.environ["PATH"],
     "HOME": "/nonexistent",
@@ -46,7 +58,8 @@ GIT_ENV = {
 
 def git(cwd: Path, *args: str, stdin: bytes = b"") -> str:
     result = subprocess.run(
-        ["git", *args],
+        # After a commit, git would start maintenance that changes the repository later.
+        ["git", "-c", "maintenance.auto=false", *args],
         cwd=cwd,
         env=GIT_ENV,
         input=stdin,
@@ -575,14 +588,15 @@ def test_other_encodings_are_read(mark: bytes, encoding: str) -> None:
     ids=lambda text: repr(text[:12]),
 )
 def test_no_content_makes_a_rule_slow(text: str) -> None:
-    started = time.monotonic()
+    # The time that this thread computes. Waiting for a processor does not count.
+    started = time.thread_time()
     names = ("a.yaml", "a.sql", "package.json", "pyproject.toml", "go.mod")
     for name in (*names, "requirements.txt"):
         rules._check_content(name, text, rules._Findings())
     for name in (".gitlab-ci.yml", "Jenkinsfile"):
         rules._check_content(name, text, rules._Findings())
     # Far above the second it takes, and far below what a quadratic rule would.
-    assert time.monotonic() - started < 20
+    assert time.thread_time() - started < 20
 
 
 def test_a_long_line_does_not_use_up_memory() -> None:
@@ -731,9 +745,10 @@ def test_git_is_stopped_at_the_deadline(tmp_path: Path) -> None:
         lines = "".join(f"040000 tree {below}\td{n}\n" for n in range(10))
         below = git(root, "mktree", stdin=lines.encode())
     bomb = git(root, "commit-tree", "-m", "x", below)
+    source = BareRepoTree(root / ".git", bomb)
     started = time.monotonic()
     with pytest.raises(TreeGap) as error:
-        list(BareRepoTree(root / ".git", bomb).entries(started + 1))
+        list(source.entries(started + 1))
     assert error.value.reason is ScanGap.TOO_SLOW
     assert time.monotonic() - started < 30
 
@@ -853,7 +868,7 @@ def test_a_large_file_ends_in_the_same_result(tmp_path: Path) -> None:
 def test_a_reader_stops_at_the_limit(tmp_path: Path) -> None:
     root = write(tmp_path / "r", {"a": "0123456789"})
     commit(root)
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + HANG_LIMIT_S
     for source in (DirectoryTree(root), BareRepoTree(root / ".git")):
         (entry,) = source.entries(deadline)
         with source.reader(deadline) as read:
@@ -1011,7 +1026,7 @@ def test_odd_names_are_read_like_any_other(tmp_path: Path, name: bytes) -> None:
     result = scan(BareRepoTree(root / ".git"))
     assert result.gaps == ()
     assert result.facts["detected_surfaces"] == ["auth", "public_ingress"]
-    (listed,) = DirectoryTree(root).entries(time.monotonic() + 10)
+    (listed,) = DirectoryTree(root).entries(time.monotonic() + HANG_LIMIT_S)
     assert os.fsencode(listed.path) == b"auth/" + name + b".yaml"
 
 
@@ -1388,7 +1403,7 @@ def test_an_index_cannot_name_a_file_outside(tmp_path: Path) -> None:
     git(root, "config", "index.skipHash", "true")
     data = data.replace(b"dd/evil/a.yaml", b"../evil/a.yaml")[:-20] + b"\0" * 20
     index.write_bytes(data)
-    listed = DirectoryTree(root).entries(time.monotonic() + 10)
+    listed = DirectoryTree(root).entries(time.monotonic() + HANG_LIMIT_S)
     assert [entry.path for entry in listed] == ["../evil/a.yaml"]
     result = scan(DirectoryTree(root))
     assert_incomplete(result, ScanGap.UNREADABLE)
@@ -1569,7 +1584,7 @@ def test_git_cannot_write_to_a_file(tmp_path: Path) -> None:
     before = {path.name for path in (root / ".git/objects").rglob("*")}
     # It would store two directories.
     with tree._Git(
-        root / ".git", "write-tree", deadline=time.monotonic() + 10
+        root / ".git", "write-tree", deadline=time.monotonic() + HANG_LIMIT_S
     ) as writing:
         assert writing.stdout.read() == b""
         assert not writing.succeeded()

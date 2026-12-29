@@ -34,6 +34,10 @@ from orchestrator.temporal_worker import (
     wait_for_schema,
 )
 
+# Only ends a wait that would never end. What is awaited takes milliseconds, but on a busy
+# machine this process can stand still for seconds.
+HANG_LIMIT_S = 60
+
 
 @pytest.mark.asyncio
 async def test_agent_and_placeholder_workflows() -> None:
@@ -238,7 +242,7 @@ async def test_worker_startup_failure_propagates_without_shutdown_deadlock() -> 
     worker = FakeWorker(startup_error=True)
     with pytest.raises(ValueError, match="namespace validation failed"):
         await asyncio.wait_for(
-            run_worker(worker, asyncio.Event(), open_health_server()), 1
+            run_worker(worker, asyncio.Event(), open_health_server()), HANG_LIMIT_S
         )
     assert worker.shutdown_calls == 0
     assert not worker.is_running
@@ -251,7 +255,7 @@ async def test_worker_stop_during_validation_does_not_wait_for_shutdown() -> Non
     task = asyncio.create_task(run_worker(worker, stop, open_health_server()))
     await worker.validation_started.wait()
     stop.set()
-    await asyncio.wait_for(task, 1)
+    await asyncio.wait_for(task, HANG_LIMIT_S)
     assert worker.shutdown_calls == 0
     assert not worker.is_running
 
@@ -273,7 +277,7 @@ async def test_worker_prestart_cleanup_preserves_supervisor_cancellation() -> No
     await worker.validation_started.wait()
     stop.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, 1)
+        await asyncio.wait_for(task, HANG_LIMIT_S)
     assert task.cancelled()
     assert worker.shutdown_calls == 0
 
@@ -288,10 +292,10 @@ async def test_running_worker_shuts_down_on_stop_or_cancellation(cancel: bool) -
     if cancel:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 1)
+            await asyncio.wait_for(task, HANG_LIMIT_S)
     else:
         stop.set()
-        await asyncio.wait_for(task, 1)
+        await asyncio.wait_for(task, HANG_LIMIT_S)
     assert worker.shutdown_calls == 1
     assert not worker.is_running
 
@@ -323,8 +327,11 @@ async def test_worker_ready_times_out(
     ],
 )
 async def test_worker_health_http_responses(
-    request_line: bytes, status: int, body: bytes
+    request_line: bytes, status: int, body: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(
+        "orchestrator.temporal_worker.HEALTH_TIMEOUT_SECONDS", HANG_LIMIT_S
+    )
     worker = FakeWorker()
     worker.running = True
 
@@ -343,7 +350,7 @@ async def test_worker_health_http_responses(
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         writer.write(request_line + b"\r\n\r\n")
         await writer.drain()
-        response = await asyncio.wait_for(reader.read(), 1)
+        response = await asyncio.wait_for(reader.read(), HANG_LIMIT_S)
         writer.close()
         await writer.wait_closed()
     assert response.startswith(f"HTTP/1.1 {status} ".encode())
@@ -499,8 +506,11 @@ async def test_gated_health_is_live_but_not_ready() -> None:
     ],
 )
 async def test_serve_health_reports_gated_state(
-    request_line: bytes, status: int, body: bytes
+    request_line: bytes, status: int, body: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(
+        "orchestrator.temporal_worker.HEALTH_TIMEOUT_SECONDS", HANG_LIMIT_S
+    )
     worker = FakeWorker()
 
     async def respond(
@@ -522,7 +532,7 @@ async def test_serve_health_reports_gated_state(
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         writer.write(request_line + b"\r\n\r\n")
         await writer.drain()
-        response = await asyncio.wait_for(reader.read(), 1)
+        response = await asyncio.wait_for(reader.read(), HANG_LIMIT_S)
         writer.close()
         await writer.wait_closed()
     assert response.startswith(f"HTTP/1.1 {status} ".encode())
@@ -542,12 +552,12 @@ async def test_gate_blocks_worker_run_until_schema_is_at_head() -> None:
         return True
 
     task = asyncio.create_task(run_worker(worker, stop, open_health_server(), gate))
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), HANG_LIMIT_S)
     assert not worker.validation_started.is_set()
     release.set()
-    await asyncio.wait_for(worker.started.wait(), 1)
+    await asyncio.wait_for(worker.started.wait(), HANG_LIMIT_S)
     stop.set()
-    await asyncio.wait_for(task, 1)
+    await asyncio.wait_for(task, HANG_LIMIT_S)
     assert worker.shutdown_calls == 1
 
 
@@ -563,9 +573,9 @@ async def test_stop_during_gate_exits_cleanly_without_starting_worker() -> None:
         return True
 
     task = asyncio.create_task(run_worker(worker, stop, open_health_server(), gate))
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), HANG_LIMIT_S)
     stop.set()
-    await asyncio.wait_for(task, 1)
+    await asyncio.wait_for(task, HANG_LIMIT_S)
     assert worker.shutdown_calls == 0
     assert not worker.validation_started.is_set()
 
@@ -588,10 +598,10 @@ async def test_cancellation_during_gate_cancels_gate_and_never_starts_worker() -
     task = asyncio.create_task(
         run_worker(worker, asyncio.Event(), open_health_server(), gate)
     )
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), HANG_LIMIT_S)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, 1)
+        await asyncio.wait_for(task, HANG_LIMIT_S)
     assert gate_cancelled.is_set()
     assert not worker.validation_started.is_set()
     assert worker.shutdown_calls == 0
@@ -605,7 +615,8 @@ async def test_gate_returning_false_does_not_start_worker() -> None:
         return False
 
     await asyncio.wait_for(
-        run_worker(worker, asyncio.Event(), open_health_server(), gate), 1
+        run_worker(worker, asyncio.Event(), open_health_server(), gate),
+        HANG_LIMIT_S,
     )
     assert not worker.validation_started.is_set()
     assert worker.shutdown_calls == 0
@@ -646,7 +657,7 @@ async def test_wait_for_schema_retries_on_real_timers_until_the_check_passes() -
         return calls >= 3
 
     assert await asyncio.wait_for(
-        wait_for_schema(check, stop, initial=0.02, cap=0.04), 2
+        wait_for_schema(check, stop, initial=0.02, cap=0.04), HANG_LIMIT_S
     )
     assert calls == 3
 
@@ -659,7 +670,13 @@ async def test_wait_for_schema_returns_false_when_stopped() -> None:
         stop.set()
         return False
 
-    assert not await asyncio.wait_for(wait_for_schema(check, stop, initial=30.0), 1)
+    # Only the stop can end a pause this long within the limit.
+    assert not await asyncio.wait_for(
+        wait_for_schema(
+            check, stop, initial=100 * HANG_LIMIT_S, cap=100 * HANG_LIMIT_S
+        ),
+        HANG_LIMIT_S,
+    )
     assert not await wait_for_schema(check, stop)
 
 
@@ -760,12 +777,17 @@ async def test_connect_with_retry_cuts_off_an_attempt_that_never_returns(
             raise
         raise AssertionError("unreachable")
 
-    with pytest.raises(TimeoutError):
+    # Only the limit of an attempt can end it, and there is no time left for a second one.
+    long = 100 * HANG_LIMIT_S
+    with (
+        patch("orchestrator.temporal_worker.random.uniform", return_value=long),
+        pytest.raises(TimeoutError),
+    ):
         await asyncio.wait_for(
             connect_with_retry(
-                connect, "temporal.test:7233", limit=0.5, attempt_limit=0.05
+                connect, "temporal.test:7233", limit=long, attempt_limit=0.05
             ),
-            5,
+            HANG_LIMIT_S,
         )
     assert cancelled == 1
     # The outer limit of this test would end the attempt without a log line.
@@ -797,12 +819,15 @@ async def test_sigterm_ends_the_wait_for_temporal(phase: str) -> None:
 
     with (
         patch("orchestrator.temporal_worker.Client.connect", side_effect=connect),
-        patch("orchestrator.temporal_worker.random.uniform", return_value=60.0),
+        # An attempt and a pause are both too long for the limit below, and short enough for
+        # the 90 s in which the worker must connect, after which it gives up.
+        patch.dict(connect_with_retry.__kwdefaults__, attempt_limit=70.0),
+        patch("orchestrator.temporal_worker.random.uniform", return_value=70.0),
         patch("orchestrator.temporal_worker.Worker") as create_worker,
         patch.object(loop, "add_signal_handler", side_effect=handlers.__setitem__),
         patch.object(loop, "remove_signal_handler") as remove_signal,
     ):
-        await asyncio.wait_for(main(settings), 10)
+        await asyncio.wait_for(main(settings), HANG_LIMIT_S)
     create_worker.assert_not_called()
     assert remove_signal.call_count == 2
 
@@ -866,9 +891,9 @@ async def test_unset_head_file_skips_the_gate() -> None:
     worker = FakeWorker()
     stop = asyncio.Event()
     task = asyncio.create_task(run_worker(worker, stop, open_health_server()))
-    await asyncio.wait_for(worker.started.wait(), 1)
+    await asyncio.wait_for(worker.started.wait(), HANG_LIMIT_S)
     stop.set()
-    await asyncio.wait_for(task, 1)
+    await asyncio.wait_for(task, HANG_LIMIT_S)
     assert worker.shutdown_calls == 1
 
 
@@ -896,19 +921,22 @@ async def test_main_gates_worker_on_schema_head_file(
     worker = FakeWorker()
     loop = asyncio.get_running_loop()
     real_start_server = asyncio.start_server
-    stop_after_start: list[asyncio.Task[None]] = []
+    # Set when the worker runs, and when the gate waits for its next check.
+    reached = worker.started
+    stopping: list[asyncio.Task[None]] = []
+
+    def pause(_low: float, _high: float) -> float:
+        reached.set()
+        return 100 * HANG_LIMIT_S
 
     def register(stop_signal: int, callback: Callable[[], None]) -> None:
         if stop_signal == signal.SIGTERM:
-            if schema_ready:
 
-                async def stop_once_running() -> None:
-                    await worker.started.wait()
-                    callback()
+            async def stop_once_reached() -> None:
+                await reached.wait()
+                callback()
 
-                stop_after_start.append(asyncio.create_task(stop_once_running()))
-            else:
-                loop.call_later(0.05, callback)
+            stopping.append(asyncio.create_task(stop_once_reached()))
 
     async def bind_health(*args: object, **kwargs: object) -> asyncio.Server:
         return await real_start_server(empty_health_connection, "127.0.0.1", 0)
@@ -925,13 +953,14 @@ async def test_main_gates_worker_on_schema_head_file(
             "orchestrator.temporal_worker.schema_at_head",
             new=AsyncMock(return_value=schema_ready),
         ) as check,
+        patch("orchestrator.temporal_worker.random.uniform", side_effect=pause),
         patch.object(loop, "add_signal_handler", side_effect=register),
         patch.object(loop, "remove_signal_handler"),
     ):
         connect.return_value = Mock()
         bind.side_effect = bind_health
-        await asyncio.wait_for(main(settings), 3)
-        for task in stop_after_start:
+        await asyncio.wait_for(main(settings), HANG_LIMIT_S)
+        for task in stopping:
             await task
     assert check.await_count >= 1
     assert check.await_args is not None

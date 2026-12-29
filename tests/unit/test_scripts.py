@@ -1,6 +1,7 @@
 """Lifecycle failure paths use fake tools only; they never touch a real cluster."""
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -38,8 +39,12 @@ FAKE_MISE = r"""#!/bin/bash
 set -euo pipefail
 [[ "$1" == exec && "$2" == -- ]] || exit 90
 shift 2
-# One write per entry: bash splits a long line, and the other side of a pipe would land in the middle of it.
-/usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$*" >> "$FAKE_LOG"
+# One write per entry, so that the other side of a pipe never lands in the middle of it. bash splits a line with a line
+# break, and on macOS one of more than 1024 bytes, so those cost another process. The limit counts characters, and the
+# entries are ASCII.
+entry="$*"
+if [[ ${#entry} -lt 800 && "$entry" != *$'\n'* ]]; then printf '%s\n' "$entry" >> "$FAKE_LOG"
+else /usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$entry" >> "$FAKE_LOG"; fi
 command=$1
 shift
 if [[ "$command" == jq ]]; then exec "$FAKE_JQ" "$@"; fi
@@ -184,7 +189,7 @@ case "$command" in
         fi
         if [[ -n "${FAKE_PLATFORM_PID_FILE:-}" && " $* " == *' charts/platform '* ]]; then
           printf '%s' "$$" > "$FAKE_PLATFORM_PID_FILE"
-          exec sleep 30
+          exec sleep 900
         fi
         if [[ " $* " == *' charts/platform '* && "${FAIL_STAGE:-}" == platform ]]; then exit 48; fi
         if [[ " $* " == *' charts/agent-substrate '* && "${FAIL_STAGE:-}" == substrate ]]; then exit 52; fi
@@ -242,7 +247,7 @@ case "$command" in
         fi
         if [[ -n "${FAKE_TEST_PID_FILE:-}" ]]; then
           printf '%s' "$$" > "$FAKE_TEST_PID_FILE"
-          exec sleep 30
+          exec sleep 900
         fi
         [[ "${FAIL_STAGE:-}" != pytest ]] || exit 50
         ;;
@@ -339,7 +344,7 @@ def wait_active(argv: list[str]) -> int:
     if pid_file := os.environ.get("FAKE_IMAGE_POLICY_PID_FILE"):
         if not args.all:
             Path(pid_file).write_text(str(os.getpid()))
-            time.sleep(30)
+            time.sleep(900)
     if stage_fails("image-policy-all" if args.all else "image-policy"):
         print("image-policy: the fake policy is not active", file=sys.stderr)
         return 49
@@ -409,6 +414,13 @@ class ScriptHarness:
         jq = shutil.which("jq")
         helm = shutil.which("helm")
         assert jq is not None and helm is not None
+        # Scaled for a busy machine, not replaced, so that an unusable default still fails.
+        sql_probe_timeout = re.search(
+            r"^SQL_PROBE_TIMEOUT=\$\{SQL_PROBE_TIMEOUT:-(.+)\}$",
+            (scripts / "deploy.sh").read_text(),
+            re.MULTILINE,
+        )
+        assert sql_probe_timeout is not None
         self.env = {
             **os.environ,
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
@@ -428,6 +440,7 @@ class ScriptHarness:
             "PROFILE": "full",
             "READINESS_ATTEMPTS": "1",
             "READINESS_INTERVAL": "0",
+            "SQL_PROBE_TIMEOUT": str(10 * int(sql_probe_timeout[1])),
             "BUILD_IMAGES": "false",
             "FAKE_CLUSTERS": "owned-unit",
             "KUBECONFIG": str(directory / "global-kubeconfig"),
@@ -669,9 +682,14 @@ class ScriptHarness:
             env=self.env,
             capture_output=True,
             text=True,
-            # Only stops a hang; a loaded host needs far longer than an idle one.
-            timeout=110,
             check=False,
+        )
+
+    def stub_deploy(self) -> None:
+        """Replace deploy.sh, for tests of what test-integration.sh does around it."""
+        (self.root / "tools/scripts/deploy.sh").write_text(
+            '#!/bin/bash\nprintf "deploy.sh %s\\n" "$*" >> "$FAKE_LOG"\n',
+            encoding="utf-8",
         )
 
     def own_cluster(self) -> None:
@@ -1388,6 +1406,14 @@ DEFAULT_SIGINT = (
 )
 
 
+def started_child(process: subprocess.Popen[Any], pid_file: Path) -> int:
+    """Wait until a fake tool of the script has written its process ID, and return it."""
+    while not (pid_file.exists() and (text := pid_file.read_text())):
+        assert process.poll() is None, "the script ended before its child started"
+        time.sleep(0.05)
+    return int(text)
+
+
 def interrupt_deploy(
     harness: ScriptHarness,
     pid_file: Path,
@@ -1407,17 +1433,14 @@ def interrupt_deploy(
             stderr=stderr,
         )
     try:
-        deadline = time.monotonic() + 60
-        while not pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert pid_file.exists()
+        child_pid = started_child(process, pid_file)
         process.send_signal(signum)
-        os.kill(int(pid_file.read_text()), child_signum)
-        assert process.wait(timeout=60) == 128 + signum
+        os.kill(child_pid, child_signum)
+        assert process.wait() == 128 + signum
     finally:
         if process.poll() is None:
             process.kill()
-            process.wait(timeout=5)
+            process.wait()
     return errors.read_text()
 
 
@@ -1471,9 +1494,11 @@ def test_cluster_context_mismatch_fails_before_any_tool(harness: ScriptHarness) 
 def test_integration_preserves_cluster_after_pytest_failure(
     harness: ScriptHarness,
 ) -> None:
+    harness.stub_deploy()
     harness.env["FAIL_STAGE"] = "pytest"
     result = harness.run("test-integration.sh", "owned-unit")
-    assert result.returncode != 0
+    # The status of the fake pytest; a later step would fail with another one.
+    assert result.returncode == 50
     assert any(
         "pytest tests/integration/ -n 0" in command for command in harness.commands
     )
@@ -1483,10 +1508,12 @@ def test_integration_preserves_cluster_after_pytest_failure(
 def test_integration_signal_terminates_only_its_owned_child(
     harness: ScriptHarness,
 ) -> None:
+    harness.stub_deploy()
     pid_file = harness.root / "test-child.pid"
     harness.env["FAKE_TEST_PID_FILE"] = str(pid_file)
-    # It must outlive the deploy before the suite, which a loaded host makes slow.
-    unrelated = subprocess.Popen(["sleep", "120"])
+    # Like the child, it runs longer than pytest lets the test run, so only a signal ends it.
+    unrelated = subprocess.Popen(["sleep", "900"])
+    child_pid = None
     process = subprocess.Popen(
         [
             "/bin/bash",
@@ -1499,26 +1526,23 @@ def test_integration_signal_terminates_only_its_owned_child(
         stderr=subprocess.DEVNULL,
     )
     try:
-        deadline = time.monotonic() + 60
-        while not pid_file.exists() and time.monotonic() < deadline:
-            if process.poll() is not None:
-                pytest.fail(
-                    "Integration launcher exited before signal-test child started"
-                )
-            time.sleep(0.05)
-        assert pid_file.exists()
-        child_pid = int(pid_file.read_text())
+        child_pid = started_child(process, pid_file)
         process.send_signal(signal.SIGTERM)
-        assert process.wait(timeout=10) == 143
+        assert process.wait() == 143
         with pytest.raises(ProcessLookupError):
             os.kill(child_pid, 0)
+        # The system can give the ID to another process now.
+        child_pid = None
         assert unrelated.poll() is None
     finally:
         if process.poll() is None:
             process.kill()
-            process.wait(timeout=5)
-        unrelated.terminate()
-        unrelated.wait(timeout=5)
+            process.wait()
+        if child_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
+        unrelated.kill()
+        unrelated.wait()
 
 
 class FakeForwardProcess:
@@ -2964,12 +2988,28 @@ def seed_live_policy(harness: ScriptHarness, version: str, *previous: str) -> No
     (harness.root / "live-policy.yaml").write_text(rendered.stdout)
 
 
+def test_a_first_install_approves_the_same_images_from_start_to_end(
+    deployed: Deployed,
+) -> None:
+    # There is no earlier list to keep.
+    assert installed_list(deployed.harness, "upgrade") == installed_list(
+        deployed.harness, "final"
+    )
+
+
+def test_the_seeded_policy_is_the_one_that_a_finished_deploy_leaves(
+    harness: ScriptHarness, deployed: Deployed
+) -> None:
+    """The upgrade tests start from this seed instead of running a first deploy."""
+    seed_live_policy(harness, "local")
+    seeded = (harness.root / "live-policy.yaml").read_text()
+    assert seeded == (deployed.harness.root / "live-policy.yaml").read_text()
+
+
 def test_an_upgrade_approves_both_versions_until_it_is_finished(
     harness: ScriptHarness,
 ) -> None:
-    assert deploy_version(harness, "1.0.0").returncode == 0
-    # A first install has no earlier list.
-    assert installed_list(harness, "upgrade") == installed_list(harness, "final")
+    seed_live_policy(harness, "1.0.0")
     result = deploy_version(harness, "2.0.0")
     assert result.returncode == 0, result.stderr
     assert {OLD_IMAGE, NEW_IMAGE} <= installed_list(harness, "upgrade")

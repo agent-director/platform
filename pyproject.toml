@@ -37,7 +37,9 @@ testpaths = [
     "libs/db/tests/unit",
 ]
 norecursedirs = ["tests/integration", "node_modules", ".nx", ".hypothesis"]
-timeout = 120
+# Only ends a test that hangs, with its fixtures; no test measures time with it. It is far above what a test without a
+# timeout mark of its own needs on a busy machine, and also applies to the integration tests.
+timeout = 600
 cache_dir = ".cache/pytest"
 asyncio_default_fixture_loop_scope = "function"
 addopts = ["-n", "auto", "--maxprocesses=6", "--dist", "worksteal", "--basetemp=.cache/pytest/tmp"]

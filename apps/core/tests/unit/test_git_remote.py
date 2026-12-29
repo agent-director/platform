@@ -34,6 +34,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+from typing_extensions import override
 
 from contracts.remotes import Remote, parse_remote
 from git_remote import command, resolve
@@ -63,6 +64,17 @@ SSH_REMOTE = parse_remote(f"ssh://git@{HOST}/o/r.git")
 PUBLIC = "140.82.121.4"
 PUBLIC_6 = "2606:4700::6810:84e5"
 SHA = "1" * 40
+
+# Far above what anything here needs, because a process can need seconds to start on a busy
+# machine. It only ends a wait that would never end.
+HANG_LIMIT_S = 60
+
+
+@pytest.fixture(autouse=True)
+def _patient_version_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The check of git's version has a shorter limit of its own, whatever a test passes."""
+    # Scaled, not replaced, so that a limit of zero in the code still fails the tests.
+    monkeypatch.setattr(command, "_PROBE_S", 6 * command._PROBE_S)
 
 
 @pytest.fixture(autouse=True)
@@ -242,7 +254,7 @@ def test_resolve_gives_up_at_the_deadline() -> None:
     release = threading.Event()
 
     def slow(*args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
-        release.wait(30)
+        release.wait(HANG_LIMIT_S)
         return answering(PUBLIC)(*args, **kwargs)
 
     started = time.monotonic()
@@ -262,7 +274,7 @@ def test_resolve_does_not_keep_the_process_alive() -> None:
         "from git_remote import HostRefused, resolve_public\n"
         "try:\n"
         f"    resolve_public(parse_remote({str(REMOTE)!r}), deadline_s=0.05,\n"
-        "        resolver=lambda *a, **k: time.sleep(60))\n"
+        "        resolver=lambda *a, **k: time.sleep(600))\n"
         "except HostRefused as error:\n"
         "    print(error.reason)\n"
     )
@@ -271,7 +283,7 @@ def test_resolve_does_not_keep_the_process_alive() -> None:
         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
         capture_output=True,
         text=True,
-        timeout=40,
+        timeout=HANG_LIMIT_S,
         check=True,
     )
     assert result.stdout == "deadline\n"
@@ -281,7 +293,7 @@ def test_resolve_runs_four_lookups_at_once() -> None:
     release = threading.Event()
 
     def stuck(*_args: object, **_kwargs: object) -> list[tuple[Any, ...]]:
-        release.wait(30)
+        release.wait(HANG_LIMIT_S)
         return []
 
     try:
@@ -621,6 +633,10 @@ def replace_run(
     monkeypatch.setattr(command, "_run", choose)
 
 
+def _no_version_check(*_args: object) -> None:
+    """Stands in for the check of git's version, which takes time before the test begins."""
+
+
 @pytest.fixture
 def no_git(bare: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail the test when git starts. ``bare`` exists by then."""
@@ -632,10 +648,18 @@ def no_git(bare: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("no_git")
-def test_command_refuses_an_old_pin() -> None:
-    for age_s in (61, -5):
+def test_command_refuses_an_old_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(command, "_require_version", _no_version_check)
+    for age_s in (61, -1):
         with pytest.raises(GitError) as caught:
-            run_git(pin(REMOTE, PUBLIC, age_s=age_s), None, ["ls-remote"], timeout_s=5)
+            run_git(
+                pin(REMOTE, PUBLIC, age_s=age_s),
+                None,
+                ["ls-remote"],
+                timeout_s=HANG_LIMIT_S,
+            )
         assert caught.value.reason is GitErrorReason.STALE
 
 
@@ -662,7 +686,7 @@ _HOSTILE_CONFIG = {
 
 def _assert_unsafe(git_dir: Path) -> None:
     with pytest.raises(GitError) as caught:
-        run_git(pin(REMOTE, PUBLIC), git_dir, ["fetch"], timeout_s=5)
+        run_git(pin(REMOTE, PUBLIC), git_dir, ["fetch"], timeout_s=HANG_LIMIT_S)
     assert caught.value.reason is GitErrorReason.UNSAFE_REPOSITORY
 
 
@@ -918,7 +942,7 @@ def test_command_connects_to_the_pinned_address_only(
         pin(listener.remote(), "127.0.0.1"),
         None,
         ["ls-remote", "--symref", "HEAD"],
-        timeout_s=30,
+        timeout_s=HANG_LIMIT_S,
     )
     assert (result.returncode, result.stdout) == (
         0,
@@ -938,7 +962,10 @@ def test_command_does_not_follow_a_redirect(
     listener.redirect_to = f"https://127.0.0.1:{port}/o/r.git/info/refs"
     with pytest.raises(GitError, match=text) as caught:
         run_git(
-            pin(listener.remote(path), "127.0.0.1"), None, ["ls-remote"], timeout_s=30
+            pin(listener.remote(path), "127.0.0.1"),
+            None,
+            ["ls-remote"],
+            timeout_s=HANG_LIMIT_S,
         )
     assert caught.value.reason is GitErrorReason.REDIRECTED
     assert len(listener.seen) == 1
@@ -956,7 +983,7 @@ def test_command_does_not_go_where_the_server_sends_it_during_a_fetch(
         bare,
         ["fetch", "refs/heads/trunk"],
         auth=HttpsToken("bot", "fake-value-for-test"),
-        timeout_s=30,
+        timeout_s=HANG_LIMIT_S,
     )
     assert _settled(connections) == []
     assert result.returncode != 0
@@ -971,7 +998,9 @@ def test_command_pins_the_host_name_with_a_dot_at_the_end(
 ) -> None:
     listener.pack_uri = f"https://{HOST}.:{listener.port}/dotted"
     pinned = pin(listener.remote(), "127.0.0.1")
-    result = run_git(pinned, bare, ["fetch", "refs/heads/trunk"], timeout_s=30)
+    result = run_git(
+        pinned, bare, ["fetch", "refs/heads/trunk"], timeout_s=HANG_LIMIT_S
+    )
     assert "Could not resolve" not in result.stderr
     # Some TLS libraries refuse the certificate for this name, so the request may
     # not arrive. The server closes every connection after one request.
@@ -985,20 +1014,27 @@ def test_command_sends_the_token_and_hides_it(
 ) -> None:
     auth = HttpsToken("bot", "fake-value-for-test")
     pinned = pin(listener.remote(), "127.0.0.1")
-    assert run_git(pinned, None, ["ls-remote"], auth=auth, timeout_s=30).returncode == 0
+    assert (
+        run_git(
+            pinned, None, ["ls-remote"], auth=auth, timeout_s=HANG_LIMIT_S
+        ).returncode
+        == 0
+    )
     assert listener.seen[0][1] == f"Basic {auth.basic()}"
 
     def leaking(*_args: object, **_kwargs: object) -> GitResult:
         return GitResult(0, auth.basic(), f"{auth.token} and {auth.basic()} are bad")
 
     replace_run(monkeypatch, leaking)
-    result = run_git(pinned, None, ["ls-remote"], auth=auth, timeout_s=30)
+    result = run_git(pinned, None, ["ls-remote"], auth=auth, timeout_s=HANG_LIMIT_S)
     assert result == GitResult(0, "***", "*** and *** are bad")
 
 
 def test_command_reports_a_failure_of_git(listener: Listener, bare: Path) -> None:
     listener.status = 404
-    result = run_git(pin(listener.remote(), "127.0.0.1"), bare, ["fetch"], timeout_s=30)
+    result = run_git(
+        pin(listener.remote(), "127.0.0.1"), bare, ["fetch"], timeout_s=HANG_LIMIT_S
+    )
     assert result.returncode == 128
     assert "not found" in result.stderr
 
@@ -1019,7 +1055,7 @@ def test_command_ignores_a_repository_above_the_temporary_directory(
         )
     monkeypatch.setattr(tempfile, "tempdir", str(above))
     result = run_git(
-        pin(listener.remote(), "127.0.0.1"), None, ["ls-remote"], timeout_s=30
+        pin(listener.remote(), "127.0.0.1"), None, ["ls-remote"], timeout_s=HANG_LIMIT_S
     )
     assert result.returncode == 0, result.stderr
     assert _settled(connections) == []
@@ -1044,7 +1080,9 @@ def test_command_tries_the_next_address_only_when_ssh_cannot_connect(
 
     replace_run(monkeypatch, fake)
     pinned = pin(SSH_REMOTE, "140.82.121.3", PUBLIC, "140.82.121.5")
-    result = run_git(pinned, None, ["ls-remote"], auth=_SSH_FILES, timeout_s=30)
+    result = run_git(
+        pinned, None, ["ls-remote"], auth=_SSH_FILES, timeout_s=HANG_LIMIT_S
+    )
     assert result == denied
     assert len(commands) == 2
     assert "HostName=140.82.121.3 " in commands[0]
@@ -1063,7 +1101,10 @@ def test_command_does_not_repeat_a_run_that_succeeded(
 
     replace_run(monkeypatch, fake)
     pinned = pin(SSH_REMOTE, PUBLIC, "140.82.121.5")
-    assert run_git(pinned, None, ["ls-remote"], auth=_SSH_FILES, timeout_s=9) == success
+    assert (
+        run_git(pinned, None, ["ls-remote"], auth=_SSH_FILES, timeout_s=HANG_LIMIT_S)
+        == success
+    )
     assert len(calls) == 1
 
 
@@ -1080,7 +1121,10 @@ def test_command_starts_no_new_attempt_with_an_old_pin(
 
     replace_run(monkeypatch, slow)
     pinned = pin(SSH_REMOTE, PUBLIC, "140.82.121.5")
-    assert run_git(pinned, None, ["ls-remote"], auth=_SSH_FILES, timeout_s=9) == failure
+    assert (
+        run_git(pinned, None, ["ls-remote"], auth=_SSH_FILES, timeout_s=HANG_LIMIT_S)
+        == failure
+    )
     assert len(calls) == 1
 
 
@@ -1108,6 +1152,55 @@ def fake_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeGit:
     return install
 
 
+class Clock:
+    """The clock of the git runner in a test.
+
+    It moves only by the time that the runner waits in vain, so a busy machine cannot use up
+    a deadline, and the sum of those waits can be checked exactly.
+    """
+
+    def __init__(self) -> None:
+        self.now = time.monotonic()
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    clock = Clock()
+
+    class Reader(command._Reader):
+        def __init__(self, *args: Any) -> None:
+            super().__init__(*args)
+            join = self.join
+
+            def timed(timeout: float | None = None) -> None:
+                # Without a limit, a helper that never ends would hold the runner for good.
+                assert timeout is not None and timeout <= HANG_LIMIT_S
+                join(timeout)
+                if self.is_alive():
+                    clock.now += timeout
+
+            self.join = timed
+
+    # The runner reads git's output before it waits for git, so this wait cannot run out. If
+    # the order changes, the time counts as well.
+    class Process(subprocess.Popen[Any]):
+        @override
+        def wait(self, timeout: float | None = None) -> int:
+            try:
+                return super().wait(timeout)
+            except subprocess.TimeoutExpired:
+                clock.now += timeout or 0
+                raise
+
+    monkeypatch.setattr(command, "time", clock)
+    monkeypatch.setattr(command, "_Reader", Reader)
+    monkeypatch.setattr(command.subprocess, "Popen", Process)
+    return clock
+
+
 def _is_running(process_id: int) -> bool:
     # A finished process that nobody has reaped still answers to a signal.
     if Path("/proc/self/stat").exists():
@@ -1126,21 +1219,38 @@ def _is_running(process_id: int) -> bool:
 
 
 def test_command_stops_the_whole_process_group_at_the_timeout(
-    fake_git: FakeGit, tmp_path: Path
+    fake_git: FakeGit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
 ) -> None:
-    # The child ignores SIGTERM and holds the pipes, as a stuck helper would.
+    # The child ignores SIGTERM and holds the pipes, as a stuck helper would. It writes its
+    # process ID once it does.
     pid_file = tmp_path / "child"
-    fake_git("2.56.1", f"(trap '' TERM; exec sleep 60) &\necho $! > '{pid_file}'\nwait")
-    started = time.monotonic()
+    child = f'trap "" TERM; echo $$ > "{pid_file}"; exec sleep 900'
+    fake_git("2.56.1", f"sh -c '{child}' &\nwait")
+    popen = command.subprocess.Popen
+
+    def start(argv: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
+        process = popen(argv, **kwargs)
+        if "ls-remote" in argv:
+            while not (pid_file.exists() and pid_file.read_text()):
+                assert process.poll() is None
+                time.sleep(0.02)
+        return process
+
+    monkeypatch.setattr(command.subprocess, "Popen", start)
+    monkeypatch.setattr(command, "_require_version", _no_version_check)
+    pinned = pin(REMOTE, PUBLIC)
+    started = clock.now = pinned.resolved_at
     with pytest.raises(GitError) as caught:
-        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=5)
+        run_git(pinned, None, ["ls-remote"], timeout_s=0.2)
     assert caught.value.reason is GitErrorReason.TIMEOUT
-    assert time.monotonic() - started < 30
-    child = int(pid_file.read_text())
-    limit = time.monotonic() + 5
-    while _is_running(child) and time.monotonic() < limit:
+    # Three more waits of 2 seconds at most: after the SIGTERM, and for each of the two
+    # outputs after the SIGKILL.
+    assert clock.now - started < 10
+    child_pid = int(pid_file.read_text())
+    limit = time.monotonic() + HANG_LIMIT_S
+    while _is_running(child_pid) and time.monotonic() < limit:
         time.sleep(0.05)
-    assert not _is_running(child)
+    assert not _is_running(child_pid)
 
 
 @pytest.mark.parametrize("started", [0, 1])
@@ -1167,7 +1277,7 @@ def test_command_stops_git_when_a_thread_cannot_start(
     monkeypatch.setattr(command.subprocess, "Popen", remembered)
     monkeypatch.setattr(threading.Thread, "start", limited)
     with pytest.raises(RuntimeError, match="can't start new thread"):
-        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=30)
+        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=HANG_LIMIT_S)
     # Either signal may end it first. None would mean that it was left behind.
     *_, process = processes
     assert process.returncode in {-signal.SIGTERM, -signal.SIGKILL}
@@ -1179,7 +1289,7 @@ def test_command_stops_git_when_it_prints_too_much(
     monkeypatch.setattr(command, "MAX_OUTPUT_BYTES", 1000)
     fake_git("2.56.1", "while :; do echo 0123456789; done")
     with pytest.raises(GitError) as caught:
-        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=60)
+        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=HANG_LIMIT_S)
     assert caught.value.reason is GitErrorReason.TOO_MUCH_OUTPUT
 
 
@@ -1189,7 +1299,7 @@ def test_command_refuses_a_git_that_would_ignore_the_pinned_address(
 ) -> None:
     fake_git("2.36.9", "exit 0")
     with pytest.raises(GitError) as caught:
-        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=5)
+        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=HANG_LIMIT_S)
     assert caught.value.reason is GitErrorReason.GIT_UNUSABLE
 
 
@@ -1208,7 +1318,7 @@ def test_command_runs_the_git_whose_version_it_checked(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PATH", f"near::{old}:/usr/bin:/bin")
     with pytest.raises(GitError) as caught:
-        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=5)
+        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=HANG_LIMIT_S)
     assert caught.value.reason is GitErrorReason.GIT_UNUSABLE
     assert not (tmp_path / "ran").exists()
 
@@ -1233,7 +1343,7 @@ def test_command_checks_the_version_where_git_will_run(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     with pytest.raises(GitError) as caught:
-        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=5)
+        run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=HANG_LIMIT_S)
     assert caught.value.reason is GitErrorReason.GIT_UNUSABLE
     assert not (tmp_path / "ran").exists()
 
@@ -1241,7 +1351,10 @@ def test_command_checks_the_version_where_git_will_run(
 def test_command_lets_git_keep_the_held_port(
     fake_git: FakeGit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake_git("2.56.1", f"touch '{tmp_path}/started'; sleep 3")
+    # git runs until the test writes to the pipe.
+    release = tmp_path / "release"
+    os.mkfifo(release)
+    fake_git("2.56.1", f"touch '{tmp_path}/started'; read -r _ < '{release}'")
     holders: list[socket.socket] = []
     closed_port = command._closed_port
 
@@ -1256,18 +1369,19 @@ def test_command_lets_git_keep_the_held_port(
 
     def work() -> None:
         pinned = pin(REMOTE, PUBLIC)
-        results.append(run_git(pinned, None, ["ls-remote"], timeout_s=30))
+        results.append(run_git(pinned, None, ["ls-remote"], timeout_s=HANG_LIMIT_S))
 
     thread = threading.Thread(target=work)
     thread.start()
-    limit = time.monotonic() + 20
-    while not (tmp_path / "started").exists() and time.monotonic() < limit:
+    while not (tmp_path / "started").exists():
+        assert thread.is_alive()
         time.sleep(0.02)
     port = holders[0].getsockname()[1]
     # As if this process had ended.
     holders[0].close()
     with socket.socket() as other, pytest.raises(OSError, match="in use"):
         other.bind(("127.0.0.1", port))
+    release.write_text("\n")
     thread.join()
     assert results[0].returncode == 0
     with socket.socket() as other:
@@ -1275,18 +1389,28 @@ def test_command_lets_git_keep_the_held_port(
 
 
 def test_command_does_not_start_git_after_the_deadline(
-    fake_git: FakeGit, tmp_path: Path
+    fake_git: FakeGit, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
 ) -> None:
+    stop = command._stop
+    stopped_after: list[float] = []
+
+    def record(*args: Any) -> None:
+        stopped_after.append(clock.now - started)
+        stop(*args)
+
+    monkeypatch.setattr(command, "_stop", record)
     ran = tmp_path / "ran"
     fake_git("2.56.1", f"echo ran > '{ran}'")
     slow = tmp_path / "bin" / "git"
-    slow.write_text(slow.read_text().replace("then echo", "then sleep 3; echo"))
+    slow.write_text(slow.read_text().replace("then echo", "then sleep 900; echo"))
     for timeout_s in (0.2, 0, -1):
-        started = time.monotonic()
+        stopped_after.clear()
+        started = clock.now
         with pytest.raises(GitError) as caught:
             run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=timeout_s)
         assert caught.value.reason is GitErrorReason.TIMEOUT
-        assert time.monotonic() - started < 2.5
+        # The check of the version is stopped at the limit, or not started at all.
+        assert stopped_after == pytest.approx([0.2] if timeout_s > 0 else [])
     with pytest.raises(GitError) as caught:
         command._run([str(slow)], {}, tmp_path, 0)
     assert caught.value.reason is GitErrorReason.TIMEOUT
@@ -1315,7 +1439,7 @@ def test_command_holds_the_port_that_every_other_address_gets(
         return GitResult(0, "", "")
 
     replace_run(monkeypatch, fake)
-    run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=5)
+    run_git(pin(REMOTE, PUBLIC), None, ["ls-remote"], timeout_s=HANG_LIMIT_S)
     assert len(ports) == 1
 
 
@@ -1356,11 +1480,11 @@ def test_command_looks_the_ssh_host_key_up_under_the_plain_host_name(
             None,
             ["ls-remote"],
             auth=SshFiles(tmp_path / "user", known_hosts_file),
-            timeout_s=30,
+            timeout_s=HANG_LIMIT_S,
         ).stderr
 
     try:
-        limit = time.monotonic() + 15
+        limit = time.monotonic() + HANG_LIMIT_S
         while time.monotonic() < limit:
             assert server.poll() is None, log.read_text()
             with socket.socket() as client:
@@ -1375,4 +1499,4 @@ def test_command_looks_the_ssh_host_key_up_under_the_plain_host_name(
             assert "Host key verification failed" in stderr_with(known_hosts)
     finally:
         server.terminate()
-        server.wait(10)
+        server.wait(HANG_LIMIT_S)
