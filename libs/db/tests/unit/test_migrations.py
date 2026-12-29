@@ -547,6 +547,16 @@ def _narrowed_role(
     revision: str = helpers.BASELINE_REVISION,
 ) -> None:
     """Replace the runtime roles with the app role and one narrowed role."""
+    _narrowed_role_revisions(monkeypatch, {revision: tables}, revision=revision)
+
+
+def _narrowed_role_revisions(
+    monkeypatch: pytest.MonkeyPatch,
+    tables: helpers.RevisionTableListing,
+    *,
+    revision: str = helpers.BASELINE_REVISION,
+) -> None:
+    """Replace the runtime roles with the app role and one per-revision narrowed role."""
     role = helpers.RuntimeRole(
         "narrow_role",
         "PLATFORM_NARROW_ROLE",
@@ -609,7 +619,7 @@ def test_the_worker_role_is_granted_its_listing_and_nothing_else(
     op = RecordingOp()
     helpers.grant_narrowed_roles(op, helpers.BASELINE_REVISION)
     *grants, execute = op.statements
-    assert len(grants) == len(helpers.WORKER_TABLES)
+    assert len(grants) == len(helpers.WORKER_TABLES[helpers.BASELINE_REVISION])
     assert all(s.endswith(" TO platform_worker") for s in grants)
     # The columns are listed in test_db_privileges.py; here only the shape of the
     # statements: one per table, the whole-table privilege first.
@@ -748,6 +758,357 @@ def test_a_listing_may_grant_what_the_protection_leaves(
     assert len(grants) == 2
 
 
+def test_a_later_revision_grants_only_its_own_narrowed_privileges_and_merges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    later = "9002_add_note"
+    _narrowed_role_revisions(
+        monkeypatch,
+        {
+            helpers.BASELINE_REVISION: {
+                "runs": (
+                    "SELECT",
+                    helpers.ColumnPrivilege("INSERT", ("id", "status")),
+                    helpers.ColumnPrivilege("UPDATE", ("status",)),
+                ),
+                "workflows": ("SELECT",),
+            },
+            later: {
+                "runs": (
+                    helpers.ColumnPrivilege("INSERT", ("note",)),
+                    helpers.ColumnPrivilege("UPDATE", ("note",)),
+                ),
+                "tasks": ("SELECT",),
+            },
+        },
+    )
+    baseline_op = RecordingOp()
+    helpers.grant_narrowed_roles(baseline_op, helpers.BASELINE_REVISION)
+    *baseline_grants, execute = baseline_op.statements
+    assert baseline_grants == [
+        "GRANT SELECT, INSERT (id, status), UPDATE (status) ON public.runs TO platform_narrow",
+        "GRANT SELECT ON public.workflows TO platform_narrow",
+    ]
+    assert "DO $narrowed_execute$" in execute
+
+    later_op = RecordingOp()
+    helpers.grant_narrowed_roles(later_op, later)
+    assert later_op.statements == [
+        "GRANT INSERT (note), UPDATE (note) ON public.runs TO platform_narrow",
+        "GRANT SELECT ON public.tasks TO platform_narrow",
+    ]
+
+    baseline_only = helpers.narrowed_runtime_roles([helpers.BASELINE_REVISION])
+    assert baseline_only == {
+        "platform_narrow": {
+            "runs": (
+                "SELECT",
+                helpers.ColumnPrivilege("INSERT", ("id", "status")),
+                helpers.ColumnPrivilege("UPDATE", ("status",)),
+            ),
+            "workflows": ("SELECT",),
+        }
+    }
+    expected_merged = {
+        "platform_narrow": {
+            "runs": (
+                "SELECT",
+                helpers.ColumnPrivilege("INSERT", ("id", "status", "note")),
+                helpers.ColumnPrivilege("UPDATE", ("status", "note")),
+            ),
+            "workflows": ("SELECT",),
+            "tasks": ("SELECT",),
+        }
+    }
+    assert (
+        helpers.narrowed_runtime_roles([helpers.BASELINE_REVISION, later])
+        == expected_merged
+    )
+    assert helpers.narrowed_runtime_roles() == expected_merged
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "message"),
+    [
+        ({"runs": ("SELECT",)}, {"runs": ("SELECT",)}, "more than once"),
+        (
+            {"runs": ("SELECT",)},
+            {"runs": (helpers.ColumnPrivilege("SELECT", ("id",)),)},
+            "more than once",
+        ),
+        (
+            {"runs": (helpers.ColumnPrivilege("SELECT", ("id",)),)},
+            {"runs": ("SELECT",)},
+            "more than once",
+        ),
+        (
+            {"runs": (helpers.ColumnPrivilege("INSERT", ("id", "status")),)},
+            {"runs": (helpers.ColumnPrivilege("INSERT", ("status",)),)},
+            "twice",
+        ),
+    ],
+)
+def test_cross_revision_conflicts_in_narrowed_tables_are_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    first: helpers.TableListing,
+    second: helpers.TableListing,
+    message: str,
+) -> None:
+    later = "9002_conflict"
+    _narrowed_role_revisions(
+        monkeypatch, {helpers.BASELINE_REVISION: first, later: second}
+    )
+    for target in (helpers.BASELINE_REVISION, later):
+        op = RecordingOp()
+        with pytest.raises(ValueError, match=message):
+            helpers.grant_narrowed_roles(op, target)
+        assert op.statements == []
+    with pytest.raises(ValueError, match=message):
+        helpers.narrowed_runtime_roles()
+
+
+@pytest.mark.parametrize(
+    ("tables", "message"),
+    [
+        ({helpers.BASELINE_REVISION: {}}, "no table is listed"),
+        ({helpers.BASELINE_REVISION: {"runs": ()}}, "no privilege is listed"),
+        (
+            {helpers.BASELINE_REVISION: {"runs": ("SELECT", "SELECT")}},
+            "more than once",
+        ),
+        (
+            {
+                helpers.BASELINE_REVISION: {
+                    "runs": (helpers.ColumnPrivilege("INSERT", ()),)
+                }
+            },
+            "no column is listed",
+        ),
+        (
+            {
+                helpers.BASELINE_REVISION: {
+                    "runs": (helpers.ColumnPrivilege("INSERT", ("id", "id")),)
+                }
+            },
+            "twice",
+        ),
+        (
+            {helpers.BASELINE_REVISION: {"BAD TABLE": ("SELECT",)}},
+            "unsafe table name",
+        ),
+        (
+            {helpers.BASELINE_REVISION: {"runs": ("TRUNCATE",)}},
+            "not a privilege",
+        ),
+        (
+            {
+                helpers.BASELINE_REVISION: {
+                    "runs": (helpers.ColumnPrivilege("DELETE", ("id",)),)
+                }
+            },
+            "cannot be limited to columns",
+        ),
+    ],
+)
+def test_merged_tables_validates_directly(
+    tables: helpers.RevisionTableListing, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        helpers.merged_tables(tables)
+
+
+def test_merged_tables_with_empty_revisions_returns_empty() -> None:
+    assert helpers.merged_tables(helpers.WORKER_TABLES, []) == {}
+
+
+def test_revoke_privilege_removes_and_narrows_rights_across_revisions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rev2 = "9002_narrow"
+    rev3 = "9003_drop_update"
+    _narrowed_role_revisions(
+        monkeypatch,
+        {
+            helpers.BASELINE_REVISION: {
+                "workflows": ("SELECT",),
+                "runs": (
+                    "SELECT",
+                    helpers.ColumnPrivilege("UPDATE", ("status", "ended_at")),
+                ),
+            },
+            rev2: {
+                "workflows": (
+                    helpers.RevokePrivilege("SELECT"),
+                    helpers.ColumnPrivilege("SELECT", ("id", "name")),
+                ),
+                "runs": (helpers.RevokePrivilege("UPDATE", ("ended_at",)),),
+            },
+            rev3: {
+                "runs": (helpers.RevokePrivilege("UPDATE"),),
+            },
+        },
+    )
+    op2 = RecordingOp()
+    helpers.grant_narrowed_roles(op2, rev2)
+    assert op2.statements == [
+        "REVOKE SELECT ON public.workflows FROM platform_narrow",
+        "GRANT SELECT (id, name) ON public.workflows TO platform_narrow",
+        "REVOKE UPDATE (ended_at) ON public.runs FROM platform_narrow",
+    ]
+    assert helpers.narrowed_runtime_roles([helpers.BASELINE_REVISION, rev2]) == {
+        "platform_narrow": {
+            "workflows": (helpers.ColumnPrivilege("SELECT", ("id", "name")),),
+            "runs": ("SELECT", helpers.ColumnPrivilege("UPDATE", ("status",))),
+        }
+    }
+    op3 = RecordingOp()
+    helpers.grant_narrowed_roles(op3, rev3)
+    assert op3.statements == ["REVOKE UPDATE ON public.runs FROM platform_narrow"]
+    assert helpers.narrowed_runtime_roles() == {
+        "platform_narrow": {
+            "workflows": (helpers.ColumnPrivilege("SELECT", ("id", "name")),),
+            "runs": ("SELECT",),
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("tables", "message"),
+    [
+        (
+            {
+                helpers.BASELINE_REVISION: {"runs": ("SELECT",)},
+                "9002_bad": {"runs": (helpers.RevokePrivilege("UPDATE"),)},
+            },
+            "not granted by an earlier revision",
+        ),
+        (
+            {
+                helpers.BASELINE_REVISION: {"runs": ("SELECT",)},
+                "9002_bad": {"runs": (helpers.RevokePrivilege("SELECT", ("id",)),)},
+            },
+            "whole-table SELECT",
+        ),
+        (
+            {
+                helpers.BASELINE_REVISION: {
+                    "runs": (helpers.ColumnPrivilege("UPDATE", ("status",)),)
+                },
+                "9002_bad": {
+                    "runs": (helpers.RevokePrivilege("UPDATE", ("ended_at",)),)
+                },
+            },
+            "not granted by an earlier revision",
+        ),
+        (
+            {
+                helpers.BASELINE_REVISION: {"runs": ("SELECT",)},
+                "9002_bad": {
+                    "runs": (
+                        helpers.RevokePrivilege("SELECT"),
+                        helpers.RevokePrivilege("SELECT"),
+                    )
+                },
+            },
+            "revoked more than once",
+        ),
+        (
+            {
+                helpers.BASELINE_REVISION: {"runs": ("DELETE",)},
+                "9002_bad": {"runs": (helpers.RevokePrivilege("DELETE", ("id",)),)},
+            },
+            "cannot be limited to columns",
+        ),
+    ],
+)
+def test_invalid_revokes_are_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    tables: helpers.RevisionTableListing,
+    message: str,
+) -> None:
+    _narrowed_role_revisions(monkeypatch, tables)
+    op = RecordingOp()
+    with pytest.raises(ValueError, match=message):
+        helpers.grant_narrowed_roles(op, "9002_bad")
+    assert op.statements == []
+
+
+def test_cross_revision_protection_requires_revoke(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rev2 = "9002_protect_runs"
+    monkeypatch.setattr(
+        helpers,
+        "APPEND_ONLY_TABLES",
+        {**helpers.APPEND_ONLY_TABLES, "runs": rev2},
+    )
+    _narrowed_role_revisions(
+        monkeypatch,
+        {helpers.BASELINE_REVISION: {"runs": ("SELECT", "UPDATE")}},
+    )
+    op = RecordingOp()
+    with pytest.raises(ValueError, match="taken away from every runtime role"):
+        helpers.grant_narrowed_roles(op, helpers.BASELINE_REVISION)
+    assert op.statements == []
+    with pytest.raises(ValueError, match="taken away from every runtime role"):
+        helpers.narrowed_runtime_roles()
+    assert helpers.narrowed_runtime_roles([helpers.BASELINE_REVISION]) == {
+        "platform_narrow": {"runs": ("SELECT", "UPDATE")}
+    }
+
+    # Revoking UPDATE in rev2 makes the listing valid.
+    _narrowed_role_revisions(
+        monkeypatch,
+        {
+            helpers.BASELINE_REVISION: {"runs": ("SELECT", "UPDATE")},
+            rev2: {"runs": (helpers.RevokePrivilege("UPDATE"),)},
+        },
+    )
+    op2 = RecordingOp()
+    helpers.grant_narrowed_roles(op2, rev2)
+    assert op2.statements == ["REVOKE UPDATE ON public.runs FROM platform_narrow"]
+
+
+def test_later_narrowed_role_across_revisions_and_order_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rev1 = "9002_intro"
+    rev2 = "9003_expand"
+    _narrowed_role_revisions(
+        monkeypatch,
+        {rev1: {"runs": ("SELECT",)}, rev2: {"tasks": ("SELECT",)}},
+        revision=rev1,
+    )
+    assert helpers.narrowed_runtime_roles([helpers.BASELINE_REVISION]) == {}
+    assert helpers.narrowed_runtime_roles([helpers.BASELINE_REVISION, rev1]) == {
+        "platform_narrow": {"runs": ("SELECT",)}
+    }
+    assert helpers.narrowed_runtime_roles([helpers.BASELINE_REVISION, rev1, rev2]) == {
+        "platform_narrow": {"runs": ("SELECT",), "tasks": ("SELECT",)}
+    }
+
+    # A narrowed role introduced with no tables yet still gets CHECK execute SQL.
+    _narrowed_role_revisions(monkeypatch, {}, revision=rev1)
+    op = RecordingOp()
+    helpers.grant_narrowed_roles(op, rev1)
+    assert len(op.statements) == 1
+    assert "DO $narrowed_execute$" in op.statements[0]
+
+    # A listing before the role's introducing revision is refused.
+    _narrowed_role_revisions(
+        monkeypatch,
+        {
+            helpers.BASELINE_REVISION: {"runs": ("SELECT",)},
+            rev1: {"tasks": ("SELECT",)},
+        },
+        revision=rev1,
+    )
+    bad_op = RecordingOp()
+    with pytest.raises(ValueError, match="before its introducing revision"):
+        helpers.grant_narrowed_roles(bad_op, helpers.BASELINE_REVISION)
+    assert bad_op.statements == []
+
+
 def test_the_decision_window_and_clearing_rule_render_and_validate() -> None:
     op = RecordingOp()
     helpers.create_human_decision_trigger(
@@ -844,7 +1205,7 @@ def test_runtime_roles_default_to_the_app_and_worker_roles(
     assert helpers.app_role() == helpers.runtime_roles()[0]
     assert helpers.wide_runtime_roles() == ("platform_app",)
     assert helpers.narrowed_runtime_roles() == {
-        "platform_worker": helpers.WORKER_TABLES
+        "platform_worker": helpers.WORKER_TABLES[helpers.BASELINE_REVISION]
     }
     assert [role.revision for role in helpers.RUNTIME_ROLES] == [
         helpers.BASELINE_REVISION
@@ -852,7 +1213,7 @@ def test_runtime_roles_default_to_the_app_and_worker_roles(
 
 
 def test_the_worker_role_lists_what_it_reads_and_what_it_writes() -> None:
-    tables = helpers.WORKER_TABLES
+    tables = helpers.narrowed_runtime_roles()["platform_worker"]
     import_columns = {"origin", "import_batch_id", "imported_at"}
 
     def columns(table: str) -> dict[str, tuple[str, ...]]:
@@ -957,7 +1318,7 @@ def test_the_wide_and_narrowed_lists_follow_the_revision_that_introduced_a_role(
         "PLATFORM_LATER_ROLE",
         "platform_later",
         revision="9001_later",
-        tables={"runs": ("SELECT",)},
+        tables={"9001_later": {"runs": ("SELECT",)}},
     )
     monkeypatch.setattr(helpers, "RUNTIME_ROLES", (*helpers.RUNTIME_ROLES, later))
     _default_role_names(monkeypatch)

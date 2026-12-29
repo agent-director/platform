@@ -77,9 +77,31 @@ class ColumnPrivilege:
     columns: tuple[str, ...]
 
 
-# What a ``tables`` listing names per table: a privilege on the whole table (a
-# string) or on some columns (a ``ColumnPrivilege``).
+@dataclass(frozen=True)
+class RevokePrivilege:
+    """A privilege taken away from a narrowed role by a later revision.
+
+    ``privilege`` is one of ``TABLE_DEFAULT_PRIVILEGES``. With ``columns``
+    empty, revokes the privilege on the whole table (or all remaining column
+    grants of it). With ``columns`` non-empty, revokes those columns from an
+    earlier ``ColumnPrivilege`` of the same ``privilege`` (``COLUMN_PRIVILEGES``
+    only).
+    """
+
+    privilege: str
+    columns: tuple[str, ...] = ()
+
+
+# What a merged ``tables`` listing holds per table: a privilege on the whole
+# table (a string) or on some columns (a ``ColumnPrivilege``).
 TableListing = Mapping[str, tuple[str | ColumnPrivilege, ...]]
+# What one revision's entry in a narrowed role's ``tables`` mapping may name:
+# a grant (string or ``ColumnPrivilege``) or a revoke (``RevokePrivilege``).
+RevisionEntry = str | ColumnPrivilege | RevokePrivilege
+RevisionTableDelta = Mapping[str, tuple[RevisionEntry, ...]]
+# Per-revision ``tables`` listings for a narrowed role, in revision order: each
+# revision id maps to the grants and revokes that revision applies.
+RevisionTableListing = Mapping[str, RevisionTableDelta]
 
 
 @dataclass(frozen=True)
@@ -94,42 +116,40 @@ class RuntimeRole:
     table the owner creates, ``SELECT`` on every view and the column ``UPDATE``
     of every append-only table. A role with ``tables`` is narrowed: it gets no
     default privileges and no view privilege, and exactly the privileges that
-    ``tables`` lists for each table, on the whole table or on named columns,
-    which ``grant_narrowed_roles`` grants. A table that is not listed is out of
-    its reach, also one that a later revision creates. A privilege that an entry
-    gives for named columns only (a ``ColumnPrivilege``) does not reach a column
-    that no entry names, one added later included; a privilege on the whole table
-    does reach it. Both kinds get schema ``USAGE``,
+    ``tables`` lists for each applied revision, on the whole table or on named
+    columns, which ``grant_narrowed_roles`` grants. A table that is not listed
+    is out of its reach, also one that a later revision creates. A privilege
+    that an entry gives for named columns only (a ``ColumnPrivilege``) does not
+    reach a column that no entry names, one added later included; a privilege on
+    the whole table does reach it. Both kinds get schema ``USAGE``,
     ``SELECT`` on ``alembic_version``, ``CONNECT`` on the database and
     ``EXECUTE`` on every CHECK function.
 
-    A ``tables`` listing carries no revision per privilege; see ``WORKER_TABLES``
-    for what that means for an edit.
+    ``tables`` maps each revision id (in revision order) to the
+    ``RevisionTableDelta`` of grants and revokes that revision applies;
+    ``narrowed_runtime_roles`` merges the deltas of the applied revisions.
     """
 
     x_key: str
     env_key: str
     default: str
     revision: str = field(kw_only=True)
-    tables: TableListing | None = field(default=None, kw_only=True)
+    tables: RevisionTableListing | None = field(default=None, kw_only=True)
 
 
 # The rules below hold from the revision each entry names. Before the runner
 # applies a pending revision it judges the database by the entries of the
-# revisions already applied (``runtime_roles``, ``update_columns``,
-# ``append_only_tables`` and ``delete_guarded_tables`` take them), so a release may
-# add an entry; afterwards it applies them all.
+# revisions already applied (``runtime_roles``, ``narrowed_runtime_roles``,
+# ``update_columns``, ``append_only_tables`` and ``delete_guarded_tables`` take
+# them), so a release may add an entry; afterwards it applies them all.
 BASELINE_REVISION = "0001_baseline"
 
-# What the worker role may do: read the definitions a run executes and write
-# its runs and their events. It holds nothing on identities, credentials, outside
-# accounts, areas, deployments, audit events or decisions. The listing is the
-# whole grant: the role gets no default privileges, so a table added later is out
-# of its reach until it is listed here. The listing carries no revision per
-# privilege: it is edited in place with the baseline until the first release. The
-# runner holds the role to the listing as it stands, so changing a released role's
-# listing needs a revision per privilege first (as ``APPEND_ONLY_UPDATE_COLUMNS``
-# has), or a database that lacks the change would be refused.
+# What the worker role may do, keyed by the revision that grants each entry:
+# read the definitions a run executes and write its runs and their events. It
+# holds nothing on identities, credentials, outside accounts, areas,
+# deployments, audit events or decisions. The listing is the whole grant: the
+# role gets no default privileges, so a table added later is out of its reach
+# until a revision lists it here and calls ``grant_narrowed_roles(op, revision)``.
 #
 # The column lists are allow-lists, written out and never computed as "every
 # column but": a column that nobody lists stays out of the worker's reach for the
@@ -140,107 +160,109 @@ BASELINE_REVISION = "0001_baseline"
 # but ``credential_id`` and ``account_id``, and ``credential_set`` tells it only
 # whether the binding has a credential. ``SELECT`` on the whole of ``runs`` and
 # ``run_events`` reaches a column added later; their ``INSERT`` and ``UPDATE`` do not.
-WORKER_TABLES: TableListing = {
-    **dict.fromkeys(
-        (
-            "projects",
-            "tasks",
-            "workflows",
-            "workflow_nodes",
-            "workflow_edges",
-            "blocks",
-            "block_integration_requirements",
-            "integrations",
-            "agents",
-            "agent_instruction_profiles",
-            "agent_variants",
-            "instruction_profiles",
-            "variants",
-            "logical_models",
-            "project_agent_bindings",
-            "project_block_bindings",
-            "project_logical_model_bindings",
-            "project_instruction_profile_bindings",
-            "project_variant_bindings",
-            "project_workflow_bindings",
+WORKER_TABLES: RevisionTableListing = {
+    BASELINE_REVISION: {
+        **dict.fromkeys(
+            (
+                "projects",
+                "tasks",
+                "workflows",
+                "workflow_nodes",
+                "workflow_edges",
+                "blocks",
+                "block_integration_requirements",
+                "integrations",
+                "agents",
+                "agent_instruction_profiles",
+                "agent_variants",
+                "instruction_profiles",
+                "variants",
+                "logical_models",
+                "project_agent_bindings",
+                "project_block_bindings",
+                "project_logical_model_bindings",
+                "project_instruction_profile_bindings",
+                "project_variant_bindings",
+                "project_workflow_bindings",
+            ),
+            ("SELECT",),
         ),
-        ("SELECT",),
-    ),
-    "project_integration_bindings": (
-        ColumnPrivilege(
+        "project_integration_bindings": (
+            ColumnPrivilege(
+                "SELECT",
+                (
+                    "id",
+                    "owner_id",
+                    "project_id",
+                    "integration_id",
+                    "name",
+                    "access",
+                    "credential_set",
+                    "auto_created",
+                    "config",
+                    "version",
+                    "created_at",
+                    "updated_at",
+                    "origin",
+                    "import_batch_id",
+                    "imported_at",
+                ),
+            ),
+        ),
+        "runs": (
             "SELECT",
-            (
-                "id",
-                "owner_id",
-                "project_id",
-                "integration_id",
-                "name",
-                "access",
-                "credential_set",
-                "auto_created",
-                "config",
-                "version",
-                "created_at",
-                "updated_at",
-                "origin",
-                "import_batch_id",
-                "imported_at",
+            ColumnPrivilege(
+                "INSERT",
+                (
+                    "id",
+                    "owner_id",
+                    "project_id",
+                    "task_id",
+                    "temporal_workflow_id",
+                    "temporal_run_id",
+                    "parent_run_id",
+                    "workflow_id",
+                    "workflow_version",
+                    "workflow_profile",
+                    "status",
+                    "current_node_key",
+                    "state_object_key",
+                    "started_at",
+                    "ended_at",
+                    "created_at",
+                    "updated_at",
+                ),
+            ),
+            ColumnPrivilege(
+                "UPDATE",
+                (
+                    "status",
+                    "current_node_key",
+                    "state_object_key",
+                    "ended_at",
+                    "updated_at",
+                ),
             ),
         ),
-    ),
-    "runs": (
-        "SELECT",
-        ColumnPrivilege(
-            "INSERT",
-            (
-                "id",
-                "owner_id",
-                "project_id",
-                "task_id",
-                "temporal_workflow_id",
-                "temporal_run_id",
-                "parent_run_id",
-                "workflow_id",
-                "workflow_version",
-                "workflow_profile",
-                "status",
-                "current_node_key",
-                "state_object_key",
-                "started_at",
-                "ended_at",
-                "created_at",
-                "updated_at",
+        "run_events": (
+            "SELECT",
+            ColumnPrivilege(
+                "INSERT",
+                (
+                    "id",
+                    "owner_id",
+                    "project_id",
+                    "run_id",
+                    "seq",
+                    "event_type",
+                    "node_key",
+                    "payload",
+                    "payload_object_key",
+                    "occurred_at",
+                ),
             ),
         ),
-        ColumnPrivilege(
-            "UPDATE",
-            (
-                "status",
-                "current_node_key",
-                "state_object_key",
-                "ended_at",
-                "updated_at",
-            ),
-        ),
-    ),
-    "run_events": (
-        "SELECT",
-        ColumnPrivilege(
-            "INSERT",
-            (
-                "id",
-                "owner_id",
-                "project_id",
-                "run_id",
-                "seq",
-                "event_type",
-                "node_key",
-                "payload",
-                "payload_object_key",
-                "occurred_at",
-            ),
-        ),
-    ),
+    },
 }
 
 # A role without ``tables`` receives the default table and sequence privileges,
@@ -488,18 +510,176 @@ def wide_runtime_roles(revisions: Collection[str] | None = None) -> tuple[str, .
     )
 
 
+def _validate_columns(privilege: str, table: str, columns: tuple[str, ...]) -> None:
+    if privilege not in COLUMN_PRIVILEGES:
+        raise ValueError(
+            f"{privilege} cannot be limited to columns "
+            f"({', '.join(COLUMN_PRIVILEGES)}), table {table!r}"
+        )
+    if len(set(columns)) != len(columns):
+        raise ValueError(f"a column is listed twice for {privilege} on table {table!r}")
+    for column in columns:
+        validate_identifier(column, "column name")
+
+
+def _validate_privilege_entry(table: str, entry: RevisionEntry) -> str:
+    privilege = (
+        entry.privilege
+        if isinstance(entry, (ColumnPrivilege, RevokePrivilege))
+        else entry
+    )
+    if privilege not in TABLE_DEFAULT_PRIVILEGES:
+        raise ValueError(
+            f"{privilege!r} is not a privilege a runtime role is granted "
+            f"on a table ({', '.join(TABLE_DEFAULT_PRIVILEGES)})"
+        )
+    if isinstance(entry, ColumnPrivilege):
+        if not entry.columns:
+            raise ValueError(f"no column is listed for {privilege} on table {table!r}")
+        _validate_columns(privilege, table, entry.columns)
+    elif isinstance(entry, RevokePrivilege) and entry.columns:
+        _validate_columns(privilege, table, entry.columns)
+    return privilege
+
+
+def _apply_revoke(
+    table_privs: dict[str, list[str] | None], table: str, entry: RevokePrivilege
+) -> None:
+    if entry.privilege not in table_privs:
+        raise ValueError(
+            f"cannot revoke {entry.privilege} on table {table!r}: "
+            "not granted by an earlier revision"
+        )
+    if not entry.columns:
+        del table_privs[entry.privilege]
+        return
+    existing = table_privs[entry.privilege]
+    if existing is None:
+        raise ValueError(
+            f"cannot revoke columns of whole-table {entry.privilege} on table {table!r}; "
+            f"revoke {entry.privilege} on the whole table first"
+        )
+    for column in entry.columns:
+        if column not in existing:
+            raise ValueError(
+                f"cannot revoke {entry.privilege} on column {column!r} of table {table!r}: "
+                "not granted by an earlier revision"
+            )
+    remaining = [c for c in existing if c not in entry.columns]
+    if remaining:
+        table_privs[entry.privilege] = remaining
+    else:
+        del table_privs[entry.privilege]
+
+
+def _apply_grant(
+    table_privs: dict[str, list[str] | None], table: str, entry: str | ColumnPrivilege
+) -> None:
+    if isinstance(entry, ColumnPrivilege):
+        existing = table_privs.get(entry.privilege)
+        if entry.privilege in table_privs and existing is None:
+            raise ValueError(
+                f"{entry.privilege} is listed more than once for table {table!r}"
+            )
+        if existing is None:
+            table_privs[entry.privilege] = list(entry.columns)
+            return
+        if set(existing) & set(entry.columns):
+            raise ValueError(
+                f"a column is listed twice for {entry.privilege} on table {table!r}"
+            )
+        existing.extend(entry.columns)
+        return
+    if entry in table_privs:
+        raise ValueError(f"{entry} is listed more than once for table {table!r}")
+    table_privs[entry] = None
+
+
+def _merge_table_entries(
+    merged: dict[str, dict[str, list[str] | None]],
+    table: str,
+    entries: tuple[RevisionEntry, ...],
+) -> None:
+    validate_identifier(table, "table name")
+    if not entries:
+        raise ValueError(f"no privilege is listed for table {table!r}")
+    revokes: list[RevokePrivilege] = []
+    grants: list[str | ColumnPrivilege] = []
+    seen_revokes: set[str] = set()
+    seen_grants: set[str] = set()
+    for entry in entries:
+        privilege = _validate_privilege_entry(table, entry)
+        if isinstance(entry, RevokePrivilege):
+            if privilege in seen_revokes:
+                raise ValueError(
+                    f"{privilege} is revoked more than once for table {table!r}"
+                )
+            seen_revokes.add(privilege)
+            revokes.append(entry)
+        else:
+            if privilege in seen_grants:
+                raise ValueError(
+                    f"{privilege} is listed more than once for table {table!r}"
+                )
+            seen_grants.add(privilege)
+            grants.append(entry)
+    table_privs = merged.setdefault(table, {})
+    for revoke in revokes:
+        _apply_revoke(table_privs, table, revoke)
+    for grant in grants:
+        _apply_grant(table_privs, table, grant)
+    if not table_privs:
+        del merged[table]
+
+
+def merged_tables(
+    tables: RevisionTableListing,
+    revisions: Collection[str] | None = None,
+) -> dict[str, tuple[str | ColumnPrivilege, ...]]:
+    """Merge the per-revision listings of a narrowed role for ``revisions``.
+
+    When ``revisions`` is ``None``, every revision's listing is included. Each
+    revision's revokes apply before its grants, so a later revision may revoke
+    a privilege or narrow a whole-table privilege to specific columns. A
+    whole-table privilege cannot be repeated or combined with an active
+    ``ColumnPrivilege`` for the same privilege on the same table, and a column
+    cannot be listed twice for the same privilege on the same table.
+    """
+    merged: dict[str, dict[str, list[str] | None]] = {}
+    for rev, listing in tables.items():
+        if not listing:
+            raise ValueError(f"no table is listed for revision {rev!r}")
+        if revisions is not None and rev not in revisions:
+            continue
+        for table, entries in listing.items():
+            _merge_table_entries(merged, table, entries)
+    return {
+        table: tuple(
+            privilege if columns is None else ColumnPrivilege(privilege, tuple(columns))
+            for privilege, columns in table_privs.items()
+        )
+        for table, table_privs in merged.items()
+    }
+
+
 def narrowed_runtime_roles(
     revisions: Collection[str] | None = None,
 ) -> dict[str, TableListing]:
-    """The resolved name of each runtime role with ``tables``, with its ``tables``.
+    """The resolved name of each runtime role with ``tables``, with its merged listing.
 
-    The order, ``revisions`` and the refusals are those of ``runtime_roles``.
+    With ``revisions``, only the roles those revisions introduced, and for each
+    role only the privileges listed under those revisions. Validates that no
+    merged privilege is revoked by a protected table active in ``revisions``.
+    The order and the refusals are those of ``runtime_roles``.
     """
-    return {
-        name: role.tables
-        for name, role in _resolved_roles(revisions)
-        if role.tables is not None
-    }
+    result: dict[str, TableListing] = {}
+    for name, role in _resolved_roles(revisions):
+        if role.tables is None:
+            continue
+        merged = merged_tables(role.tables, revisions)
+        _check_protected_tables(merged, revisions)
+        result[name] = merged
+    return result
 
 
 def _grantees(roles: Sequence[str], what: str = "runtime role name") -> str:
@@ -694,66 +874,98 @@ def default_privilege_statements(owner: str, runtime_roles: Sequence[str]) -> li
     ]
 
 
+def _check_protected_tables(
+    tables: TableListing,
+    revisions: Collection[str] | None,
+) -> None:
+    """Refuse any privilege in ``tables`` that a protection helper revokes."""
+    protected = (
+        (set(append_only_tables(revisions)), set(APPEND_ONLY_REVOKED_PRIVILEGES)),
+        (set(delete_guarded_tables(revisions)), set(DELETE_GUARDED_REVOKED_PRIVILEGES)),
+    )
+    for table, entries in tables.items():
+        for entry in entries:
+            privilege = entry.privilege if isinstance(entry, ColumnPrivilege) else entry
+            for listed, revoked in protected:
+                if table in listed and privilege in revoked:
+                    raise ValueError(
+                        f"{privilege} on table {table!r} is taken away from "
+                        "every runtime role by its triggers"
+                    )
+
+
+def _format_privilege_spec(entry: RevisionEntry) -> str:
+    if isinstance(entry, (ColumnPrivilege, RevokePrivilege)) and entry.columns:
+        columns = ", ".join(
+            quote_identifier(column, "column name") for column in entry.columns
+        )
+        return f"{entry.privilege} ({columns})"
+    return entry.privilege if isinstance(entry, RevokePrivilege) else str(entry)
+
+
 def _narrowed_grant_statements(revision: str) -> list[str]:
     """The statements ``grant_narrowed_roles`` runs, checked but not executed."""
-    protected = (
-        (set(append_only_tables()), set(APPEND_ONLY_REVOKED_PRIVILEGES)),
-        (set(delete_guarded_tables()), set(DELETE_GUARDED_REVOKED_PRIVILEGES)),
-    )
     statements: list[str] = []
-    narrowed = narrowed_runtime_roles([revision])
-    for role, tables in narrowed.items():
-        role_q = quote_identifier(role, "runtime role name")
+    introduced: list[str] = []
+    for role_name, role in _resolved_roles(None):
+        if role.tables is None:
+            continue
+        rev_keys = list(role.tables)
+        if role.revision in rev_keys:
+            intro_index = rev_keys.index(role.revision)
+            if intro_index > 0:
+                raise ValueError(
+                    f"narrowed role {role_name!r} lists privileges for "
+                    f"{rev_keys[0]!r} before its introducing revision {role.revision!r}"
+                )
+        merged: dict[str, dict[str, list[str] | None]] = {}
+        seen_revs: set[str] = set()
+        effective: dict[str, tuple[str | ColumnPrivilege, ...]] = {}
+        for rev, listing in role.tables.items():
+            if not listing:
+                raise ValueError(f"no table is listed for revision {rev!r}")
+            for table, entries in listing.items():
+                _merge_table_entries(merged, table, entries)
+            seen_revs.add(rev)
+            effective = {
+                table: tuple(
+                    privilege
+                    if columns is None
+                    else ColumnPrivilege(privilege, tuple(columns))
+                    for privilege, columns in table_privs.items()
+                )
+                for table, table_privs in merged.items()
+            }
+            _check_protected_tables(effective, seen_revs)
+        _check_protected_tables(effective, None)
+        if role.revision == revision:
+            introduced.append(role_name)
+        tables = role.tables.get(revision)
+        if not tables:
+            continue
+        role_q = quote_identifier(role_name, "runtime role name")
         for table, entries in tables.items():
             table_q = qualified_table(table)
-            if not entries:
-                raise ValueError(f"no privilege is listed for table {table!r}")
-            seen: set[str] = set()
-            grants: list[str] = []
-            for entry in entries:
-                privilege = (
-                    entry.privilege if isinstance(entry, ColumnPrivilege) else entry
+            revokes = [
+                _format_privilege_spec(entry)
+                for entry in entries
+                if isinstance(entry, RevokePrivilege)
+            ]
+            grants = [
+                _format_privilege_spec(entry)
+                for entry in entries
+                if not isinstance(entry, RevokePrivilege)
+            ]
+            if revokes:
+                statements.append(
+                    f"REVOKE {', '.join(revokes)} ON {table_q} FROM {role_q}"
                 )
-                if privilege not in TABLE_DEFAULT_PRIVILEGES:
-                    raise ValueError(
-                        f"{privilege!r} is not a privilege a runtime role is granted "
-                        f"on a table ({', '.join(TABLE_DEFAULT_PRIVILEGES)})"
-                    )
-                if privilege in seen:
-                    raise ValueError(
-                        f"{privilege} is listed more than once for table {table!r}"
-                    )
-                seen.add(privilege)
-                for listed, revoked in protected:
-                    if table in listed and privilege in revoked:
-                        raise ValueError(
-                            f"{privilege} on table {table!r} is taken away from "
-                            "every runtime role by its triggers"
-                        )
-                if isinstance(entry, ColumnPrivilege):
-                    if privilege not in COLUMN_PRIVILEGES:
-                        raise ValueError(
-                            f"{privilege} cannot be limited to columns "
-                            f"({', '.join(COLUMN_PRIVILEGES)}), table {table!r}"
-                        )
-                    if not entry.columns:
-                        raise ValueError(
-                            f"no column is listed for {privilege} on table {table!r}"
-                        )
-                    if len(set(entry.columns)) != len(entry.columns):
-                        raise ValueError(
-                            f"a column is listed twice for {privilege} on table {table!r}"
-                        )
-                    columns = ", ".join(
-                        quote_identifier(column, "column name")
-                        for column in entry.columns
-                    )
-                    grants.append(f"{privilege} ({columns})")
-                else:
-                    grants.append(privilege)
-            statements.append(f"GRANT {', '.join(grants)} ON {table_q} TO {role_q}")
-    if narrowed:
-        names = ", ".join(quote_literal(role, "runtime role name") for role in narrowed)
+            if grants:
+                statements.append(f"GRANT {', '.join(grants)} ON {table_q} TO {role_q}")
+    if introduced:
+        names = ", ".join(
+            quote_literal(role_name, "runtime role name") for role_name in introduced
+        )
         statements.append(_check_function_execute_sql(names))
     return statements
 
@@ -799,23 +1011,29 @@ $narrowed_execute$
 
 
 def grant_narrowed_roles(op: Operations, revision: str) -> None:
-    """Grant each narrowed runtime role of ``revision`` its listed privileges.
+    """Apply each narrowed runtime role's grants and revokes listed for ``revision``.
 
-    ``revision`` is the id of the calling revision. It grants the roles whose
-    entry in ``RUNTIME_ROLES`` names it one ``GRANT`` per listed table, and
-    ``EXECUTE`` on every CHECK function that exists then, in one more statement.
-    A table's privileges, on the whole table or on named columns, are one
-    ``GRANT``. A revision calls this last, once its tables and functions exist;
-    a later revision that introduces a narrowed role calls it too, and the role
-    gets the CHECK functions of the earlier revisions as well. A revision that
-    introduces no narrowed role executes nothing. Nothing is executed before
-    every listing is checked: ``ValueError`` for a table with no privilege,
-    for a privilege outside ``TABLE_DEFAULT_PRIVILEGES``, for one listed twice
-    for a table, for one that ``APPEND_ONLY_REVOKED_PRIVILEGES`` or
-    ``DELETE_GUARDED_REVOKED_PRIVILEGES`` take away on a table of
-    ``APPEND_ONLY_TABLES`` or ``DELETE_GUARDED_TABLES``, and for a
-    ``ColumnPrivilege`` with no column, with a column twice or with a privilege
-    outside ``COLUMN_PRIVILEGES``.
+    ``revision`` is the id of the calling revision. For every narrowed role
+    whose ``tables`` mapping has an entry for ``revision``, it runs ``REVOKE``
+    for any ``RevokePrivilege`` entries and then ``GRANT`` for any table or
+    ``ColumnPrivilege`` entries, per listed table. For every narrowed role
+    whose ``RuntimeRole.revision`` equals ``revision``, it also grants
+    ``EXECUTE`` on every CHECK function that exists then, in one more
+    statement. A revision calls this last, once its tables, columns and
+    functions exist (or before dropping a column or table whose privileges it
+    revokes in the same revision); a later revision that adds a narrowed role
+    or changes a narrowed role's privileges calls it too. A revision that neither introduces
+    a narrowed role nor lists changes for one executes nothing. Nothing is
+    executed before every listing is checked: ``ValueError`` for an empty
+    revision or table listing, for a privilege outside
+    ``TABLE_DEFAULT_PRIVILEGES``, for one granted or revoked twice for a table
+    (within a revision or across active revisions), for a revoke of a privilege
+    or column not granted by an earlier revision, for a privilege that
+    ``APPEND_ONLY_REVOKED_PRIVILEGES`` or ``DELETE_GUARDED_REVOKED_PRIVILEGES``
+    take away on a protected table, for a ``ColumnPrivilege`` with no column,
+    for a column listed twice (within a revision or across active revisions),
+    for a column-scoped entry outside ``COLUMN_PRIVILEGES``, or for a revision
+    entry listed before its role's introducing revision in ``tables``.
     """
     for statement in _narrowed_grant_statements(revision):
         _execute(op, statement)

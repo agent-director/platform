@@ -11,10 +11,11 @@ applies Alembic, verifies the stored revision, re-asserts the grants again and
 checks the runtime roles once more. An empty database is marked before its first
 revision, and a schema without a mark once it is at head.
 
-Alembic checks the roles inside the transaction of the last revision
-(``migrations/env.py``), so a refusal rolls that revision back. Because the
-lock and the DDL share a session, losing the session rolls the DDL back
-together with the lock.
+Alembic checks the roles inside each applied revision's transaction
+(``migrations/env.py``; deferred to head when a later revision introduces a new
+runtime role), so a refusal rolls that revision back. Because the lock and the
+DDL share a session, losing the session rolls the DDL back together with the
+lock.
 """
 
 import contextlib
@@ -225,7 +226,16 @@ def _version_table_exists(conn: Connection) -> bool:
 def current_revision(conn: Connection) -> str | None:
     if not _version_table_exists(conn):
         return None
-    return MigrationContext.configure(conn).get_current_revision()
+    heads = MigrationContext.configure(conn).get_current_heads()
+    if not heads:
+        return None
+    if len(heads) > 1:
+        listed = ", ".join(sorted(heads))
+        raise SchemaAheadError(
+            f"public.alembic_version holds {len(heads)} revisions ({listed}); "
+            "only a single linear revision is supported"
+        )
+    return heads[0]
 
 
 def _pending_count(script: ScriptDirectory, current: str | None, head: str) -> int:
@@ -412,14 +422,15 @@ def _locked_upgrade(
     if current is not None:
         # Refused before any backup or DDL: a revision applied over a role
         # without its default privileges would leave its new tables ungranted.
-        # The database is judged by the rules of the revisions it holds; what a
-        # pending revision introduces is checked after the DDL.
+        # Before pending revisions run, the database is judged by the revisions
+        # it holds; at head every entry applies, matching the post-DDL check.
+        is_head = _pending_count(script, current, head) == 0
         runtime_grants.verify_runtime_role_grants(
-            conn, applied_revisions(script, current)
+            conn, None if is_head else applied_revisions(script, current)
         )
-    if current is not None and _pending_count(script, current, head) == 0:
-        _mark_if_missing(conn)
-        return UpgradeResult(UpgradeOutcome.UP_TO_DATE, current, head)
+        if is_head:
+            _mark_if_missing(conn)
+            return UpgradeResult(UpgradeOutcome.UP_TO_DATE, current, head)
 
     receipt: BackupReceipt | None = None
     if current is not None:
