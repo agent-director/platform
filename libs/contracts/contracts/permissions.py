@@ -61,8 +61,15 @@ MAX_EXTERNAL_RESOURCE_ID_LENGTH: Final[int] = 512
 MAX_PATH_SEGMENTS: Final[int] = 64
 MAX_PATH_SEGMENT_LENGTH: Final[int] = 256
 MAX_DISPLAY_LABEL_LENGTH: Final[int] = 256
-MAX_IDEMPOTENCY_KEY_LENGTH: Final[int] = 256
-MAX_STEP_KEY_LENGTH: Final[int] = 256
+MAX_ACTION_KEY_LENGTH: Final[int] = 600
+"""Shared upper bound for step, idempotency, and action keys.
+
+Covers a 128-character run or task id plus a 5-level nested 63-character slug path
+(319 characters) and visit/turn index suffixes while staying well within PostgreSQL's
+B-tree index tuple limit.
+"""
+MAX_IDEMPOTENCY_KEY_LENGTH: Final[int] = MAX_ACTION_KEY_LENGTH
+MAX_STEP_KEY_LENGTH: Final[int] = MAX_ACTION_KEY_LENGTH
 MAX_RATIONALE_LENGTH: Final[int] = 512
 MAX_DISCLOSURE_NOTE_LENGTH: Final[int] = 1024
 MAX_POLICY_REASON_LENGTH: Final[int] = 256

@@ -103,7 +103,7 @@ def test_a_run_request_survives_the_converter_unchanged() -> None:
     assert _round_trip(request, RunRequest) == request
 
 
-_REF = ObjectRef("k", "m", 1)
+_REF = ObjectRef("k", "k:" + "0" * 64, 1)
 
 
 def _decode(value: object, hint: Any) -> object:

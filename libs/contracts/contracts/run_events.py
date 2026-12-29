@@ -332,6 +332,22 @@ def _remove_named(text: str, values: list[int]) -> str:
     return text[:end] + _REMOVED if start < end else f"{text[:end].rstrip()} {_REMOVED}"
 
 
+def _has_opening_quote(text: str, start: int, body: str, tail: str) -> bool:
+    if '"' in body or "'" in body:
+        return True
+    if '"' not in tail and "'" not in tail:
+        return False
+    word_start = start
+    while word_start > 0 and not text[word_start - 1].isspace():
+        word_start -= 1
+    prefix = text[word_start:start]
+    return any(
+        quote in tail
+        and (not body or body.endswith("=") or tail.count(quote) > prefix.count(quote))
+        for quote in _QUOTES
+    )
+
+
 def _remove_parts(text: str, parts: Iterable[tuple[int, int, int]]) -> str:
     """Remove parts of words, each given as start, place where names count, and end."""
     kept: list[str] = []
@@ -343,7 +359,10 @@ def _remove_parts(text: str, parts: Iterable[tuple[int, int, int]]) -> str:
         if body.endswith(_REMOVED[:-1]):
             body += _REMOVED[-1]
         position = start + len(body)
-        if '"' in body or "'" in body or _NAME.search(text, names, position):
+        tail = text[position:end]
+        if _has_opening_quote(text, start, body, tail) or _NAME.search(
+            text, names, position
+        ):
             # A quoted or named value in this word can go on after the next blank.
             return "".join(kept)
     return "".join((*kept, text[position:]))

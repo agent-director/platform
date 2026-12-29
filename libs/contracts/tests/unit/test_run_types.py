@@ -1,11 +1,18 @@
-"""Tests for `RunRequest`."""
+"""Tests for `ObjectRef` and `RunRequest`."""
 
 import json
+from typing import Any
 
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from contracts.run_types import MAX_INPUT_DEPTH, RunRequest
+from contracts.run_types import (
+    MAX_COUNT,
+    MAX_INPUT_DEPTH,
+    MAX_OBJECT_KEY_LENGTH,
+    ObjectRef,
+    RunRequest,
+)
 
 _ID_BODY = "a" + "1" * 23
 _MARKER = "zz-marker-" + "7391"
@@ -192,3 +199,91 @@ def test_a_request_is_frozen_and_survives_json() -> None:
     with pytest.raises(ValidationError):
         _assign(request, "workflow_version", 5)
     assert RunRequest.model_validate_json(request.model_dump_json()) == request
+
+
+# ObjectRef
+
+_OBJECT_REF_ADAPTER = TypeAdapter(ObjectRef)
+_VALID_MAC = "k1:" + "0123456789abcdef" * 4
+
+
+@pytest.mark.parametrize(
+    ("key", "mac", "size"),
+    [
+        ("runs/run-1/step/out-" + "a" * 64, _VALID_MAC, 0),
+        ("runs/Run_A.1/output.json-" + "f" * 64, "key_2.v1-prod:" + "0" * 64, 42),
+        ("runs/run-1/out-1", "k:" + "0" * 64, MAX_COUNT),
+        ("a" * MAX_OBJECT_KEY_LENGTH, "x" * 64 + ":" + "9" * 64, 1),
+    ],
+)
+def test_object_ref_accepts_valid_keys_macs_and_sizes(
+    key: str, mac: str, size: int
+) -> None:
+    direct = ObjectRef(key=key, mac=mac, size=size)
+    decoded = _OBJECT_REF_ADAPTER.validate_python(
+        {"key": key, "mac": mac, "size": size}
+    )
+    from_json = _OBJECT_REF_ADAPTER.validate_json(_OBJECT_REF_ADAPTER.dump_json(direct))
+    assert direct == decoded == from_json
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"key": "", "mac": _VALID_MAC, "size": 1},
+        {"key": "a" * (MAX_OBJECT_KEY_LENGTH + 1), "mac": _VALID_MAC, "size": 1},
+        {"key": "../etc\x00", "mac": _VALID_MAC, "size": 1},
+        {"key": "runs/run-1/../run-2/out-1", "mac": _VALID_MAC, "size": 1},
+        {"key": "runs/a..b/out", "mac": _VALID_MAC, "size": 1},
+        {"key": "/runs/a", "mac": _VALID_MAC, "size": 1},
+        {"key": "runs/a/", "mac": _VALID_MAC, "size": 1},
+        {"key": "runs//a", "mac": _VALID_MAC, "size": 1},
+        {"key": "runs/./a", "mac": _VALID_MAC, "size": 1},
+        {"key": "runs/a b", "mac": _VALID_MAC, "size": 1},
+        {"key": "runs/a\nb", "mac": _VALID_MAC, "size": 1},
+        {"key": "runs/a\u00e9", "mac": _VALID_MAC, "size": 1},
+        {"key": 123, "mac": _VALID_MAC, "size": 1},
+        {"key": "runs/a", "mac": "not-a-mac", "size": 1},
+        {"key": "runs/a", "mac": "k:" + "0" * 63, "size": 1},
+        {"key": "runs/a", "mac": "k:" + "A" * 64, "size": 1},
+        {"key": "runs/a", "mac": ":" + "0" * 64, "size": 1},
+        {"key": "runs/a", "mac": "k" * 65 + ":" + "0" * 64, "size": 1},
+        {"key": "runs/a", "mac": "k/1:" + "0" * 64, "size": 1},
+        {"key": "runs/a", "mac": 123, "size": 1},
+        {"key": "runs/a", "mac": _VALID_MAC, "size": -1},
+        {"key": "runs/a", "mac": _VALID_MAC, "size": MAX_COUNT + 1},
+        {"key": "runs/a", "mac": _VALID_MAC, "size": True},
+        {"key": "runs/a", "mac": _VALID_MAC, "size": False},
+        {"key": "runs/a", "mac": _VALID_MAC, "size": "1"},
+        {"key": "runs/a", "mac": _VALID_MAC, "size": 1.0},
+    ],
+    ids=repr,
+)
+def test_object_ref_refuses_invalid_values_on_direct_init_and_decode(
+    bad: dict[str, Any],
+) -> None:
+    with pytest.raises(ValueError):
+        ObjectRef(**bad)
+    with pytest.raises(ValidationError):
+        _OBJECT_REF_ADAPTER.validate_python(bad)
+
+
+def test_object_ref_errors_do_not_repeat_the_rejected_input() -> None:
+    cases: list[dict[str, Any]] = [
+        {"key": f"../{_MARKER}\x00", "mac": _VALID_MAC, "size": 1},
+        {"key": "runs/a", "mac": _MARKER, "size": 1},
+        {"key": "runs/a", "mac": _VALID_MAC, "size": _MARKER},
+    ]
+    for bad in cases:
+        with pytest.raises(ValueError) as direct_err:
+            ObjectRef(**bad)
+        assert _MARKER not in str(direct_err.value)
+        with pytest.raises(ValidationError) as decode_err:
+            _OBJECT_REF_ADAPTER.validate_python(bad)
+        assert _MARKER not in str(decode_err.value)
+
+    with pytest.raises(ValidationError) as extra_err:
+        _OBJECT_REF_ADAPTER.validate_python(
+            {"key": "runs/a", "mac": _VALID_MAC, "size": 1, "extra": _MARKER}
+        )
+    assert _MARKER not in str(extra_err.value)

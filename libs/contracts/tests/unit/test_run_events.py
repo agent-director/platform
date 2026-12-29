@@ -1259,6 +1259,22 @@ _SCRUB_CASES: dict[str, tuple[str, str]] = {
         f'https://h/x?{_PASSWORD}="a {_PW}"',
         "https://h/x?[removed]",
     ),
+    "quoted-value-in-query-after-space": (
+        f'https://h/x?a=" {_PW}"',
+        "https://h/x?[removed]",
+    ),
+    "single-quoted-value-in-path-query-after-space": (
+        f"/path?a=' {_PW}'",
+        "/path?[removed]",
+    ),
+    "single-quoted-url-with-quoted-value-after-space": (
+        f"see 'https://h/x?a=' {_PW}'",
+        "see 'https://h/x?[removed]",
+    ),
+    "bare-quoted-query-after-space": (
+        f'https://h/x?" {_PW}"',
+        "https://h/x?[removed]",
+    ),
     "aws-session-key": (f"id {_aws('AS' + 'IA')}", "id [removed]"),
     "google-key": (f"key {_google()}", "key [removed]"),
     "jwt-start-with-an-early-escaped-slash": (

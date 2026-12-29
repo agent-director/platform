@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from contracts.permissions import (
     ENVELOPE_HASH_DOMAIN,
     GRANTABLE_ACTION_CLASSES,
+    MAX_ACTION_KEY_LENGTH,
     MAX_ARGUMENTS_BYTES,
     MAX_ARGUMENTS_DEPTH,
     MAX_ARGUMENTS_NODES,
@@ -626,7 +627,19 @@ def test_action_proposal_rejects_account_id_tainted_subject_ids_and_bad_fields()
     with pytest.raises(ValidationError):
         _sample_proposal(subject_ids={"check_id": "spoofed"})
 
-    # idempotency_key and step_key boundaries and invalid inputs.
+    # idempotency_key and step_key share MAX_ACTION_KEY_LENGTH (600) so a
+    # 5-level nested 63-char slug path (319 chars) plus a 128-char run_id and
+    # visit/turn suffix (449+ chars) is accepted.
+    assert MAX_ACTION_KEY_LENGTH == 600
+    assert MAX_IDEMPOTENCY_KEY_LENGTH == MAX_ACTION_KEY_LENGTH
+    assert MAX_STEP_KEY_LENGTH == MAX_ACTION_KEY_LENGTH
+    deep_step_key = "/".join(["s" * 63] * 5)
+    deep_idempotency_key = f"{'r' * 128}:{deep_step_key}:1"
+    deep_proposal = _sample_proposal(
+        idempotency_key=deep_idempotency_key, step_key=deep_step_key
+    )
+    assert deep_proposal.step_key == deep_step_key
+    assert deep_proposal.idempotency_key == deep_idempotency_key
     assert (
         len(
             _sample_proposal(

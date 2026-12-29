@@ -4,10 +4,11 @@ They are shared so that every one of those parties reads a run the same way.
 """
 
 import math
-from dataclasses import dataclass
+import re
 from typing import Annotated, Final
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -16,6 +17,7 @@ from pydantic import (
     ValidatorFunctionWrapHandler,
     WrapValidator,
 )
+from pydantic.dataclasses import dataclass
 
 from contracts.definitions import _INVALID_CHARACTER
 from contracts.uids import ProjectId, RunId, TaskId, UserId, WorkflowId
@@ -32,14 +34,45 @@ DefinitionVersion = Annotated[int, Field(strict=True, ge=1, le=2**31 - 1)]
 MAX_INPUT_DEPTH: Final = 64
 """The deepest nesting of a value in a run's input."""
 
-DECODING: Final = ConfigDict(extra="forbid")
+MAX_OBJECT_KEY_LENGTH: Final = 1024
+"""The maximum length of an `ObjectRef.key`, matching S3's 1024-byte key limit."""
+
+_OBJECT_KEY: Final = re.compile(r"[A-Za-z0-9/_.-]+")
+_OBJECT_MAC: Final = re.compile(r"[A-Za-z0-9._-]{1,64}:[0-9a-f]{64}")
+
+DECODING: Final = ConfigDict(extra="forbid", hide_input_in_errors=True)
 """How Pydantic decodes a dataclass that uses this: an unknown field is refused.
 
-The error of a failed decode can show the rejected value, also for a `RunError` or a
-`RunRequest` that is a part of another type, such as a dataclass, a list or a union.
-Do not log or send it. When the decode of an argument or a result fails in a
-workflow, Temporal does both, unless the worker withholds the text of failures.
+Rejected input values are omitted from the text of a `ValidationError`, though
+`errors()` and `json()` can still hold them, and so can a `ValidationError` when the
+dataclass is validated inside another type that does not set `hide_input_in_errors`.
+Do not log or send raw validation errors.
 """
+
+
+def _validate_object_key(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= MAX_OBJECT_KEY_LENGTH
+        or ".." in value
+        or _OBJECT_KEY.fullmatch(value) is None
+        or any(segment in ("", ".", "..") for segment in value.split("/"))
+    ):
+        raise ValueError(
+            f"object key must be 1 to {MAX_OBJECT_KEY_LENGTH} safe path characters "
+            "without empty, '.' or '..' segments"
+        )
+    return value
+
+
+def _validate_object_mac(value: object) -> str:
+    if not isinstance(value, str) or _OBJECT_MAC.fullmatch(value) is None:
+        raise ValueError("object mac must be <key_id>:<64 lowercase hex digits>")
+    return value
+
+
+ObjectKey = Annotated[str, Field(strict=True), AfterValidator(_validate_object_key)]
+ObjectMac = Annotated[str, Field(strict=True), AfterValidator(_validate_object_mac)]
 
 
 def _check_input(value: object, handler: ValidatorFunctionWrapHandler) -> object:
@@ -78,14 +111,12 @@ def _check_input(value: object, handler: ValidatorFunctionWrapHandler) -> object
     return checked
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, config=DECODING)
 class ObjectRef:
     """Where a stored object is, the fingerprint that proves it, and its size."""
 
-    __pydantic_config__ = DECODING
-
-    key: str
-    mac: str
+    key: ObjectKey
+    mac: ObjectMac
     size: Count
 
 
