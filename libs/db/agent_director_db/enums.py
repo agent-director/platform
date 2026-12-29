@@ -186,7 +186,7 @@ AccountKind = ACCOUNT_KIND.enum
 
 # The specification ladder enums are local to libs/db.
 TASK_ORIGIN = TextEnum(
-    "TaskOrigin", ["operator", "github_event", "supervisor", "agent"]
+    "TaskOrigin", ["operator", "external_event", "schedule", "supervisor", "agent"]
 )
 CHANGE_CLASS = TextEnum(
     "ChangeClass", ["structural", "behavioral", "security_or_governance"]

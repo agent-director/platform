@@ -1486,6 +1486,38 @@ def create_lineage_parent_trigger(op: Any, table: str) -> None:
     )
 
 
+def create_workflow_profile_no_downgrade_trigger(op: Any, table: str) -> None:
+    """Reject downgrading ``workflow_profile`` from ``full`` on automated tasks.
+
+    An ``external_event`` or ``schedule`` task at ``full`` may not be updated to
+    a lighter profile; a light task may still escalate to ``full`` when it
+    outgrows its profile. ``operator`` tasks retain profile override flexibility,
+    and ``supervisor`` and ``agent`` tasks are already restricted to ``full`` by
+    ``ck_tasks_light_profile_allowed_origin``.
+    """
+    function = _create_trigger_function(
+        op,
+        _derived_name(table, "agent_director_", "_workflow_profile_no_downgrade"),
+        "",
+        """
+  IF OLD.task_origin IN ('external_event', 'schedule')
+    AND OLD.workflow_profile = 'full'
+    AND NEW.workflow_profile <> 'full'
+  THEN
+    RAISE EXCEPTION 'external_event and schedule tasks cannot be downgraded from full'
+      USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NEW;""",
+    )
+    _create_trigger(
+        op,
+        table,
+        _derived_name(table, "", "_workflow_profile_no_downgrade"),
+        "BEFORE UPDATE OF workflow_profile",
+        function,
+    )
+
+
 def create_parent_first_trigger(
     op: Any,
     table: str,

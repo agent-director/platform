@@ -2748,7 +2748,7 @@ def _spec() -> None:
         *_provenance_checks("tasks"),
         _id_check("tasks", "task"),
         sa.CheckConstraint(
-            "task_origin IN ('operator', 'github_event', 'supervisor', 'agent')",
+            "task_origin IN ('operator', 'external_event', 'schedule', 'supervisor', 'agent')",
             name=op.f("ck_tasks_task_origin_values"),
         ),
         sa.CheckConstraint(
@@ -2759,9 +2759,13 @@ def _spec() -> None:
             "change_class IN ('structural', 'behavioral', 'security_or_governance')",
             name=op.f("ck_tasks_change_class_values"),
         ),
+        # The database cannot see whether a workflow is read-only; enforcing
+        # read-only workflows for external_event and schedule light profiles is
+        # not implemented here and belongs to standing task intake.
         sa.CheckConstraint(
-            "workflow_profile = 'full' OR task_origin = 'operator'",
-            name=op.f("ck_tasks_light_profile_needs_operator"),
+            "workflow_profile = 'full' OR task_origin IN "
+            "('operator', 'external_event', 'schedule')",
+            name=op.f("ck_tasks_light_profile_allowed_origin"),
         ),
         sa.CheckConstraint(
             "parent_task_id IS NOT NULL OR lineage_root_id = id",
@@ -3115,6 +3119,7 @@ def _spec() -> None:
         "tasks",
         ["id", "lineage_root_id", "task_origin", "project_id", "parent_task_id"],
     )
+    helpers.create_workflow_profile_no_downgrade_trigger(op, "tasks")
     helpers.make_append_only(
         op,
         "spec_artifacts",
