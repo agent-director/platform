@@ -1440,7 +1440,7 @@ def test_a_non_regular_credential_file_is_refused_without_blocking(
         os.mkfifo(target)
     else:
         target.mkdir()
-    with pytest.raises(BackupConfigError, match="password"):
+    with pytest.raises(BackupConfigError, match=r"password: not a regular file"):
         backup_set._credential(tmp_path, "password")
 
 
@@ -1659,7 +1659,7 @@ def test_a_refused_folder_is_left_alone_whenever_a_signal_arrives(
 
 def test_a_folder_that_cannot_be_created_is_refused(tmp_path: Path) -> None:
     with pytest.raises(BackupSetError, match="cannot use .*: No such file"):
-        backup_set._private_directory(tmp_path / "missing" / "work")
+        os.close(backup_set._open_private_directory(tmp_path / "missing" / "work"))
 
 
 def test_a_folder_of_another_user_is_refused_with_the_cure(
@@ -1668,7 +1668,7 @@ def test_a_folder_of_another_user_is_refused_with_the_cure(
     other = os.geteuid() + 1
     monkeypatch.setattr(backup_set.os, "geteuid", lambda: other)
     with pytest.raises(BackupSetError, match="such as one below it"):
-        backup_set._private_directory(tmp_path)
+        os.close(backup_set._open_private_directory(tmp_path))
 
 
 @pytest.mark.parametrize("chmod", [_ignore_mode, _refuse_mode])
@@ -1677,20 +1677,20 @@ def test_a_mount_that_keeps_no_modes_must_not_hold_plain_data(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: int,
-    chmod: Callable[[Path, int], None],
+    chmod: Callable[[int, int], None],
 ) -> None:
     folder = tmp_path / "work"
     folder.mkdir()
     folder.chmod(mode)
     monkeypatch.setattr(backup_set.os, "fchmod", chmod)
-    backup_set._private_directory(folder)
+    os.close(backup_set._open_private_directory(folder))
     refused = (
         pytest.raises(BackupSetError, match="cannot be made private")
         if mode & 0o077
         else contextlib.nullcontext()
     )
     with refused:
-        backup_set._private_directory(folder, for_plain_data=True)
+        os.close(backup_set._open_private_directory(folder, for_plain_data=True))
 
 
 # --- one run at a time ---------------------------------------------------------------

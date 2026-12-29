@@ -183,8 +183,8 @@ def test_encrypt_file_supports_explicit_dir_fds(tmp_path: Path) -> None:
     cipher_fd = os.open(cipher_dir, os.O_RDONLY | os.O_DIRECTORY)
     try:
         encrypted = backup_crypto.encrypt_file(
-            plain,
-            cipher,
+            Path("missing/data.dump"),
+            Path("missing/data.dump.age"),
             [str(identity.to_public())],
             plain_dir_fd=plain_fd,
             cipher_dir_fd=cipher_fd,

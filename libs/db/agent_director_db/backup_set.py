@@ -267,10 +267,6 @@ def _open_private_directory(path: Path, *, for_plain_data: bool = False) -> int:
     return fd
 
 
-def _private_directory(path: Path, *, for_plain_data: bool = False) -> None:
-    os.close(_open_private_directory(path, for_plain_data=for_plain_data))
-
-
 class Folder:
     """A folder of a backup command, which one run at a time can hold.
 
