@@ -99,6 +99,7 @@ class Permission(StrEnum):
     platform_admin_jobs_view = "platform.admin_jobs.view"
     platform_admin_jobs_manage = "platform.admin_jobs.manage"
     platform_legacy_config_manage = "platform.legacy_config.manage"
+    platform_permissions_revoke = "platform.permissions.revoke"
     project_view = "project.view"
     project_operate = "project.operate"
     project_usage_view = "project.usage.view"
@@ -124,6 +125,7 @@ PLATFORM_ROLE_PERMISSIONS: Mapping[PlatformRole, frozenset[Permission]] = (
                     Permission.platform_admin_jobs_view,
                     Permission.platform_admin_jobs_manage,
                     Permission.platform_legacy_config_manage,
+                    Permission.platform_permissions_revoke,
                 }
             ),
             PlatformRole.operator: frozenset(

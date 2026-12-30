@@ -21,6 +21,7 @@
     "platform.admin_jobs.view",
     "platform.catalog.manage",
     "platform.catalog.view",
+    "platform.permissions.revoke",
     "platform.projects.create",
     "platform.projects.list_all",
     "platform.usage.view",

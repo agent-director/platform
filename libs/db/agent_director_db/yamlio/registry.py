@@ -70,6 +70,12 @@ from agent_director_db.models.identity import (
     User,
     UserIdentity,
 )
+from agent_director_db.models.permissions import (
+    OutsideAction,
+    PermissionGrant,
+    PermissionGrantUse,
+    PermissionRequest,
+)
 from agent_director_db.models.policy import (
     OpenappaBattery,
     OpenappaBatteryRevision,
@@ -122,6 +128,7 @@ Render = Literal[
     "slug",
     "credential",
     "credential_ref",
+    "binding_name",
     "node_key",
     "numeric",
 ]
@@ -877,8 +884,8 @@ def _repo() -> Col:
 
 def _build_record_kinds() -> tuple[RecordKind, ...]:
     """The record kinds in load order: every reference points to an earlier kind
-    (or, within ``tasks``, ``runs`` and ``pr_operator_grades``, to an earlier level
-    of the same kind)."""
+    (or, within ``tasks``, ``runs``, ``pr_operator_grades`` and ``permission_grants``,
+    to an earlier level of the same kind)."""
     overrides = (
         "auto_advance_questions_to_research_override",
         "auto_advance_research_to_design_override",
@@ -950,6 +957,7 @@ def _build_record_kinds() -> tuple[RecordKind, ...]:
         Col("state_object_key", "state_object_key"),
         Col("started_at", "started_at", "time"),
         Col("ended_at", "ended_at", "time"),
+        Col("tainted_at", "tainted_at", "time"),
         *_STAMPS,
         self_reference="parent_run_id",
     )
@@ -1117,6 +1125,96 @@ def _build_record_kinds() -> tuple[RecordKind, ...]:
         omitted=(("event_type", IMPORT_EVENT_TYPE),),
         pointer=("subject_type", "subject_id"),
     )
+    permission_grants = _record(
+        "permission_grants",
+        PermissionGrant,
+        schemas.BundlePermissionGrant,
+        Col("binding", "binding_id", "binding_name", "project_integration_bindings"),
+        Col("account", "account_id", "slug", "outside_accounts"),
+        Col("action_class", "action_class"),
+        Col("tool_ref", "tool_ref"),
+        Col("targets", "targets", "json"),
+        Col("allow_when_tainted", "allow_when_tainted"),
+        Col("per_subject_max", "per_subject_max"),
+        Col("per_subject_kind", "per_subject_kind"),
+        Col("per_window_max", "per_window_max"),
+        Col("window_seconds", "window_seconds"),
+        Col("total_max", "total_max"),
+        Col("expires_at", "expires_at", "time"),
+        _user("granted_by", "granted_by_user_id"),
+        Col("grant_decision_id", "grant_decision_id"),
+        Col("supersedes_grant_id", "supersedes_grant_id"),
+        Col("revoked_at", "revoked_at", "time"),
+        _user("revoked_by", "revoked_by_user_id"),
+        Col("revoke_decision_id", "revoke_decision_id"),
+        Col("revoke_reason", "revoke_reason"),
+        Col("created_at", "created_at", "time"),
+        self_reference="supersedes_grant_id",
+    )
+    permission_grant_uses = _record(
+        "permission_grant_uses",
+        PermissionGrantUse,
+        schemas.BundlePermissionGrantUse,
+        Col("grant_id", "grant_id"),
+        Col("run_id", "run_id"),
+        Col("idempotency_key", "idempotency_key"),
+        Col("subject_key", "subject_key"),
+        Col("used_at", "used_at", "time"),
+    )
+    permission_requests = _record(
+        "permission_requests",
+        PermissionRequest,
+        schemas.BundlePermissionRequest,
+        Col("run_id", "run_id"),
+        Col("binding", "binding_id", "binding_name", "project_integration_bindings"),
+        Col("account", "account_id", "slug", "outside_accounts"),
+        Col("credential_ref", "credential_id", "credential_ref", "credentials"),
+        Col("action_class", "action_class"),
+        Col("tool_ref", "tool_ref"),
+        Col("target", "target", "json"),
+        Col("envelope_sha256", "envelope_sha256"),
+        Col("envelope_object_key", "envelope_object_key"),
+        Col("idempotency_key", "idempotency_key"),
+        Col("reason", "reason"),
+        Col("suggested_grant", "suggested_grant", "json"),
+        Col("status", "status"),
+        Col("decision_id", "decision_id"),
+        _user("decided_by", "decided_by_user_id"),
+        Col("decided_at", "decided_at", "time"),
+        Col("consumed_at", "consumed_at", "time"),
+        Col("expires_at", "expires_at", "time"),
+        Col("created_at", "created_at", "time"),
+    )
+    outside_actions = RecordKind(
+        name="outside_actions",
+        model=OutsideAction,
+        schema=schemas.BundleOutsideAction,
+        cols=(
+            _OWNER,
+            Col("project_id", "project_id"),
+            Col("run_id", "run_id"),
+            Col("step_key", "step_key"),
+            Col("idempotency_key", "idempotency_key"),
+            Col("caller_kind", "caller_kind"),
+            Col("action_class", "action_class"),
+            Col("tool_ref", "tool_ref"),
+            Col("binding_id", "binding_id"),
+            Col("account_id", "account_id"),
+            Col("credential_id", "credential_id"),
+            Col("represented_user_id", "represented_user_id"),
+            Col("envelope_sha256", "envelope_sha256"),
+            Col("envelope_object_key", "envelope_object_key"),
+            Col("permission_request_id", "permission_request_id"),
+            Col("grant_use_id", "grant_use_id"),
+            Col("status", "status"),
+            Col("started_at", "started_at", "time"),
+            Col("finished_at", "finished_at", "time"),
+            Col("external_ref", "external_ref"),
+            Col("error_code", "error_code"),
+        ),
+        natural_key=("id",),
+        excluded=dict(PROVENANCE),
+    )
     return (
         tasks,
         artifacts,
@@ -1125,12 +1223,16 @@ def _build_record_kinds() -> tuple[RecordKind, ...]:
         events,
         transitions,
         decisions,
+        permission_grants,
+        permission_grant_uses,
+        permission_requests,
         evaluations,
         checkpoints,
         symbols,
         grades,
         outcomes,
         strata,
+        outside_actions,
         audit,
     )
 
