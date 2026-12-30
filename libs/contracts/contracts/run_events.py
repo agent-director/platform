@@ -555,7 +555,6 @@ _SLUG = "[a-z0-9][a-z0-9-]{0,62}"
 _NODE_PATH_PATTERN = f"^{_SLUG}(?:/{_SLUG}){{0,4}}$"
 _NODE_PATH_RE = re.compile(_NODE_PATH_PATTERN)
 NodePath = Annotated[str, StringConstraints(pattern=_NODE_PATH_PATTERN)]
-_NodePath = NodePath
 _TYPE_NAME = r"^[A-Za-z_][A-Za-z0-9_]{0,127}$"
 
 RUN_OBJECT_KEY_MAX_LEN: Final = 512
@@ -633,7 +632,7 @@ class RunError(GuardedModel):
         Field(json_schema_extra={"maxItems": MAX_ERROR_ITEMS}),
     ] = ()
     nodes: Annotated[
-        tuple[_NodePath, ...],
+        tuple[NodePath, ...],
         AfterValidator(_first),
         Field(json_schema_extra={"maxItems": MAX_ERROR_ITEMS}),
     ] = ()
@@ -797,6 +796,28 @@ RUN_EVENT_PAYLOADS: Mapping[RunEventType, type[_EventPayload]] = MappingProxyTyp
 """The payload model of each event type."""
 
 
+def extract_event_payload_dict(payload: object) -> dict[str, Any]:
+    """Return a plain dict copy of ``payload``, capturing ``model_construct`` fields.
+
+    Raises ``ValueError`` when ``payload`` is neither a Pydantic model nor a mapping.
+    """
+    if isinstance(payload, BaseModel):
+        raw: dict[str, Any] = payload.model_dump(mode="python", warnings=False)
+        extras: tuple[Mapping[str, Any], ...] = (
+            (payload.__dict__, payload.model_extra)
+            if payload.model_extra
+            else (payload.__dict__,)
+        )
+        for source in extras:
+            for key, value in source.items():
+                if key not in raw:
+                    raw[key] = value
+        return raw
+    if isinstance(payload, Mapping):
+        return dict(payload)
+    raise ValueError("event payload must be a mapping or payload model")
+
+
 def validate_event_payload(
     event_type: RunEventType, payload: _EventPayload | Mapping[str, Any]
 ) -> _EventPayload:
@@ -806,20 +827,7 @@ def validate_event_payload(
     `model_construct` or `model_copy(update=...)` cannot bypass validation.
     """
     model_cls = RUN_EVENT_PAYLOADS[event_type]
-    if isinstance(payload, BaseModel):
-        raw: dict[str, Any] = payload.model_dump(mode="python", warnings=False)
-        # Include any attributes injected on a model_construct instance.
-        for key, value in payload.__dict__.items():
-            if key not in raw:
-                raw[key] = value
-        if payload.model_extra:
-            for key, value in payload.model_extra.items():
-                if key not in raw:
-                    raw[key] = value
-        return model_cls.model_validate(raw)
-    if isinstance(payload, Mapping):
-        return model_cls.model_validate(dict(payload))
-    raise ValueError("event payload must be a mapping or payload model")
+    return model_cls.model_validate(extract_event_payload_dict(payload))
 
 
 class RunEventRecord(GuardedModel):
@@ -829,7 +837,7 @@ class RunEventRecord(GuardedModel):
     its dumped form, so a payload built with `model_construct` is refused.
     """
 
-    model_config = ConfigDict(frozen=True, revalidate_instances="always")
+    model_config = _REVALIDATED
 
     seq: _Positive
     event_type: RunEventType

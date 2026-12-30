@@ -851,7 +851,7 @@ def test_an_explicit_none_follows_the_json_convention(world: World) -> None:
         engine.dispose()
 
 
-def test_a_run_event_payload_is_guarded_at_every_depth() -> None:
+def test_a_run_event_payload_refuses_unknown_fields_without_leaking_input() -> None:
     userinfo = "https://" + "u:p@h/"
     bad_payloads: list[object] = [
         {"credentials": {"a": 1}},
@@ -869,6 +869,35 @@ def test_a_run_event_payload_is_guarded_at_every_depth() -> None:
         assert caught.value.column == "payload"
         assert "u:p" not in str(caught.value)
         assert caught.value.__cause__ is None
+
+
+def test_a_free_form_guarded_payload_is_guarded_at_every_depth() -> None:
+    userinfo = "https://" + "u:p@h/"
+    bad_payloads: list[object] = [
+        {"credentials": {"a": 1}},
+        {"token": "x"},
+        {"a": {"api_key": "x"}},
+        {"a": [{"b": {"password": "x"}}]},
+        {"clientSecret": "x"},
+        {"a": {"x-api-key": "x"}},
+        {"url": userinfo},
+        {"a": [userinfo]},
+    ]
+    for payload in bad_payloads:
+        with pytest.raises(RowValidationError) as caught:
+            validate_row(AuditEvent, {"details": payload})
+        assert caught.value.column == "details"
+        assert "u:p" not in str(caught.value)
+        assert caught.value.__cause__ is None
+
+    # A secret-looking value under an ordinary key is NOT rejected here —
+    # free-form JSON guards reject forbidden keys and URL userinfo only.
+    good = {
+        "output": "ghp_" + "a" * 36,
+        "nested": {"node_key": "n1", "credential_ref": "c"},
+        "n": 3,
+    }
+    assert validate_row(AuditEvent, {"details": good})["details"] == good
 
 
 _EVENT_ERROR: dict[str, object] = {

@@ -14,14 +14,13 @@ through ``validate_row`` before executing SQL and omits ``occurred_at`` so the
 database clock fills it.
 """
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from types import MappingProxyType
 from typing import Any, Final, Literal, cast
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
 from sqlalchemy import (
     Connection,
     and_,
@@ -80,9 +79,9 @@ from contracts.run_events import (
     RunEventType,
     RunFailedPayload,
     RunReferenceField,
+    extract_event_payload_dict,
     is_node_path,
     is_run_object_key,
-    validate_event_payload,
 )
 from contracts.run_types import DECODING, RunRequest
 
@@ -171,17 +170,43 @@ class _UnsetType:
 _UNSET: Final = _UnsetType()
 
 
-class RunNotRecordable(RuntimeError):
+class RunNotRecordable(Exception):
     """Raised when a run cannot be recorded because its project or workflow is missing."""
 
 
-class RunIdentityConflict(RuntimeError):
+class RunIdentityConflict(Exception):
     """Raised when an existing run row conflicts with the requested identity."""
 
 
 # --- Frozen snapshot models ------------------------------------------------
 
 _FROZEN_MODEL = ConfigDict(frozen=True, extra="forbid")
+
+
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_value(v) for v in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_value(v) for v in value)
+    return value
+
+
+def _thaw_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _thaw_value(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_value(v) for v in value]
+    return value
+
+
+def _freeze_json_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+
+
+def _freeze_shallow_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    return MappingProxyType(dict(value))
 
 
 class FrozenEdge(BaseModel):
@@ -206,7 +231,18 @@ class FrozenNode(BaseModel):
     node_kind: str
     block_id: str | None
     child_workflow_id: str | None
-    parameter_overrides: dict[str, Any]
+    parameter_overrides: Mapping[str, Any]
+
+    @field_validator("parameter_overrides", mode="after")
+    @classmethod
+    def _freeze_parameter_overrides(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
+        return _freeze_json_mapping(value)
+
+    @field_serializer("parameter_overrides")
+    def _serialize_parameter_overrides(
+        self, value: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        return cast("dict[str, Any]", _thaw_value(value))
 
 
 class FrozenWorkflow(BaseModel):
@@ -235,9 +271,18 @@ class FrozenIntegrationBinding(BaseModel):
     integration_slug: str
     integration_version: int
     integration_kind: str
-    transport: dict[str, Any]
+    transport: Mapping[str, Any]
     provider: str | None
-    config: dict[str, Any]
+    config: Mapping[str, Any]
+
+    @field_validator("transport", "config", mode="after")
+    @classmethod
+    def _freeze_mappings(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
+        return _freeze_json_mapping(value)
+
+    @field_serializer("transport", "config")
+    def _serialize_mappings(self, value: Mapping[str, Any]) -> dict[str, Any]:
+        return cast("dict[str, Any]", _thaw_value(value))
 
 
 class FrozenBlock(BaseModel):
@@ -251,7 +296,7 @@ class FrozenBlock(BaseModel):
     version: int
     block_kind: str
     agent_id: str | None
-    contract: dict[str, Any]
+    contract: Mapping[str, Any]
     workspace_mode: str | None
     command: tuple[str, ...] | None
     inline_script: str | None
@@ -259,6 +304,15 @@ class FrozenBlock(BaseModel):
     override_logical_model_slug: str | None
     override_instructions: str | None
     integration_bindings: tuple[FrozenIntegrationBinding, ...]
+
+    @field_validator("contract", mode="after")
+    @classmethod
+    def _freeze_contract(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
+        return _freeze_json_mapping(value)
+
+    @field_serializer("contract")
+    def _serialize_contract(self, value: Mapping[str, Any]) -> dict[str, Any]:
+        return cast("dict[str, Any]", _thaw_value(value))
 
 
 class FrozenInstructionProfile(BaseModel):
@@ -311,9 +365,18 @@ class FrozenAgent(BaseModel):
     version: int
     logical_model_id: str
     logical_model_slug: str
-    default_tool_scope: dict[str, Any]
+    default_tool_scope: Mapping[str, Any]
     instruction_profiles: tuple[FrozenInstructionProfile, ...]
     variants: tuple[FrozenVariant, ...]
+
+    @field_validator("default_tool_scope", mode="after")
+    @classmethod
+    def _freeze_default_tool_scope(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
+        return _freeze_json_mapping(value)
+
+    @field_serializer("default_tool_scope")
+    def _serialize_default_tool_scope(self, value: Mapping[str, Any]) -> dict[str, Any]:
+        return cast("dict[str, Any]", _thaw_value(value))
 
 
 class Snapshot(BaseModel):
@@ -325,11 +388,20 @@ class Snapshot(BaseModel):
     project_id: str
     project_slug: str
     root_workflow_id: str
-    workflows: dict[str, FrozenWorkflow]
-    blocks: dict[str, FrozenBlock]
-    agents: dict[str, FrozenAgent]
-    logical_models: dict[str, FrozenLogicalModel]
+    workflows: Mapping[str, FrozenWorkflow]
+    blocks: Mapping[str, FrozenBlock]
+    agents: Mapping[str, FrozenAgent]
+    logical_models: Mapping[str, FrozenLogicalModel]
     definitions: tuple[RunDefinitionRef, ...]
+
+    @field_validator("workflows", "blocks", "agents", "logical_models", mode="after")
+    @classmethod
+    def _freeze_collections(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
+        return _freeze_shallow_mapping(value)
+
+    @field_serializer("workflows", "blocks", "agents", "logical_models")
+    def _serialize_collections(self, value: Mapping[str, Any]) -> dict[str, Any]:
+        return dict(value)
 
 
 # --- Result and record types -----------------------------------------------
@@ -583,13 +655,43 @@ def _count_expanded(
     return _visit(root_id)
 
 
-def _load_snapshot_in_tx(
-    connection: Connection, request: RunRequest
-) -> Snapshot | Refused:
+def _load_and_resolve_kind(
+    connection: Connection,
+    entity_cls: Any,
+    binding_cls: Any,
+    fk_col: str,
+    kind: KindName,
+    owner_id: str,
+    project_id: str,
+    raw_ids: set[str],
+    unmet: list[RunErrorDefinition],
+) -> tuple[dict[str, Mapping[Any, Any]], dict[str, Mapping[Any, Any]]]:
+    """Load project bindings and resolve all ``raw_ids`` for one non-integration kind."""
+    bound_by_id, override_by_global = _load_bound_entities(
+        connection, entity_cls, binding_cls, fk_col, owner_id, project_id
+    )
+    raw_rows = _load_entities_by_ids(
+        connection, entity_cls, owner_id, raw_ids, bound_by_id
+    )
+    by_orig_id: dict[str, Mapping[Any, Any]] = {}
+    by_resolved_id: dict[str, Mapping[Any, Any]] = {}
+    for eid in sorted(raw_ids):
+        resolved = _resolve_definition(
+            raw_rows[eid], kind, bound_by_id, override_by_global, unmet
+        )
+        by_orig_id[eid] = resolved
+        by_resolved_id[resolved["id"]] = resolved
+    return by_orig_id, by_resolved_id
+
+
+def _validate_snapshot_references(
+    connection: Connection,
+    request: RunRequest,
+) -> tuple[Mapping[Any, Any], Mapping[Any, Any]] | Refused:
+    """Validate project, root workflow, archived state, references, and version."""
     owner_id = request.owner_id
     project_id = request.project_id
 
-    # 1. Project and root workflow must exist for this owner.
     proj_t = Project.__table__
     project = (
         connection.execute(
@@ -619,7 +721,6 @@ def _load_snapshot_in_tx(
     if project["state"] == "archived":
         return Refused(error=RunError(code=RunErrorCode.project_archived))
 
-    # 2. Check task_id and parent_run_id references within the same project.
     invalid_fields: list[RunReferenceField] = []
     if request.task_id is not None:
         task_t = Task.__table__
@@ -654,7 +755,6 @@ def _load_snapshot_in_tx(
             fields=tuple(invalid_fields),
         )
 
-    # 3. Check requested workflow version.
     if requested_wf["version"] != request.workflow_version:
         return Refused(
             error=RunError(
@@ -665,9 +765,26 @@ def _load_snapshot_in_tx(
             )
         )
 
-    unmet: list[RunErrorDefinition] = []
+    return project, requested_wf
 
-    # 4. Load workflow bindings and resolve root workflow.
+
+@dataclass(frozen=True)
+class _WorkflowGraphData:
+    root_wf: Mapping[Any, Any]
+    loaded_wfs: dict[str, Mapping[Any, Any]]
+    nodes_by_wf: dict[str, list[Mapping[Any, Any]]]
+    edges_by_wf: dict[str, list[Mapping[Any, Any]]]
+    resolved_child_by_node: dict[str, str]
+
+
+def _load_workflow_graph(
+    connection: Connection,
+    owner_id: str,
+    project_id: str,
+    requested_wf: Mapping[Any, Any],
+    unmet: list[RunErrorDefinition],
+) -> _WorkflowGraphData | Refused:
+    """BFS reachable workflows with bounded row fetches, DP cap check, and edge validation."""
     wf_bound, wf_override = _load_bound_entities(
         connection,
         Workflow,
@@ -680,7 +797,6 @@ def _load_snapshot_in_tx(
         requested_wf, "workflows", wf_bound, wf_override, unmet
     )
 
-    # 5. BFS up to MAX_SNAPSHOT_DEPTH levels to load all reachable workflows, nodes, edges.
     loaded_wfs: dict[str, Mapping[Any, Any]] = {root_wf["id"]: root_wf}
     nodes_by_wf: dict[str, list[Mapping[Any, Any]]] = {}
     edges_by_wf: dict[str, list[Mapping[Any, Any]]] = {}
@@ -689,6 +805,10 @@ def _load_snapshot_in_tx(
 
     node_t = WorkflowNode.__table__
     edge_t = WorkflowEdge.__table__
+    max_distinct_nodes = MAX_SNAPSHOT_STEPS * MAX_SNAPSHOT_DEPTH
+    total_nodes = 0
+    total_block_nodes = 0
+    total_edges = 0
 
     for level in range(1, MAX_SNAPSHOT_DEPTH + 1):
         if not frontier:
@@ -698,6 +818,7 @@ def _load_snapshot_in_tx(
             nodes_by_wf.setdefault(wf_id, [])
             edges_by_wf.setdefault(wf_id, [])
 
+        remaining_nodes = max_distinct_nodes - total_nodes
         node_rows = (
             connection.execute(
                 select(node_t)
@@ -706,17 +827,30 @@ def _load_snapshot_in_tx(
                     node_t.c.workflow_id.in_(wf_ids),
                 )
                 .order_by(node_t.c.workflow_id, node_t.c.node_key)
+                .limit(remaining_nodes + 1)
             )
             .mappings()
             .all()
         )
+        if len(node_rows) > remaining_nodes:
+            return Refused(error=RunError(code=RunErrorCode.too_large))
+        total_nodes += len(node_rows)
+
         child_wf_ids: set[str] = set()
         for nrow in node_rows:
             entry = dict(nrow)
-            nodes_by_wf[entry["workflow_id"]].append(entry)
-            if entry["node_kind"] == "workflow" and entry["child_workflow_id"]:
+            wf_nodes = nodes_by_wf[entry["workflow_id"]]
+            wf_nodes.append(entry)
+            if len(wf_nodes) > MAX_SNAPSHOT_STEPS:
+                return Refused(error=RunError(code=RunErrorCode.too_large))
+            if entry["node_kind"] == "block":
+                total_block_nodes += 1
+                if total_block_nodes > MAX_SNAPSHOT_STEPS:
+                    return Refused(error=RunError(code=RunErrorCode.too_large))
+            elif entry["child_workflow_id"]:
                 child_wf_ids.add(entry["child_workflow_id"])
 
+        remaining_edges = MAX_SNAPSHOT_EDGES - total_edges
         edge_rows = (
             connection.execute(
                 select(edge_t)
@@ -727,33 +861,20 @@ def _load_snapshot_in_tx(
                 .order_by(
                     edge_t.c.workflow_id, edge_t.c.from_node_id, edge_t.c.position
                 )
+                .limit(remaining_edges + 1)
             )
             .mappings()
             .all()
         )
+        if len(edge_rows) > remaining_edges:
+            return Refused(error=RunError(code=RunErrorCode.too_large))
+        total_edges += len(edge_rows)
         for erow in edge_rows:
             entry = dict(erow)
-            cond = entry["condition"]
-            if cond is not None:
-                try:
-                    parse_condition(cond)
-                except ConditionError:
-                    bad_wf = loaded_wfs[entry["workflow_id"]]
-                    return Refused(
-                        error=RunError(
-                            code=RunErrorCode.engine_error,
-                            definitions=(
-                                RunErrorDefinition(
-                                    kind="workflows", slug=bad_wf["slug"]
-                                ),
-                            ),
-                        )
-                    )
             edges_by_wf[entry["workflow_id"]].append(entry)
 
         if not child_wf_ids:
             break
-
         if level == MAX_SNAPSHOT_DEPTH:
             return Refused(error=RunError(code=RunErrorCode.too_deep))
 
@@ -763,9 +884,8 @@ def _load_snapshot_in_tx(
         next_frontier: set[str] = set()
         resolved_map: dict[str, Mapping[Any, Any]] = {}
         for cid in sorted(child_wf_ids):
-            crow = raw_children[cid]
             resolved = _resolve_definition(
-                crow, "workflows", wf_bound, wf_override, unmet
+                raw_children[cid], "workflows", wf_bound, wf_override, unmet
             )
             resolved_map[cid] = resolved
             rid = resolved["id"]
@@ -782,55 +902,417 @@ def _load_snapshot_in_tx(
 
         frontier = next_frontier
 
-    # 6. Bottom-up DP count before expanding or loading further definitions.
     counts = _count_expanded(
         root_wf["id"], nodes_by_wf, edges_by_wf, resolved_child_by_node
     )
     if isinstance(counts, RunErrorCode):
         return Refused(error=RunError(code=counts))
 
-    # 7. Load blocks in one batch + project bindings/overrides.
+    # Validate stored edge conditions only after size/depth caps pass.
+    for wf_id in sorted(edges_by_wf):
+        for entry in edges_by_wf[wf_id]:
+            cond = entry["condition"]
+            if cond is not None:
+                try:
+                    parse_condition(cond)
+                except ConditionError:
+                    bad_wf = loaded_wfs[wf_id]
+                    return Refused(
+                        error=RunError(
+                            code=RunErrorCode.engine_error,
+                            definitions=(
+                                RunErrorDefinition(
+                                    kind="workflows", slug=bad_wf["slug"]
+                                ),
+                            ),
+                        )
+                    )
+
+    return _WorkflowGraphData(
+        root_wf=root_wf,
+        loaded_wfs=loaded_wfs,
+        nodes_by_wf=nodes_by_wf,
+        edges_by_wf=edges_by_wf,
+        resolved_child_by_node=resolved_child_by_node,
+    )
+
+
+def _resolve_integration_bindings(
+    connection: Connection,
+    owner_id: str,
+    project_id: str,
+    resolved_block_ids: list[str],
+    unmet: list[RunErrorDefinition],
+) -> tuple[dict[str, list[FrozenIntegrationBinding]], dict[str, Mapping[Any, Any]]]:
+    """Load block integration requirements and resolve project integration bindings.
+
+    Reads only worker-readable columns on ``project_integration_bindings``
+    (never ``credential_id`` or ``account_id``).
+    """
+    reqs_by_block: dict[str, list[Mapping[Any, Any]]] = {
+        bid: [] for bid in resolved_block_ids
+    }
+    req_integration_ids: set[str] = set()
+    if resolved_block_ids:
+        bir_t = BlockIntegrationRequirement.__table__
+        for row in (
+            connection.execute(
+                select(bir_t)
+                .where(
+                    bir_t.c.owner_id == owner_id,
+                    bir_t.c.block_id.in_(resolved_block_ids),
+                )
+                .order_by(bir_t.c.block_id, bir_t.c.name)
+            )
+            .mappings()
+            .all()
+        ):
+            reqs_by_block[row["block_id"]].append(row)
+            req_integration_ids.add(row["integration_id"])
+
+    resolved_bindings_by_block: dict[str, list[FrozenIntegrationBinding]] = {
+        bid: [] for bid in resolved_block_ids
+    }
+    used_integrations: dict[str, Mapping[Any, Any]] = {}
+    if not req_integration_ids:
+        return resolved_bindings_by_block, used_integrations
+
+    pib_t = ProjectIntegrationBinding.__table__
+    integ_t = Integration.__table__
+    project_integ_bindings = list(
+        connection.execute(
+            select(
+                pib_t.c.id,
+                pib_t.c.owner_id,
+                pib_t.c.project_id,
+                pib_t.c.integration_id,
+                pib_t.c.name,
+                pib_t.c.access,
+                pib_t.c.credential_set,
+                pib_t.c.config,
+                pib_t.c.version,
+            ).where(
+                pib_t.c.owner_id == owner_id,
+                pib_t.c.project_id == project_id,
+            )
+        )
+        .mappings()
+        .all()
+    )
+    bindings_by_name = {brow["name"]: brow for brow in project_integ_bindings}
+
+    all_integ_ids = set(req_integration_ids) | {
+        brow["integration_id"] for brow in project_integ_bindings
+    }
+    integrations_by_id: dict[str, Mapping[Any, Any]] = {
+        irow["id"]: irow
+        for irow in connection.execute(
+            select(integ_t).where(
+                integ_t.c.owner_id == owner_id,
+                integ_t.c.id.in_(sorted(all_integ_ids)),
+            )
+        )
+        .mappings()
+        .all()
+    }
+
+    overridden_ids = {
+        integrations_by_id[iid]["overrides_id"]
+        for iid in req_integration_ids
+        if integrations_by_id[iid]["overrides_id"] is not None
+        and integrations_by_id[iid]["overrides_id"] not in integrations_by_id
+    }
+    if overridden_ids:
+        for irow in (
+            connection.execute(
+                select(integ_t).where(
+                    integ_t.c.owner_id == owner_id,
+                    integ_t.c.id.in_(sorted(overridden_ids)),
+                )
+            )
+            .mappings()
+            .all()
+        ):
+            integrations_by_id[irow["id"]] = irow
+
+    bound_override_targets = {
+        integrations_by_id[brow["integration_id"]]["overrides_id"]
+        for brow in project_integ_bindings
+        if integrations_by_id[brow["integration_id"]]["overrides_id"] is not None
+    }
+
+    for bid in resolved_block_ids:
+        for req in reqs_by_block[bid]:
+            req_integ = integrations_by_id[req["integration_id"]]
+            overridden_slug = (
+                integrations_by_id[req_integ["overrides_id"]]["slug"]
+                if req_integ["overrides_id"] is not None
+                else None
+            )
+            # Rule (1): exact name, or (only when name == tool's own slug) default_binding_name.
+            binding = bindings_by_name.get(req["name"])
+            if binding is None and req["name"] == req_integ["slug"]:
+                fallback = default_binding_name(req_integ["slug"], overridden_slug)
+                if fallback != req["name"]:
+                    binding = bindings_by_name.get(fallback)
+            if binding is None:
+                unmet.append(
+                    RunErrorDefinition(kind="integrations", slug=req_integ["slug"])
+                )
+                continue
+
+            bound_integ = integrations_by_id[binding["integration_id"]]
+            # Rules (2)-(5): matching/override integration, no global+override ambiguity,
+            # sufficient access, and credential_set when provider is set.
+            if (
+                (
+                    bound_integ["id"] != req_integ["id"]
+                    and bound_integ["overrides_id"] != req_integ["id"]
+                )
+                or (
+                    bound_integ["is_global"]
+                    and bound_integ["id"] in bound_override_targets
+                )
+                or (req["access"] == "change" and binding["access"] != "change")
+                or (
+                    bound_integ["provider"] is not None
+                    and not binding["credential_set"]
+                )
+            ):
+                unmet.append(
+                    RunErrorDefinition(kind="integrations", slug=req_integ["slug"])
+                )
+                continue
+
+            used_integrations[bound_integ["id"]] = bound_integ
+            resolved_bindings_by_block[bid].append(
+                FrozenIntegrationBinding(
+                    requirement_name=req["name"],
+                    binding_id=binding["id"],
+                    binding_name=binding["name"],
+                    access=binding["access"],
+                    integration_id=bound_integ["id"],
+                    integration_slug=bound_integ["slug"],
+                    integration_version=bound_integ["version"],
+                    integration_kind=bound_integ["kind"],
+                    transport=bound_integ["transport"],
+                    provider=bound_integ["provider"],
+                    config=binding["config"],
+                )
+            )
+
+    return resolved_bindings_by_block, used_integrations
+
+
+def _build_frozen_snapshot(
+    project: Mapping[Any, Any],
+    graph: _WorkflowGraphData,
+    resolved_blocks_by_orig_id: Mapping[str, Mapping[Any, Any]],
+    resolved_blocks: Mapping[str, Mapping[Any, Any]],
+    resolved_agents_by_orig_id: Mapping[str, Mapping[Any, Any]],
+    resolved_agents: Mapping[str, Mapping[Any, Any]],
+    resolved_models_by_orig_id: Mapping[str, Mapping[Any, Any]],
+    resolved_models: Mapping[str, Mapping[Any, Any]],
+    resolved_profiles_by_orig_id: Mapping[str, Mapping[Any, Any]],
+    resolved_variants_by_orig_id: Mapping[str, Mapping[Any, Any]],
+    aip_by_agent: Mapping[str, Sequence[Mapping[Any, Any]]],
+    av_by_agent: Mapping[str, Sequence[str]],
+    resolved_bindings_by_block: Mapping[str, Sequence[FrozenIntegrationBinding]],
+    definitions: tuple[RunDefinitionRef, ...],
+) -> Snapshot:
+    """Assemble the deeply immutable ``Snapshot`` from resolved rows."""
+    frozen_workflows: dict[str, FrozenWorkflow] = {}
+    for wf_id, wrow in graph.loaded_wfs.items():
+        node_key_by_id = {n["id"]: n["node_key"] for n in graph.nodes_by_wf[wf_id]}
+        frozen_nodes = tuple(
+            FrozenNode(
+                id=n["id"],
+                node_key=n["node_key"],
+                node_kind=n["node_kind"],
+                block_id=(
+                    resolved_blocks_by_orig_id[n["block_id"]]["id"]
+                    if n["node_kind"] == "block" and n["block_id"] is not None
+                    else None
+                ),
+                child_workflow_id=(
+                    graph.resolved_child_by_node[n["id"]]
+                    if n["node_kind"] == "workflow"
+                    else None
+                ),
+                parameter_overrides=n["parameter_overrides"],
+            )
+            for n in graph.nodes_by_wf[wf_id]
+        )
+        frozen_edges = tuple(
+            FrozenEdge(
+                id=e["id"],
+                from_node_key=node_key_by_id[e["from_node_id"]],
+                to_node_key=node_key_by_id[e["to_node_id"]],
+                condition=e["condition"],
+                position=e["position"],
+            )
+            for e in graph.edges_by_wf[wf_id]
+        )
+        frozen_workflows[wf_id] = FrozenWorkflow(
+            id=wrow["id"],
+            slug=wrow["slug"],
+            name=wrow["name"],
+            version=wrow["version"],
+            nodes=frozen_nodes,
+            edges=frozen_edges,
+        )
+
+    frozen_models = {
+        mid: FrozenLogicalModel(
+            id=mrow["id"],
+            slug=mrow["slug"],
+            name=mrow["name"],
+            version=mrow["version"],
+            cache_enabled=mrow["cache_enabled"],
+        )
+        for mid, mrow in resolved_models.items()
+    }
+
+    frozen_agents: dict[str, FrozenAgent] = {}
+    for aid, arow in resolved_agents.items():
+        model_row = resolved_models_by_orig_id[arow["logical_model_id"]]
+        profiles = tuple(
+            FrozenInstructionProfile(
+                id=prow["id"],
+                slug=prow["slug"],
+                name=prow["name"],
+                version=prow["version"],
+                category=prow["category"],
+                body=prow["body"],
+                priority=link["priority"],
+                position=link["position"],
+            )
+            for link in aip_by_agent[aid]
+            for prow in (resolved_profiles_by_orig_id[link["instruction_profile_id"]],)
+        )
+        variants = tuple(
+            FrozenVariant(
+                id=vrow["id"],
+                slug=vrow["slug"],
+                name=vrow["name"],
+                version=vrow["version"],
+                prompt_prefix=vrow["prompt_prefix"],
+            )
+            for vid in av_by_agent[aid]
+            for vrow in (resolved_variants_by_orig_id[vid],)
+        )
+        frozen_agents[aid] = FrozenAgent(
+            id=arow["id"],
+            slug=arow["slug"],
+            name=arow["name"],
+            version=arow["version"],
+            logical_model_id=model_row["id"],
+            logical_model_slug=model_row["slug"],
+            default_tool_scope=arow["default_tool_scope"],
+            instruction_profiles=profiles,
+            variants=variants,
+        )
+
+    frozen_blocks: dict[str, FrozenBlock] = {}
+    for bid, brow in resolved_blocks.items():
+        override_model = (
+            resolved_models_by_orig_id[brow["override_logical_model_id"]]
+            if brow["override_logical_model_id"] is not None
+            else None
+        )
+        frozen_blocks[bid] = FrozenBlock(
+            id=brow["id"],
+            slug=brow["slug"],
+            name=brow["name"],
+            version=brow["version"],
+            block_kind=brow["block_kind"],
+            agent_id=(
+                resolved_agents_by_orig_id[brow["agent_id"]]["id"]
+                if brow["agent_id"] is not None
+                else None
+            ),
+            contract=brow["contract"],
+            workspace_mode=brow["workspace_mode"],
+            command=tuple(brow["command"]) if brow["command"] is not None else None,
+            inline_script=brow["inline_script"],
+            override_logical_model_id=(
+                override_model["id"] if override_model is not None else None
+            ),
+            override_logical_model_slug=(
+                override_model["slug"] if override_model is not None else None
+            ),
+            override_instructions=brow["override_instructions"],
+            integration_bindings=tuple(resolved_bindings_by_block[bid]),
+        )
+
+    return Snapshot(
+        project_id=project["id"],
+        project_slug=project["slug"],
+        root_workflow_id=graph.root_wf["id"],
+        workflows=frozen_workflows,
+        blocks=frozen_blocks,
+        agents=frozen_agents,
+        logical_models=frozen_models,
+        definitions=definitions,
+    )
+
+
+def _load_snapshot_in_tx(
+    connection: Connection, request: RunRequest
+) -> Snapshot | Refused:
+    owner_id = request.owner_id
+    project_id = request.project_id
+
+    validated = _validate_snapshot_references(connection, request)
+    if isinstance(validated, Refused):
+        return validated
+    project, requested_wf = validated
+
+    unmet: list[RunErrorDefinition] = []
+    graph = _load_workflow_graph(connection, owner_id, project_id, requested_wf, unmet)
+    if isinstance(graph, Refused):
+        return graph
+
     raw_block_ids = {
         n["block_id"]
-        for nodes in nodes_by_wf.values()
+        for nodes in graph.nodes_by_wf.values()
         for n in nodes
         if n["node_kind"] == "block" and n["block_id"] is not None
     }
-    block_bound, block_override = _load_bound_entities(
-        connection, Block, ProjectBlockBinding, "block_id", owner_id, project_id
+    resolved_blocks_by_orig_id, resolved_blocks = _load_and_resolve_kind(
+        connection,
+        Block,
+        ProjectBlockBinding,
+        "block_id",
+        "blocks",
+        owner_id,
+        project_id,
+        raw_block_ids,
+        unmet,
     )
-    raw_blocks = _load_entities_by_ids(
-        connection, Block, owner_id, raw_block_ids, block_bound
-    )
-    resolved_blocks_by_orig_id: dict[str, Mapping[Any, Any]] = {}
-    resolved_blocks: dict[str, Mapping[Any, Any]] = {}
-    for bid in sorted(raw_block_ids):
-        resolved = _resolve_definition(
-            raw_blocks[bid], "blocks", block_bound, block_override, unmet
-        )
-        resolved_blocks_by_orig_id[bid] = resolved
-        resolved_blocks[resolved["id"]] = resolved
 
-    # 8. Load agents in one batch + project bindings/overrides.
     raw_agent_ids = {
         b["agent_id"] for b in resolved_blocks.values() if b["agent_id"] is not None
     }
-    agent_bound, agent_override = _load_bound_entities(
-        connection, Agent, ProjectAgentBinding, "agent_id", owner_id, project_id
+    resolved_agents_by_orig_id, resolved_agents = _load_and_resolve_kind(
+        connection,
+        Agent,
+        ProjectAgentBinding,
+        "agent_id",
+        "agents",
+        owner_id,
+        project_id,
+        raw_agent_ids,
+        unmet,
     )
-    raw_agents = _load_entities_by_ids(
-        connection, Agent, owner_id, raw_agent_ids, agent_bound
-    )
-    resolved_agents_by_orig_id: dict[str, Mapping[Any, Any]] = {}
-    resolved_agents: dict[str, Mapping[Any, Any]] = {}
-    for aid in sorted(raw_agent_ids):
-        resolved = _resolve_definition(
-            raw_agents[aid], "agents", agent_bound, agent_override, unmet
-        )
-        resolved_agents_by_orig_id[aid] = resolved
-        resolved_agents[resolved["id"]] = resolved
 
-    # 9. Load agent_instruction_profiles (priority, position) and agent_variants.
+    if (
+        not unmet
+        and len(graph.loaded_wfs) + len(resolved_blocks) + len(resolved_agents)
+        > MAX_RUN_DEFINITIONS
+    ):
+        return Refused(error=RunError(code=RunErrorCode.too_large))
+
     resolved_agent_ids = sorted(resolved_agents.keys())
     aip_by_agent: dict[str, list[Mapping[Any, Any]]] = {
         aid: [] for aid in resolved_agent_ids
@@ -871,250 +1353,48 @@ def _load_snapshot_in_tx(
             av_by_agent[row["agent_id"]].append(row["variant_id"])
             raw_variant_ids.add(row["variant_id"])
 
-    # 10. Load logical models, instruction profiles, and variants in one batch each.
     raw_model_ids = {a["logical_model_id"] for a in resolved_agents.values()} | {
         b["override_logical_model_id"]
         for b in resolved_blocks.values()
         if b["override_logical_model_id"] is not None
     }
-    model_bound, model_override = _load_bound_entities(
+    resolved_models_by_orig_id, resolved_models = _load_and_resolve_kind(
         connection,
         LogicalModel,
         ProjectLogicalModelBinding,
         "logical_model_id",
+        "logical_models",
         owner_id,
         project_id,
+        raw_model_ids,
+        unmet,
     )
-    raw_models = _load_entities_by_ids(
-        connection, LogicalModel, owner_id, raw_model_ids, model_bound
-    )
-    resolved_models_by_orig_id: dict[str, Mapping[Any, Any]] = {}
-    resolved_models: dict[str, Mapping[Any, Any]] = {}
-    for mid in sorted(raw_model_ids):
-        resolved = _resolve_definition(
-            raw_models[mid], "logical_models", model_bound, model_override, unmet
-        )
-        resolved_models_by_orig_id[mid] = resolved
-        resolved_models[resolved["id"]] = resolved
-
-    profile_bound, profile_override = _load_bound_entities(
+    resolved_profiles_by_orig_id, resolved_profiles = _load_and_resolve_kind(
         connection,
         InstructionProfile,
         ProjectInstructionProfileBinding,
         "instruction_profile_id",
+        "instruction_profiles",
         owner_id,
         project_id,
+        raw_profile_ids,
+        unmet,
     )
-    raw_profiles = _load_entities_by_ids(
-        connection, InstructionProfile, owner_id, raw_profile_ids, profile_bound
-    )
-    resolved_profiles_by_orig_id: dict[str, Mapping[Any, Any]] = {}
-    resolved_profiles: dict[str, Mapping[Any, Any]] = {}
-    for pid in sorted(raw_profile_ids):
-        resolved = _resolve_definition(
-            raw_profiles[pid],
-            "instruction_profiles",
-            profile_bound,
-            profile_override,
-            unmet,
-        )
-        resolved_profiles_by_orig_id[pid] = resolved
-        resolved_profiles[resolved["id"]] = resolved
-
-    variant_bound, variant_override = _load_bound_entities(
+    resolved_variants_by_orig_id, resolved_variants = _load_and_resolve_kind(
         connection,
         Variant,
         ProjectVariantBinding,
         "variant_id",
+        "variants",
         owner_id,
         project_id,
+        raw_variant_ids,
+        unmet,
     )
-    raw_variants = _load_entities_by_ids(
-        connection, Variant, owner_id, raw_variant_ids, variant_bound
+
+    resolved_bindings_by_block, used_integrations = _resolve_integration_bindings(
+        connection, owner_id, project_id, sorted(resolved_blocks.keys()), unmet
     )
-    resolved_variants_by_orig_id: dict[str, Mapping[Any, Any]] = {}
-    resolved_variants: dict[str, Mapping[Any, Any]] = {}
-    for vid in sorted(raw_variant_ids):
-        resolved = _resolve_definition(
-            raw_variants[vid], "variants", variant_bound, variant_override, unmet
-        )
-        resolved_variants_by_orig_id[vid] = resolved
-        resolved_variants[resolved["id"]] = resolved
-
-    # 11. Load block integration requirements and project integration bindings
-    #     (ONLY worker-readable columns; never credential_id or account_id).
-    resolved_block_ids = sorted(resolved_blocks.keys())
-    reqs_by_block: dict[str, list[Mapping[Any, Any]]] = {
-        bid: [] for bid in resolved_block_ids
-    }
-    req_integration_ids: set[str] = set()
-    if resolved_block_ids:
-        bir_t = BlockIntegrationRequirement.__table__
-        for row in (
-            connection.execute(
-                select(bir_t)
-                .where(
-                    bir_t.c.owner_id == owner_id,
-                    bir_t.c.block_id.in_(resolved_block_ids),
-                )
-                .order_by(bir_t.c.block_id, bir_t.c.name)
-            )
-            .mappings()
-            .all()
-        ):
-            reqs_by_block[row["block_id"]].append(row)
-            req_integration_ids.add(row["integration_id"])
-
-    pib_t = ProjectIntegrationBinding.__table__
-    integ_t = Integration.__table__
-    # Explicit column projection matching WORKER_TABLES for project_integration_bindings.
-    project_integ_bindings: list[Mapping[Any, Any]] = []
-    bindings_by_name: dict[str, Mapping[Any, Any]] = {}
-    bound_override_targets: set[str] = set()
-    integrations_by_id: dict[str, Mapping[Any, Any]] = {}
-
-    if req_integration_ids:
-        binding_rows = (
-            connection.execute(
-                select(
-                    pib_t.c.id,
-                    pib_t.c.owner_id,
-                    pib_t.c.project_id,
-                    pib_t.c.integration_id,
-                    pib_t.c.name,
-                    pib_t.c.access,
-                    pib_t.c.credential_set,
-                    pib_t.c.config,
-                    pib_t.c.version,
-                ).where(
-                    pib_t.c.owner_id == owner_id,
-                    pib_t.c.project_id == project_id,
-                )
-            )
-            .mappings()
-            .all()
-        )
-        project_integ_bindings = list(binding_rows)
-        for brow in project_integ_bindings:
-            bindings_by_name[brow["name"]] = brow
-
-        all_integ_ids = set(req_integration_ids) | {
-            brow["integration_id"] for brow in project_integ_bindings
-        }
-        for irow in (
-            connection.execute(
-                select(integ_t).where(
-                    integ_t.c.owner_id == owner_id,
-                    integ_t.c.id.in_(sorted(all_integ_ids)),
-                )
-            )
-            .mappings()
-            .all()
-        ):
-            integrations_by_id[irow["id"]] = irow
-
-        # Load any global integrations overridden by a required integration
-        # (needed for default_binding_name(slug, overridden_slug)).
-        overridden_ids = {
-            integrations_by_id[iid]["overrides_id"]
-            for iid in req_integration_ids
-            if integrations_by_id[iid]["overrides_id"] is not None
-            and integrations_by_id[iid]["overrides_id"] not in integrations_by_id
-        }
-        if overridden_ids:
-            for irow in (
-                connection.execute(
-                    select(integ_t).where(
-                        integ_t.c.owner_id == owner_id,
-                        integ_t.c.id.in_(sorted(overridden_ids)),
-                    )
-                )
-                .mappings()
-                .all()
-            ):
-                integrations_by_id[irow["id"]] = irow
-
-        for brow in project_integ_bindings:
-            bound_integ = integrations_by_id[brow["integration_id"]]
-            if bound_integ["overrides_id"] is not None:
-                bound_override_targets.add(bound_integ["overrides_id"])
-
-    resolved_bindings_by_block: dict[str, list[FrozenIntegrationBinding]] = {
-        bid: [] for bid in resolved_block_ids
-    }
-    used_integrations: dict[str, Mapping[Any, Any]] = {}
-
-    for bid in resolved_block_ids:
-        for req in reqs_by_block[bid]:
-            req_integ = integrations_by_id[req["integration_id"]]
-            overridden_slug = (
-                integrations_by_id[req_integ["overrides_id"]]["slug"]
-                if req_integ["overrides_id"] is not None
-                else None
-            )
-            # Rule (1): exact name, or (only when name == tool's own slug) default_binding_name.
-            binding = bindings_by_name.get(req["name"])
-            if binding is None and req["name"] == req_integ["slug"]:
-                fallback = default_binding_name(req_integ["slug"], overridden_slug)
-                if fallback != req["name"]:
-                    binding = bindings_by_name.get(fallback)
-            if binding is None:
-                unmet.append(
-                    RunErrorDefinition(kind="integrations", slug=req_integ["slug"])
-                )
-                continue
-
-            bound_integ = integrations_by_id[binding["integration_id"]]
-            # Rule (2): bound integration must be the required one or an override of it.
-            if (
-                bound_integ["id"] != req_integ["id"]
-                and bound_integ["overrides_id"] != req_integ["id"]
-            ):
-                unmet.append(
-                    RunErrorDefinition(kind="integrations", slug=req_integ["slug"])
-                )
-                continue
-
-            # Rule (3): if it binds a global and the project also binds an override of
-            # that global, refuse as ambiguous (the override does not win).
-            if bound_integ["is_global"] and bound_integ["id"] in bound_override_targets:
-                unmet.append(
-                    RunErrorDefinition(kind="integrations", slug=req_integ["slug"])
-                )
-                continue
-
-            # Rule (4): binding access must cover requirement access.
-            if req["access"] == "change" and binding["access"] != "change":
-                unmet.append(
-                    RunErrorDefinition(kind="integrations", slug=req_integ["slug"])
-                )
-                continue
-
-            # Rule (5): a tool with a provider needs a binding with an account and a
-            # credential (reflected by credential_set; the DB trigger enforces account).
-            if bound_integ["provider"] is not None and not binding["credential_set"]:
-                unmet.append(
-                    RunErrorDefinition(kind="integrations", slug=req_integ["slug"])
-                )
-                continue
-
-            used_integrations[bound_integ["id"]] = bound_integ
-            resolved_bindings_by_block[bid].append(
-                FrozenIntegrationBinding(
-                    requirement_name=req["name"],
-                    binding_id=binding["id"],
-                    binding_name=binding["name"],
-                    access=binding["access"],
-                    integration_id=bound_integ["id"],
-                    integration_slug=bound_integ["slug"],
-                    integration_version=bound_integ["version"],
-                    integration_kind=bound_integ["kind"],
-                    transport=dict(bound_integ["transport"]),
-                    provider=bound_integ["provider"],
-                    config=dict(binding["config"]),
-                )
-            )
-
     if unmet:
         return Refused(
             error=RunError(
@@ -1123,169 +1403,37 @@ def _load_snapshot_in_tx(
             )
         )
 
-    # 12. Collect distinct definitions and enforce MAX_RUN_DEFINITIONS.
-    all_defs: list[RunDefinitionRef] = []
-    for row in loaded_wfs.values():
-        all_defs.append(_definition_ref("workflows", row))
-    for row in resolved_blocks.values():
-        all_defs.append(_definition_ref("blocks", row))
-    for row in resolved_agents.values():
-        all_defs.append(_definition_ref("agents", row))
-    for row in resolved_models.values():
-        all_defs.append(_definition_ref("logical_models", row))
-    for row in resolved_profiles.values():
-        all_defs.append(_definition_ref("instruction_profiles", row))
-    for row in resolved_variants.values():
-        all_defs.append(_definition_ref("variants", row))
-    for row in used_integrations.values():
-        all_defs.append(_definition_ref("integrations", row))
-
+    all_defs = [
+        _definition_ref(kind, row)
+        for kind, rows in (
+            ("workflows", graph.loaded_wfs),
+            ("blocks", resolved_blocks),
+            ("agents", resolved_agents),
+            ("logical_models", resolved_models),
+            ("instruction_profiles", resolved_profiles),
+            ("variants", resolved_variants),
+            ("integrations", used_integrations),
+        )
+        for row in rows.values()
+    ]
     if len(all_defs) > MAX_RUN_DEFINITIONS:
         return Refused(error=RunError(code=RunErrorCode.too_large))
 
     definitions = tuple(sorted(all_defs, key=lambda d: (d.kind, d.slug, d.id)))
-
-    # 13. Build the frozen Snapshot models.
-    frozen_workflows: dict[str, FrozenWorkflow] = {}
-    for wf_id, wrow in loaded_wfs.items():
-        node_key_by_id = {n["id"]: n["node_key"] for n in nodes_by_wf[wf_id]}
-        frozen_nodes = tuple(
-            FrozenNode(
-                id=n["id"],
-                node_key=n["node_key"],
-                node_kind=n["node_kind"],
-                block_id=(
-                    resolved_blocks_by_orig_id[n["block_id"]]["id"]
-                    if n["node_kind"] == "block" and n["block_id"] is not None
-                    else None
-                ),
-                child_workflow_id=(
-                    resolved_child_by_node[n["id"]]
-                    if n["node_kind"] == "workflow"
-                    else None
-                ),
-                parameter_overrides=dict(n["parameter_overrides"]),
-            )
-            for n in nodes_by_wf[wf_id]
-        )
-        frozen_edges = tuple(
-            FrozenEdge(
-                id=e["id"],
-                from_node_key=node_key_by_id[e["from_node_id"]],
-                to_node_key=node_key_by_id[e["to_node_id"]],
-                condition=e["condition"],
-                position=e["position"],
-            )
-            for e in edges_by_wf[wf_id]
-        )
-        frozen_workflows[wf_id] = FrozenWorkflow(
-            id=wrow["id"],
-            slug=wrow["slug"],
-            name=wrow["name"],
-            version=wrow["version"],
-            nodes=frozen_nodes,
-            edges=frozen_edges,
-        )
-
-    frozen_models = {
-        mid: FrozenLogicalModel(
-            id=mrow["id"],
-            slug=mrow["slug"],
-            name=mrow["name"],
-            version=mrow["version"],
-            cache_enabled=mrow["cache_enabled"],
-        )
-        for mid, mrow in resolved_models.items()
-    }
-
-    frozen_agents: dict[str, FrozenAgent] = {}
-    for aid, arow in resolved_agents.items():
-        model_row = resolved_models_by_orig_id[arow["logical_model_id"]]
-        profiles = tuple(
-            FrozenInstructionProfile(
-                id=resolved_profiles_by_orig_id[link["instruction_profile_id"]]["id"],
-                slug=resolved_profiles_by_orig_id[link["instruction_profile_id"]][
-                    "slug"
-                ],
-                name=resolved_profiles_by_orig_id[link["instruction_profile_id"]][
-                    "name"
-                ],
-                version=resolved_profiles_by_orig_id[link["instruction_profile_id"]][
-                    "version"
-                ],
-                category=resolved_profiles_by_orig_id[link["instruction_profile_id"]][
-                    "category"
-                ],
-                body=resolved_profiles_by_orig_id[link["instruction_profile_id"]][
-                    "body"
-                ],
-                priority=link["priority"],
-                position=link["position"],
-            )
-            for link in aip_by_agent[aid]
-        )
-        variants = tuple(
-            FrozenVariant(
-                id=resolved_variants_by_orig_id[vid]["id"],
-                slug=resolved_variants_by_orig_id[vid]["slug"],
-                name=resolved_variants_by_orig_id[vid]["name"],
-                version=resolved_variants_by_orig_id[vid]["version"],
-                prompt_prefix=resolved_variants_by_orig_id[vid]["prompt_prefix"],
-            )
-            for vid in av_by_agent[aid]
-        )
-        frozen_agents[aid] = FrozenAgent(
-            id=arow["id"],
-            slug=arow["slug"],
-            name=arow["name"],
-            version=arow["version"],
-            logical_model_id=model_row["id"],
-            logical_model_slug=model_row["slug"],
-            default_tool_scope=dict(arow["default_tool_scope"]),
-            instruction_profiles=profiles,
-            variants=variants,
-        )
-
-    frozen_blocks: dict[str, FrozenBlock] = {}
-    for bid, brow in resolved_blocks.items():
-        override_model = (
-            resolved_models_by_orig_id[brow["override_logical_model_id"]]
-            if brow["override_logical_model_id"] is not None
-            else None
-        )
-        frozen_blocks[bid] = FrozenBlock(
-            id=brow["id"],
-            slug=brow["slug"],
-            name=brow["name"],
-            version=brow["version"],
-            block_kind=brow["block_kind"],
-            agent_id=(
-                resolved_agents_by_orig_id[brow["agent_id"]]["id"]
-                if brow["agent_id"] is not None
-                else None
-            ),
-            contract=dict(brow["contract"]),
-            workspace_mode=brow["workspace_mode"],
-            command=tuple(brow["command"]) if brow["command"] is not None else None,
-            inline_script=brow["inline_script"],
-            override_logical_model_id=(
-                override_model["id"] if override_model is not None else None
-            ),
-            override_logical_model_slug=(
-                override_model["slug"] if override_model is not None else None
-            ),
-            override_instructions=brow["override_instructions"],
-            integration_bindings=tuple(resolved_bindings_by_block[bid]),
-        )
-
-    return Snapshot(
-        project_id=project["id"],
-        project_slug=project["slug"],
-        root_workflow_id=root_wf["id"],
-        workflows=frozen_workflows,
-        blocks=frozen_blocks,
-        agents=frozen_agents,
-        logical_models=frozen_models,
+    return _build_frozen_snapshot(
+        project=project,
+        graph=graph,
+        resolved_blocks_by_orig_id=resolved_blocks_by_orig_id,
+        resolved_blocks=resolved_blocks,
+        resolved_agents_by_orig_id=resolved_agents_by_orig_id,
+        resolved_agents=resolved_agents,
+        resolved_models_by_orig_id=resolved_models_by_orig_id,
+        resolved_models=resolved_models,
+        resolved_profiles_by_orig_id=resolved_profiles_by_orig_id,
+        resolved_variants_by_orig_id=resolved_variants_by_orig_id,
+        aip_by_agent=aip_by_agent,
+        av_by_agent=av_by_agent,
+        resolved_bindings_by_block=resolved_bindings_by_block,
         definitions=definitions,
     )
 
@@ -1419,20 +1567,10 @@ def _prepare_event_payload(event: RunEventRecord, run_id: str) -> dict[str, Any]
         raise RowValidationError(
             "event_type", "", "the value fails the run event type rule"
         ) from None
-    raw_payload: dict[str, Any]
-    if isinstance(event.payload, BaseModel):
-        raw_payload = event.payload.model_dump(mode="python", warnings=False)
-        for key, value in event.payload.__dict__.items():
-            if key not in raw_payload:
-                raw_payload[key] = value
-        if event.payload.model_extra:
-            for key, value in event.payload.model_extra.items():
-                if key not in raw_payload:
-                    raw_payload[key] = value
-    elif isinstance(event.payload, Mapping):
-        raw_payload = dict(event.payload)
-    else:
-        raise RowValidationError("payload", "", "the value is not JSON data")
+    try:
+        raw_payload = extract_event_payload_dict(event.payload)
+    except ValueError:
+        raise RowValidationError("payload", "", "the value is not JSON data") from None
 
     checked = validate_row(
         RunEvent,
@@ -1513,27 +1651,30 @@ def append_events(
 
     inserted = 0
     last_seq: int | None = None
-    event_prefix = prefix_for("run_events")
-    for event, payload in validated_events:
+    if validated_events:
+        event_prefix = prefix_for("run_events")
+        insert_rows = [
+            {
+                "id": make_id(event_prefix),
+                "owner_id": run_row["owner_id"],
+                "project_id": run_row["project_id"],
+                "run_id": run_row["id"],
+                "seq": event.seq,
+                "event_type": str(event.event_type),
+                "node_key": event.node_key,
+                "payload": payload,
+                "payload_object_key": event.payload_object_key,
+            }
+            for event, payload in validated_events
+        ]
         res = connection.execute(
             pg_insert(_RUN_EVENTS_INSERT_TABLE)
-            .values(
-                id=make_id(event_prefix),
-                owner_id=run_row["owner_id"],
-                project_id=run_row["project_id"],
-                run_id=run_row["id"],
-                seq=event.seq,
-                event_type=str(event.event_type),
-                node_key=event.node_key,
-                payload=payload,
-                payload_object_key=event.payload_object_key,
-            )
+            .values(insert_rows)
             .on_conflict_do_nothing(index_elements=["run_id", "seq"])
             .returning(_RUN_EVENTS_INSERT_TABLE.c.seq)
         )
-        if res.first() is not None:
-            inserted += 1
-        last_seq = event.seq if last_seq is None else max(last_seq, event.seq)
+        inserted = len(res.all())
+        last_seq = max(event.seq for event, _ in validated_events)
 
     updates: dict[str, Any] = {"updated_at": func.now()}
     if status is not None:
@@ -1552,6 +1693,22 @@ def append_events(
     return Written(inserted=inserted, last_seq=last_seq)
 
 
+def _validated_close_payload(run_id: str, code: RunErrorCode) -> dict[str, Any]:
+    checked = validate_row(
+        RunEvent,
+        {
+            "run_id": run_id,
+            "event_type": RunEventType.run_failed.value,
+            "node_key": None,
+            "payload": RunFailedPayload(error=RunError(code=code)).model_dump(
+                mode="json", exclude_none=True
+            ),
+            "payload_object_key": None,
+        },
+    )
+    return cast("dict[str, Any]", checked["payload"])
+
+
 def _close_locked_run(
     connection: Connection,
     run_id: str,
@@ -1566,21 +1723,7 @@ def _close_locked_run(
         )
     ).scalar_one()
     next_seq = int(max_seq) + 1
-
-    payload_model = validate_event_payload(
-        RunEventType.run_failed,
-        RunFailedPayload(error=RunError(code=code)),
-    )
-    checked = validate_row(
-        RunEvent,
-        {
-            "run_id": run_id,
-            "event_type": RunEventType.run_failed.value,
-            "node_key": None,
-            "payload": payload_model.model_dump(mode="json", exclude_none=True),
-            "payload_object_key": None,
-        },
-    )
+    payload = _validated_close_payload(run_id, code)
 
     connection.execute(
         pg_insert(_RUN_EVENTS_INSERT_TABLE).values(
@@ -1591,7 +1734,7 @@ def _close_locked_run(
             seq=next_seq,
             event_type=RunEventType.run_failed.value,
             node_key=None,
-            payload=checked["payload"],
+            payload=payload,
             payload_object_key=None,
         )
     )
@@ -1647,14 +1790,51 @@ def interrupt_open_runs(connection: Connection) -> int:
         .mappings()
         .all()
     )
-    for row in open_rows:
-        _close_locked_run(
-            connection,
-            row["id"],
-            row["owner_id"],
-            row["project_id"],
-            RunErrorCode.interrupted,
+    if not open_rows:
+        return 0
+
+    run_ids = [row["id"] for row in open_rows]
+    events_t = RunEvent.__table__
+    max_seq_by_run: dict[str, int] = {
+        row["run_id"]: int(row["max_seq"])
+        for row in connection.execute(
+            select(
+                events_t.c.run_id,
+                func.coalesce(func.max(events_t.c.seq), 0).label("max_seq"),
+            )
+            .where(events_t.c.run_id.in_(run_ids))
+            .group_by(events_t.c.run_id)
         )
+        .mappings()
+        .all()
+    }
+    payload = _validated_close_payload(run_ids[0], RunErrorCode.interrupted)
+    event_prefix = prefix_for("run_events")
+    event_rows = [
+        {
+            "id": make_id(event_prefix),
+            "owner_id": row["owner_id"],
+            "project_id": row["project_id"],
+            "run_id": row["id"],
+            "seq": max_seq_by_run.get(row["id"], 0) + 1,
+            "event_type": RunEventType.run_failed.value,
+            "node_key": None,
+            "payload": payload,
+            "payload_object_key": None,
+        }
+        for row in open_rows
+    ]
+    connection.execute(pg_insert(_RUN_EVENTS_INSERT_TABLE).values(event_rows))
+    connection.execute(
+        update(Run)
+        .where(runs_t.c.id.in_(run_ids))
+        .values(
+            status="failed",
+            ended_at=func.now(),
+            current_node_key=None,
+            updated_at=func.now(),
+        )
+    )
     return len(open_rows)
 
 

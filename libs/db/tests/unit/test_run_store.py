@@ -21,6 +21,7 @@ from _import_support import Signer, app_engine, clones, export_signed, rewrite_r
 from _migration_support import DbEnv, connect, run_sql
 from psycopg.types.json import Jsonb
 from sqlalchemy import Engine, event, text
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
 from agent_director_db.engine import create_sync
@@ -28,6 +29,10 @@ from agent_director_db.ids import make_id, prefix_for
 from agent_director_db.models.config_schemas import RowValidationError
 from agent_director_db.models.runs import PAYLOAD_MAX_BYTES, RunEvent
 from agent_director_db.run_store import (
+    MAX_EVENT_LIST_LIMIT,
+    MAX_RUN_LIST_LIMIT,
+    MAX_SNAPSHOT_EDGES,
+    MAX_SNAPSHOT_STEPS,
     Closed,
     Refused,
     RunIdentity,
@@ -46,6 +51,7 @@ from agent_director_db.run_store import (
 )
 from agent_director_db.yamlio import ImportRejectCode, ImportRejected
 from agent_director_db.yamlio.import_ import import_bundle
+from agent_director_db.yamlio.records import _canonical as validate_record_row
 from contracts.run_events import (
     MAX_RUN_DEFINITIONS,
     RUN_EVENT_PAYLOADS,
@@ -572,66 +578,6 @@ class _Seeder:
             conn.commit()
         return wid
 
-    def block_node(
-        self,
-        wf_id: str,
-        node_key: str,
-        block_id: str,
-        overrides: dict[str, Any] | None = None,
-    ) -> str:
-        nid = make_id("node")
-        self.insert(
-            "workflow_nodes",
-            {
-                "id": nid,
-                "owner_id": self.owner_id,
-                "workflow_id": wf_id,
-                "node_key": node_key,
-                "node_kind": "block",
-                "block_id": block_id,
-                "parameter_overrides": overrides or {},
-            },
-        )
-        return nid
-
-    def child_node(self, wf_id: str, node_key: str, child_wf_id: str) -> str:
-        nid = make_id("node")
-        self.insert(
-            "workflow_nodes",
-            {
-                "id": nid,
-                "owner_id": self.owner_id,
-                "workflow_id": wf_id,
-                "node_key": node_key,
-                "node_kind": "workflow",
-                "child_workflow_id": child_wf_id,
-            },
-        )
-        return nid
-
-    def edge(
-        self,
-        wf_id: str,
-        from_node_id: str,
-        to_node_id: str,
-        position: int = 0,
-        condition: str | None = None,
-    ) -> str:
-        eid = make_id("edge")
-        self.insert(
-            "workflow_edges",
-            {
-                "id": eid,
-                "owner_id": self.owner_id,
-                "workflow_id": wf_id,
-                "from_node_id": from_node_id,
-                "to_node_id": to_node_id,
-                "position": position,
-                "condition": condition,
-            },
-        )
-        return eid
-
     def task(self, project_id: str, title: str = "T") -> str:
         tid = make_id("task")
         self.insert(
@@ -705,14 +651,14 @@ def _make_identity(
     )
 
 
-# --- Step 0: Strict RunEvent validation across ORM, append_events, and import ----------
+# --- Strict RunEvent validation across ORM, append_events, and records import ----------
 
 
 @pytest.mark.parametrize("event_type", sorted(RUN_EVENT_PAYLOADS))
 @pytest.mark.parametrize(
     "forbidden_field", ["message", "response_body", "traceback", "tool_output"]
 )
-def test_step0_free_text_fields_are_refused_by_orm_append_events_and_import(
+def test_run_event_free_text_fields_are_refused_by_orm_append_events_and_import(
     migrated_db: DbEnv,
     event_type: RunEventType,
     forbidden_field: str,
@@ -757,8 +703,28 @@ def test_step0_free_text_fields_are_refused_by_orm_append_events_and_import(
             append_events(conn, identity.run_id, [forged_event])
         assert "secret-text" not in str(exc.value)
 
+    # 3. Records import validation refuses it without leaking the secret value.
+    with pytest.raises(ImportRejected) as imp_exc:
+        validate_record_row(
+            RunEvent,
+            {
+                "id": make_id(prefix_for("run_events")),
+                "owner_id": seeder.owner_id,
+                "project_id": seeder.project_id,
+                "run_id": identity.run_id,
+                "seq": 1,
+                "event_type": event_type.value,
+                "node_key": None,
+                "payload": bad_payload,
+                "payload_object_key": None,
+            },
+            "run_events[0]",
+        )
+    assert imp_exc.value.code is ImportRejectCode.INVALID
+    assert "secret-text" not in str(imp_exc.value)
 
-def test_step0_all_ten_event_types_pass_orm_append_events_and_records_roundtrip(
+
+def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
     pg_server: Any,
     _migrated_template: Any,
     tmp_path: Path,
@@ -822,9 +788,18 @@ def test_step0_all_ten_event_types_pass_orm_append_events_and_records_roundtrip(
             trusted_keys=signer.trusted,
         )
 
-        # Tampering the bundle with a free-text field or unknown event type is refused.
+        # Tampering the bundle with any forbidden free-text field or invalid field is refused.
         bad_updates: tuple[Callable[[list[dict[str, Any]]], None], ...] = (
             lambda rows: rows[0].update(payload=rows[0]["payload"] | {"message": "x"}),
+            lambda rows: rows[1].update(
+                payload=rows[1]["payload"] | {"response_body": "x"}
+            ),
+            lambda rows: rows[2].update(
+                payload=rows[2]["payload"] | {"traceback": "x"}
+            ),
+            lambda rows: rows[3].update(
+                payload=rows[3]["payload"] | {"tool_output": "x"}
+            ),
             lambda rows: rows[0].update(event_type="unknown.event"),
             lambda rows: rows[0].update(node_key="a/b/c/d/e/f"),
             lambda rows: rows[0].update(
@@ -846,7 +821,7 @@ def test_step0_all_ten_event_types_pass_orm_append_events_and_records_roundtrip(
             assert err.value.code is ImportRejectCode.INVALID
 
 
-def test_step0_unknown_event_type_and_model_construct_refused_by_append_events(
+def test_run_event_unknown_type_and_model_construct_refused_by_append_events(
     migrated_db: DbEnv,
 ) -> None:
     seeder = _Seeder(migrated_db)
@@ -891,7 +866,7 @@ def test_step0_unknown_event_type_and_model_construct_refused_by_append_events(
             append_events(conn, identity.run_id, [wrong_key])
 
 
-# --- Step 1: load_snapshot (all run as platform_worker) --------------------------------
+# --- load_snapshot (all run as platform_worker) ----------------------------------------
 
 
 def test_snapshot_freezes_full_graph_overrides_and_profile_order(
@@ -1444,7 +1419,7 @@ def test_snapshot_statement_count_does_not_grow_with_node_count(
     assert counts[0] == counts[1], f"statement count grew: {counts}"
 
 
-# --- Step 2: ensure_run, append_events, close_run, interrupt_open_runs -----------------
+# --- ensure_run, append_events, close_run, interrupt_open_runs -------------------------
 
 
 def test_ensure_run_idempotent_concurrent_and_conflict(migrated_db: DbEnv) -> None:
@@ -1742,7 +1717,7 @@ def test_interrupt_open_runs_closes_only_open_runs(migrated_db: DbEnv) -> None:
             assert done_run.status == "succeeded"
 
 
-# --- Step 3: get_run, list_runs, list_events -------------------------------------------
+# --- get_run, list_runs, list_events ---------------------------------------------------
 
 
 def test_list_runs_paging_while_new_rows_arrive_and_project_isolation(
@@ -1848,3 +1823,397 @@ def test_list_runs_paging_while_new_rows_arrive_and_project_isolation(
             )
             == ()
         )
+
+
+def test_snapshot_is_deeply_immutable_and_json_round_trips(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    integ = seeder.integration("gh")
+    binding_id = seeder.bind_integration(seeder.project_id, integ, name="gh")
+    seeder.exec(
+        "UPDATE project_integration_bindings SET config = %s WHERE id = %s",
+        (Jsonb({"nested": {"flag": True}, "items": [1, 2]}), binding_id),
+    )
+    blk = seeder.block("b-deep", requirements=[("gh", integ, "read")])
+    wf = seeder.workflow(
+        "w-deep",
+        nodes=[
+            {
+                "node_key": "s1",
+                "node_kind": "block",
+                "block_id": blk,
+                "parameter_overrides": {"nested": {"k": "v"}, "list": [1, 2]},
+            }
+        ],
+    )
+
+    with _worker_engine(migrated_db) as eng, eng.connect() as conn:
+        snap = load_snapshot(conn, seeder.request(wf))
+
+    assert isinstance(snap, Snapshot)
+    with pytest.raises(TypeError):
+        cast("Any", snap.workflows)["x"] = None
+    with pytest.raises(TypeError):
+        cast("Any", snap.blocks)["x"] = None
+    node = snap.workflows[wf].nodes[0]
+    with pytest.raises(TypeError):
+        cast("Any", node.parameter_overrides)["nested"] = {}
+    with pytest.raises(TypeError):
+        cast("Any", node.parameter_overrides["nested"])["k"] = "mutated"
+    assert isinstance(node.parameter_overrides["list"], tuple)
+    binding = snap.blocks[blk].integration_bindings[0]
+    with pytest.raises(TypeError):
+        cast("Any", binding.config["nested"])["flag"] = False
+    with pytest.raises(TypeError):
+        cast("Any", binding.transport)["kind"] = "mutated"
+
+    # JSON serialization thaws deep-frozen structures cleanly.
+    dumped = snap.model_dump(mode="json")
+    assert dumped["workflows"][wf]["nodes"][0]["parameter_overrides"] == {
+        "nested": {"k": "v"},
+        "list": [1, 2],
+    }
+    assert dumped["blocks"][blk]["integration_bindings"][0]["config"] == {
+        "nested": {"flag": True},
+        "items": [1, 2],
+    }
+    assert Snapshot.model_validate_json(snap.model_dump_json()) == snap
+
+
+def test_snapshot_enforces_size_caps_before_condition_parsing_and_allows_depth_five(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    blk = seeder.block("b-cap")
+
+    # 1. Exact depth == 5 succeeds.
+    leaf = seeder.workflow(
+        "d5",
+        nodes=[{"node_key": "s", "node_kind": "block", "block_id": blk}],
+    )
+    curr = leaf
+    for lvl in (4, 3, 2, 1):
+        curr = seeder.workflow(
+            f"d{lvl}",
+            nodes=[
+                {"node_key": "c", "node_kind": "workflow", "child_workflow_id": curr}
+            ],
+        )
+    with _worker_engine(migrated_db) as eng, eng.connect() as conn:
+        snap = load_snapshot(conn, seeder.request(curr))
+    assert isinstance(snap, Snapshot)
+    assert len(snap.workflows) == 5
+
+    # 2. Flat workflow with MAX_SNAPSHOT_STEPS + 1 nodes and a bad stored condition
+    #    is refused as too_large before condition parsing runs.
+    many_nodes = [
+        {"node_key": f"n-{i}", "node_kind": "block", "block_id": blk}
+        for i in range(MAX_SNAPSHOT_STEPS + 1)
+    ]
+    wf_steps = seeder.workflow("w-too-many-steps", nodes=many_nodes)
+    edge_prefix = prefix_for("workflow_edges")
+    seeder.exec(
+        "INSERT INTO workflow_edges (id, owner_id, workflow_id, from_node_id, to_node_id, position, condition) "
+        "SELECT %s, owner_id, workflow_id, id, id, 0, 'not valid (((' FROM workflow_nodes "
+        "WHERE workflow_id = %s LIMIT 1",
+        (make_id(edge_prefix), wf_steps),
+    )
+    with _worker_engine(migrated_db) as eng, eng.connect() as conn:
+        res_steps = load_snapshot(conn, seeder.request(wf_steps))
+    assert isinstance(res_steps, Refused)
+    assert res_steps.error.code == RunErrorCode.too_large
+
+    # 3. Flat workflow with MAX_SNAPSHOT_EDGES + 1 edges (and bad condition) is refused as too_large.
+    wf_edges = seeder.workflow(
+        "w-too-many-edges",
+        nodes=[
+            {"node_key": "a", "node_kind": "block", "block_id": blk},
+            {"node_key": "b", "node_kind": "block", "block_id": blk},
+        ],
+    )
+    with connect(migrated_db.owner) as conn:
+        rows = conn.execute(
+            "SELECT id, node_key FROM workflow_nodes WHERE workflow_id = %s",
+            (wf_edges,),
+        ).fetchall()
+        by_key = {k: nid for nid, k in rows}
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO workflow_edges (id, owner_id, workflow_id, from_node_id, to_node_id, position, condition) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                [
+                    (
+                        make_id(edge_prefix),
+                        seeder.owner_id,
+                        wf_edges,
+                        by_key["a"],
+                        by_key["b"],
+                        pos,
+                        "not valid (((",
+                    )
+                    for pos in range(MAX_SNAPSHOT_EDGES + 1)
+                ],
+            )
+        conn.commit()
+    with _worker_engine(migrated_db) as eng, eng.connect() as conn:
+        res_edges = load_snapshot(conn, seeder.request(wf_edges))
+    assert isinstance(res_edges, Refused)
+    assert res_edges.error.code == RunErrorCode.too_large
+
+
+def test_cross_account_isolation_and_worker_privilege_refusals(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    blk = seeder.block("b-own")
+    wf = seeder.workflow(
+        "w-own",
+        nodes=[{"node_key": "s", "node_kind": "block", "block_id": blk}],
+    )
+    alice_run = _make_identity(seeder, workflow_id=wf, workflow_version=1)
+
+    # Seed a second independent account (Bob) with its own project, block, and workflow.
+    bob_owner = make_id("user")
+    bob_project = make_id("project")
+    bob_blk = make_id("block")
+    bob_wf = make_id("workflow")
+    with connect(migrated_db.owner, autocommit=False) as conn:
+        seeder._put(
+            conn, "users", {"id": bob_owner, "login": "bob", "display_name": "Bob"}
+        )
+        seeder._put(
+            conn,
+            "projects",
+            {
+                "id": bob_project,
+                "owner_id": bob_owner,
+                "slug": "bob-proj",
+                "name": "Bob",
+            },
+        )
+        seeder._put(
+            conn,
+            "blocks",
+            {
+                "id": bob_blk,
+                "owner_id": bob_owner,
+                "slug": "bob-blk",
+                "name": "Bob Block",
+                "block_kind": "deterministic",
+                "contract": GOOD_CONTRACT,
+                "command": ["echo", "ok"],
+                "is_global": True,
+                "version": 1,
+            },
+        )
+        seeder._put(
+            conn,
+            "workflows",
+            {
+                "id": bob_wf,
+                "owner_id": bob_owner,
+                "slug": "bob-wf",
+                "name": "Bob WF",
+                "is_global": True,
+                "version": 1,
+            },
+        )
+        seeder._put(
+            conn,
+            "workflow_nodes",
+            {
+                "id": make_id(prefix_for("workflow_nodes")),
+                "owner_id": bob_owner,
+                "workflow_id": bob_wf,
+                "node_key": "s",
+                "node_kind": "block",
+                "block_id": bob_blk,
+                "parameter_overrides": {},
+            },
+        )
+        conn.commit()
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, alice_run)
+            append_events(
+                conn,
+                alice_run.run_id,
+                [
+                    RunEventRecord(
+                        seq=1,
+                        event_type=RunEventType.step_started,
+                        node_key="s",
+                        payload=StepStartedPayload(),
+                    )
+                ],
+            )
+
+        with eng.connect() as conn:
+            # Bob cannot freeze Alice's project or workflow.
+            with pytest.raises(RunNotRecordable):
+                load_snapshot(
+                    conn,
+                    seeder.request(
+                        wf, owner_id=bob_owner, project_id=seeder.project_id
+                    ),
+                )
+            with pytest.raises(RunNotRecordable):
+                load_snapshot(
+                    conn,
+                    seeder.request(wf, owner_id=bob_owner, project_id=bob_project),
+                )
+            # Alice cannot freeze Bob's workflow.
+            with pytest.raises(RunNotRecordable):
+                load_snapshot(conn, seeder.request(bob_wf))
+
+            # Bob cannot read Alice's run or events under his project.
+            assert get_run(conn, bob_project, alice_run.run_id) is None
+            assert list_runs(conn, bob_project).items == ()
+            assert list_events(conn, bob_project, alice_run.run_id) == ()
+
+        # Bob cannot hijack Alice's run_id via ensure_run.
+        with eng.begin() as conn, pytest.raises(RunIdentityConflict):
+            ensure_run(
+                conn,
+                RunIdentity(
+                    run_id=alice_run.run_id,
+                    owner_id=bob_owner,
+                    project_id=bob_project,
+                    temporal_workflow_id=f"wf-bob-{alice_run.run_id}",
+                    temporal_run_id=f"tr-bob-{alice_run.run_id}",
+                ),
+            )
+
+        # Negative privilege checks: platform_worker is refused sensitive tables and columns.
+        forbidden_queries = (
+            "SELECT id FROM credentials",
+            "SELECT id FROM outside_accounts",
+            "SELECT credential_id FROM project_integration_bindings",
+            "SELECT account_id FROM project_integration_bindings",
+        )
+        for sql in forbidden_queries:
+            with eng.connect() as conn, pytest.raises(ProgrammingError):
+                conn.execute(text(sql))
+
+
+def test_run_store_input_guards_partial_batch_atomicity_and_cursor_tiebreaker(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    blk = seeder.block("b-guard")
+    wf = seeder.workflow(
+        "w-guard",
+        nodes=[{"node_key": "s", "node_kind": "block", "block_id": blk}],
+    )
+    identity = _make_identity(seeder, workflow_id=wf, workflow_version=1)
+
+    with _worker_engine(migrated_db) as eng:
+        # load_snapshot refuses an already-open transaction.
+        with (
+            eng.begin() as conn,
+            pytest.raises(RuntimeError, match="open transaction|own its"),
+        ):
+            load_snapshot(conn, seeder.request(wf))
+
+        with eng.begin() as conn:
+            ensure_run(conn, identity)
+
+        # Partial batch atomicity: valid event 1 + invalid event 2 writes zero rows.
+        valid_ev = RunEventRecord(
+            seq=1,
+            event_type=RunEventType.step_started,
+            node_key="s",
+            payload=StepStartedPayload(),
+        )
+        invalid_ev = RunEventRecord.model_construct(
+            seq=2,
+            event_type=RunEventType.step_started,
+            node_key="s",
+            payload=cast("Any", {"message": "forbidden"}),
+            payload_object_key=None,
+        )
+        with eng.begin() as conn, pytest.raises(RowValidationError):
+            append_events(conn, identity.run_id, [valid_ev, invalid_ev])
+        with eng.connect() as conn:
+            assert list_events(conn, seeder.project_id, identity.run_id) == ()
+
+        # Empty batch on open run succeeds and returns inserted=0, last_seq=None.
+        with eng.begin() as conn:
+            res = append_events(conn, identity.run_id, [], status="running")
+            assert res == Written(inserted=0, last_seq=None)
+
+        # append_events input guards.
+        with eng.begin() as conn:
+            with pytest.raises(ValueError, match="status"):
+                append_events(conn, identity.run_id, [], status="bogus")
+            with pytest.raises(ValueError, match="current_node_key"):
+                append_events(conn, identity.run_id, [], current_node_key="a/b/c/d/e/f")
+            with pytest.raises(ValueError, match="state_object_key"):
+                append_events(
+                    conn,
+                    identity.run_id,
+                    [],
+                    state_object_key=f"runs/{make_id('run')}/state-{'0' * 64}",
+                )
+            for bad_seq in (0, -1, True):
+                forged = RunEventRecord.model_construct(
+                    seq=cast("Any", bad_seq),
+                    event_type=RunEventType.step_started,
+                    node_key=None,
+                    payload=StepStartedPayload(),
+                    payload_object_key=None,
+                )
+                with pytest.raises(ValueError, match="seq"):
+                    append_events(conn, identity.run_id, [forged])
+
+        # list_runs and list_events input guards.
+        with eng.connect() as conn:
+            for bad_limit in (0, MAX_RUN_LIST_LIMIT + 1, True):
+                with pytest.raises(ValueError, match="limit"):
+                    list_runs(conn, seeder.project_id, limit=cast("Any", bad_limit))
+            with pytest.raises(ValueError, match="status"):
+                list_runs(conn, seeder.project_id, status="bogus")
+            for bad_after in (-1, True):
+                with pytest.raises(ValueError, match="after_seq"):
+                    list_events(
+                        conn,
+                        seeder.project_id,
+                        identity.run_id,
+                        after_seq=cast("Any", bad_after),
+                    )
+            for bad_limit in (0, MAX_EVENT_LIST_LIMIT + 1, True):
+                with pytest.raises(ValueError, match="limit"):
+                    list_events(
+                        conn,
+                        seeder.project_id,
+                        identity.run_id,
+                        limit=cast("Any", bad_limit),
+                    )
+
+        # Tie-breaking when two runs share identical started_at.
+        same_ts = datetime(2026, 12, 29, 15, 0, 0, tzinfo=UTC)
+        tie_ids = sorted([make_id("run"), make_id("run"), make_id("run")])
+        for rid in tie_ids:
+            seeder.insert(
+                "runs",
+                {
+                    "id": rid,
+                    "owner_id": seeder.owner_id,
+                    "project_id": seeder.other_project_id,
+                    "temporal_workflow_id": f"wf-{rid}",
+                    "temporal_run_id": f"tr-{rid}",
+                    "started_at": same_ts,
+                },
+            )
+        with eng.connect() as conn:
+            seen: list[str] = []
+            cursor = None
+            while True:
+                page = list_runs(conn, seeder.other_project_id, cursor=cursor, limit=1)
+                seen.extend(r.id for r in page.items)
+                if page.next_cursor is None:
+                    break
+                cursor = page.next_cursor
+            assert seen == list(reversed(tie_ids))
