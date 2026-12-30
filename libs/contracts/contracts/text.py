@@ -14,6 +14,12 @@ _BLANK = re.compile(
     r"\U00013441\U00013442\U00016fe4\U0001d159\U000e0100-\U000e01ef]"
 )
 
+# Zero-width and bidirectional characters and lone surrogates.
+INVISIBLE = re.compile(
+    r"[\xad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ud800-\udfff"
+    r"\U000e0000-\U000e007f]+"
+)
+
 
 def is_visible(value: str) -> bool:
     """Tell whether every character of ``value`` shows something.

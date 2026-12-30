@@ -2252,6 +2252,11 @@ _EVENT_TYPES = {
     "run.succeeded",
     "run.failed",
     "run.cancelled",
+    "run.paused",
+    "run.resumed",
+    "run.pause_expired",
+    "run.pause_cancelled",
+    "run.killed",
     "step.started",
     "step.succeeded",
     "step.failed",
@@ -2278,6 +2283,7 @@ _ERROR_CODES = {
     "history_lost",
     "terminated",
     "engine_error",
+    "killed",
 }
 
 
@@ -2291,7 +2297,7 @@ def test_the_event_types_and_error_codes_are_the_fixed_lists() -> None:
 def test_every_event_type_has_a_payload_model_and_the_mapping_is_read_only() -> None:
     names = {event: model.__name__ for event, model in RUN_EVENT_PAYLOADS.items()}
     assert names == {
-        event: event.value.title().replace(".", "") + "Payload"
+        event: re.sub(r"[._]", "", event.value.title()) + "Payload"
         for event in RunEventType
     }
     writable = cast("Any", RUN_EVENT_PAYLOADS)
@@ -2310,6 +2316,12 @@ _REF = {
     "id": "workflow-" + _ID_BODY,
     "version": 3,
 }
+_PAUSE: dict[str, object] = {"pause_id": "pause-a" + "1" * 23, "kind": "question"}
+_OBJECT_REF: dict[str, object] = {
+    "key": "runs/run-a" + "1" * 23 + "/pause-0",
+    "mac": _MAC,
+    "size": 7,
+}
 # Each example names every field that a dump writes, so it comes back unchanged.
 _EXAMPLES: dict[RunEventType, dict[str, object]] = {
     RunEventType.run_started: {"request_mac": _MAC, "definitions": [_REF]},
@@ -2321,6 +2333,14 @@ _EXAMPLES: dict[RunEventType, dict[str, object]] = {
     RunEventType.run_succeeded: {},
     RunEventType.run_failed: {"request_mac": _MAC, "error": _ERROR},
     RunEventType.run_cancelled: {"request_mac": _MAC},
+    RunEventType.run_paused: _PAUSE | {"prompt_ref": _OBJECT_REF},
+    RunEventType.run_resumed: _PAUSE
+    | {"verdict": "answered", "answer_ref": _OBJECT_REF},
+    RunEventType.run_pause_expired: _PAUSE,
+    RunEventType.run_pause_cancelled: _PAUSE,
+    RunEventType.run_killed: {
+        "error": {"code": "killed", "definitions": [], "nodes": ["a"]}
+    },
     RunEventType.step_started: {},
     RunEventType.step_succeeded: {"attempts": 2, "output_bytes": 10},
     RunEventType.step_failed: {"attempts": 0, "output_bytes": 0, "error": _ERROR},

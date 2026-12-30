@@ -71,7 +71,13 @@ _EVENT_ERROR: dict[str, Any] = {
     "nodes": ["step-a"],
     "exit_code": 1,
 }
-_TEN_EVENT_EXAMPLES: dict[RunEventType, dict[str, Any]] = {
+_PAUSE: dict[str, object] = {"pause_id": "pause-a" + "1" * 23, "kind": "question"}
+_OBJECT_REF: dict[str, object] = {
+    "key": "runs/run-a" + "1" * 23 + "/pause-0",
+    "mac": _MAC,
+    "size": 7,
+}
+_EVENT_EXAMPLES: dict[RunEventType, dict[str, Any]] = {
     RunEventType.run_started: {
         "request_mac": _MAC,
         "definitions": [
@@ -90,6 +96,14 @@ _TEN_EVENT_EXAMPLES: dict[RunEventType, dict[str, Any]] = {
     RunEventType.run_succeeded: {},
     RunEventType.run_failed: {"error": _EVENT_ERROR},
     RunEventType.run_cancelled: {"request_mac": _MAC},
+    RunEventType.run_paused: _PAUSE | {"prompt_ref": _OBJECT_REF},
+    RunEventType.run_resumed: _PAUSE
+    | {"verdict": "answered", "answer_ref": _OBJECT_REF},
+    RunEventType.run_pause_expired: _PAUSE,
+    RunEventType.run_pause_cancelled: _PAUSE,
+    RunEventType.run_killed: {
+        "error": {"code": "killed", "definitions": [], "nodes": ["a"]}
+    },
     RunEventType.step_started: {},
     RunEventType.step_succeeded: {"attempts": 1, "output_bytes": 42},
     RunEventType.step_failed: {
@@ -668,7 +682,9 @@ def test_run_event_free_text_fields_are_refused_by_orm_append_events_and_import(
     with _worker_engine(migrated_db) as engine, engine.begin() as conn:
         ensure_run(conn, identity)
 
-    bad_payload = _TEN_EVENT_EXAMPLES[event_type] | {forbidden_field: "secret-text"}
+    bad_payload = _event_example(event_type, identity.run_id) | {
+        forbidden_field: "secret-text"
+    }
 
     # 1. ORM insert refuses it.
     app = app_engine(migrated_db)
@@ -724,7 +740,16 @@ def test_run_event_free_text_fields_are_refused_by_orm_append_events_and_import(
     assert "secret-text" not in str(imp_exc.value)
 
 
-def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
+def _event_example(event_type: RunEventType, run_id: str) -> dict[str, Any]:
+    """The example of ``event_type`` whose stored objects belong to ``run_id``."""
+    ref = _OBJECT_REF | {"key": f"runs/{run_id}/pause-0"}
+    return {
+        name: ref if name in {"prompt_ref", "answer_ref"} else value
+        for name, value in _EVENT_EXAMPLES[event_type].items()
+    }
+
+
+def test_run_event_all_types_pass_orm_append_events_and_records_roundtrip(
     pg_server: Any,
     _migrated_template: Any,
     tmp_path: Path,
@@ -739,7 +764,7 @@ def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
             ensure_run(conn, run_orm)
             ensure_run(conn, run_core)
 
-        # ORM insert of all 10 event types.
+        # ORM insert of all event types.
         app = app_engine(source)
         try:
             with Session(app) as session:
@@ -752,7 +777,7 @@ def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
                             seq=seq,
                             event_type=et.value,
                             node_key="step-a/sub-1",
-                            payload=_TEN_EVENT_EXAMPLES[et],
+                            payload=_event_example(et, run_orm.run_id),
                             payload_object_key=f"runs/{run_orm.run_id}/detail-{seq:064x}",
                         )
                     )
@@ -760,20 +785,22 @@ def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
         finally:
             app.dispose()
 
-        # Core insert via append_events of all 10 event types as worker role.
+        # Core insert via append_events of all event types as worker role.
         records = [
             RunEventRecord(
                 seq=seq,
                 event_type=et,
                 node_key="step-a/sub-1",
-                payload=RUN_EVENT_PAYLOADS[et].model_validate(_TEN_EVENT_EXAMPLES[et]),
+                payload=RUN_EVENT_PAYLOADS[et].model_validate(
+                    _event_example(et, run_core.run_id)
+                ),
                 payload_object_key=f"runs/{run_core.run_id}/detail-{seq:064x}",
             )
             for seq, et in enumerate(sorted(RUN_EVENT_PAYLOADS), start=1)
         ]
         with _worker_engine(source) as engine, engine.begin() as conn:
             res = append_events(conn, run_core.run_id, records, status="succeeded")
-            assert res == Written(inserted=10, last_seq=10)
+            assert res == Written(inserted=len(records), last_seq=len(records))
 
         # Export from source and import into target.
         signer = Signer(tmp_path)

@@ -306,7 +306,7 @@ JSON Schema is a partial pre-check: the exported schemas do not express cross-fi
 
 ## Run events
 
-A run records an event when it or one of its steps starts, ends or is skipped, and after each turn of an agent. The database write path (`agent_director_db.run_store` and ORM writes) and the records import validate every event row against these models. The names below, `RunEventRecord`, and `scrub_message`, which removes known forms of credentials from text, are imported from `contracts.run_events` and `contracts.run_types`, not from `contracts`.
+A run records an event when it or one of its steps starts, ends or is skipped, when it pauses or a pause ends, and after each turn of an agent. The database write path (`agent_director_db.run_store` and ORM writes) and the records import validate every event row against these models. The names below, `RunEventRecord`, and `scrub_message`, which removes known forms of credentials from text, are imported from `contracts.run_events` and `contracts.run_types`, not from `contracts`. Only the payload models of the pause events and of `run.killed` are also exported there.
 
 The event type is stored beside the payload and is not part of it. `RUN_EVENT_PAYLOADS` maps each `RunEventType` to its payload model. To write an event, store `payload.model_dump(mode="json", exclude_none=True)`. To read one, validate the stored payload with the model of its type.
 
@@ -316,12 +316,18 @@ The event type is stored beside the payload and is not part of it. `RUN_EVENT_PA
 | `run.refused` | `error`; `fields`, the request fields that could not be resolved (`task_id`, `parent_run_id`), set exactly when the code is `invalid_reference`; `request_mac` |
 | `run.cancelled` | `request_mac` |
 | `run.failed` | `error`; `request_mac` |
+| `run.paused` | `pause_id`, `kind`; `prompt_ref`, the encrypted prompt |
+| `run.resumed` | `pause_id`, `kind`, `verdict`, which must be one that this kind allows; `answer_ref`, the encrypted answer |
+| `run.pause_expired`, `run.pause_cancelled` | `pause_id`, `kind` |
+| `run.killed` | `error`, always with the code `killed`; its `nodes` are the steps that were running |
 | `run.succeeded`, `step.started`, `step.skipped` | none |
 | `step.succeeded` | `attempts`, `output_bytes` |
 | `step.failed` | `attempts`, `output_bytes`, `error` |
 | `turn.finished` | `turn` (1 or more), `tool_calls` |
 
 `error` holds a [code](#error-codes) and [a few typed fields](#what-an-error-may-hold), none of them free text. The path of the step that an event is about is stored in the event's own node key. In a payload, only `error.nodes` holds paths of steps.
+
+`prompt_ref` and `answer_ref` are optional. Each is an `ObjectRef` whose key must be a run object key (`runs/<run id>/...`). A payload does not know its run, so the check of the database row refuses the key of another run. [Pauses](#pauses) describes the kinds and verdicts.
 
 `request_mac` is the keyed fingerprint of the request to start the run. Only the first event of a run carries it, and that event can be any of `run.started`, `run.refused`, `run.cancelled` or `run.failed`, because a run can end before it starts. It is missing when the run was closed from outside before it recorded anything. A payload does not know its position, so the code that writes the event decides. It is `<key id>:<64 lowercase hex digits>`, and the key id is 1 to 64 letters, digits, `.`, `_` or `-`.
 
@@ -354,6 +360,7 @@ These models describe the stored form. An API response defines its own models an
 | `history_lost` | The workflow server no longer knows the run |
 | `terminated` | The run was ended in the workflow server, by an operator or by its time limit |
 | `engine_error` | The run engine itself failed |
+| `killed` | An operator ended the run at once, without waiting for its steps |
 
 ### What an error may hold
 
@@ -378,6 +385,30 @@ Build a payload with its constructor or `model_validate`. `model_construct` and 
 ### Other run types
 
 `RunRequest` is the request to start a run: ids for the run, owner, project and workflow, the workflow version, an optional task and parent run, and the caller's `input`. `input` belongs to the caller, so it may hold any key, even one that names a credential. It is refused when it holds a NUL, a lone surrogate, a number that is not finite or an integer of more than 64 bits, or when it is nested deeper than 64 levels (`MAX_INPUT_DEPTH`). It is private to the run, so it must never go into an event or a database row, and it is left out of `repr`. Temporal stores the arguments of a workflow unencrypted unless a data converter encrypts them, and the worker's data converter does not. `ObjectRef(key, mac, size)` names a stored object and its fingerprint: `key` is 1 to 1024 safe path characters (`[A-Za-z0-9/_.-]+`) with no `..` and no empty or `.` segments, `mac` is `<key_id>:<64 lowercase hex digits>`, and `size` is a non-negative integer up to `MAX_COUNT`. Direct construction and `TypeAdapter(ObjectRef)` enforce these limits without repeating the rejected input in `ValidationError` text (wrapper types without `hide_input_in_errors`, and `errors()`/`json()`, can still include rejected values).
+
+## Pauses
+
+`contracts.pauses` holds what a waiting run asks and what a person may answer ([ADR 019](../../docs/adr/019-durable-pause-resume.md)). Nothing pauses a run yet. All names are also exported from `contracts`.
+
+| `PauseKind` | Prompt | Answer |
+|-------------|--------|--------|
+| `question` | `QuestionPrompt`: `question`, `answer_type` (`text`, `boolean`, `integer`, `number` or `choice`), `choices` | `QuestionAnswer`: `value` |
+| `permission_decision` | `PermissionDecisionPrompt`: `summary`, `permission_request_id`, `envelope_sha256` | `PermissionDecisionAnswer`: `verdict` (`approved`, `denied`), and the same id and hash |
+| `artifact_approval` | `ArtifactApprovalPrompt`: `summary`, `artifact_id`, `artifact_ref` | `ArtifactApprovalAnswer`: `verdict` (`approved`, `changes_requested`, `rejected`), optional `annotations_ref` |
+| `plan_approval` | `PlanApprovalPrompt`: `summary`, `plan_ref` | `PlanApprovalAnswer`: `verdict` (`approved`, `rejected`) |
+| `outcome_unknown` | `OutcomeUnknownPrompt`: `summary` | `OutcomeUnknownAnswer`: `resolution` (`already_happened`, `safe_to_retry`, `abort_run`) |
+| `operator_pause` | `OperatorPausePrompt`: optional `summary` | `OperatorResumeAnswer`: `action` (`resume`) |
+
+`PauseStatus` is `open`, `answered`, `cancelled`, `expired` or `interrupted`.
+
+- **Validation:** `PausePrompt` and `PauseAnswer` are unions told apart by `kind`. Validate them with `PAUSE_PROMPT_ADAPTER` and `PAUSE_ANSWER_ADAPTER`. A `TypeAdapter` of your own, or a plain model that holds a union, shows the rejected input in the text of its errors. `errors()` and `json()` always hold it, so do not log or send them. The error for an unknown field does not name it.
+- **Strictness:** the models are frozen, refuse unknown fields and convert nothing: `"true"` and `1` are no booleans, and a `Decimal` is no number. `choices` is a list or a tuple. An integer lies between `-(2^53 - 1)` and `2^53 - 1`, and a number is finite.
+- **Text** has 1 to 1,024 characters (`MAX_PAUSE_TEXT_LENGTH`) and is stored in Unicode form NFC. Line breaks, control, zero-width and bidirectional characters, and blanks at the start or end are refused. A question has at most 32 choices (`MAX_PAUSE_CHOICES`), all different.
+- **An answer against its prompt:** a `QuestionAnswer` alone does not know the declared type. `validate_pause_answer(prompt, answer)` checks the kind, the type or choice, and that a permission decision names the request and envelope that were shown.
+- **Verdicts:** `pause_answer_verdict(answer)` returns a `PauseAnswerVerdict`, the only part of an answer that an event may hold. For a question it is `answered`. `PAUSE_KIND_VERDICTS` lists the verdicts of each kind.
+- **Hash:** `hash_pause_answer(answer)` is the SHA-256 of the answer's RFC 8785 canonical JSON with the domain separator `ad-pause-v1` (`PAUSE_ANSWER_HASH_DOMAIN`). It does not cover the pause, so compare it together with the pause id. It has no key, so a short answer can be guessed from it: keep it out of events and logs.
+
+`PauseId` is `pause-<cuid2>`. The prefix is not in `contracts.uids` yet, because registering one changes the database's checks.
 
 ## API contracts
 

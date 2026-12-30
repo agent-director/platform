@@ -47,6 +47,7 @@ from contracts.run_events import (
     is_run_object_key,
     validate_event_payload,
 )
+from contracts.run_types import ObjectRef
 
 __all__ = [
     "MAX_JSON_DEPTH",
@@ -148,7 +149,8 @@ class RunEventRow(GuardedModel):
     The payload is re-validated from its plain JSON form against the strict model
     for ``event_type`` and stored in canonical form (``exclude_none=True``), so
     no free-text field or unvalidated instance can be written. When ``run_id`` is
-    present, ``payload_object_key`` must belong to that run.
+    present, ``payload_object_key`` and every ``ObjectRef`` of the payload must
+    belong to that run.
     """
 
     event_type: RunEventType
@@ -166,6 +168,11 @@ class RunEventRow(GuardedModel):
             self.payload_object_key, self.run_id
         ):
             raise ValueError("payload_object_key does not belong to this run")
+        for _, value in validated:
+            if isinstance(value, ObjectRef) and not is_run_object_key(
+                value.key, self.run_id
+            ):
+                raise ValueError("an object of the payload does not belong to this run")
         return self
 
 
