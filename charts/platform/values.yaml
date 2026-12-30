@@ -60,7 +60,7 @@ rustfs:
   bucketInit:
     image:
       repository: docker.io/amazon/aws-cli
-      tag: "2.44.1@sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959"
+      tag: "2.44.2@sha256:8e55a5c3781f1955396e0192a05385a2f654796a17f77dee5180ea34a7dac315"
       pullPolicy: IfNotPresent
     # RustFS rc client that provisions the backup writer user and policy, one initContainer per step. It receives
     # the root key via RC_HOST_rfs and the writer secret via --secret-from-env (requires rc with both, e.g. v0.1.40+;
