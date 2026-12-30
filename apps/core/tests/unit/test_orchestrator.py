@@ -957,19 +957,14 @@ async def test_main_gates_worker_on_schema_head_file(
     def tracked_create_async(environ: Any, *, pool_size: int = DB_POOL_SIZE) -> Any:
         assert pool_size == 5
         engine = real_create_async(environ, pool_size=pool_size)
-        created_engines.append(engine)
-        return engine
 
-    from agent_director_db.engine import AsyncEngine
+        async def record_dispose(close: bool = True) -> None:
+            disposed_engines.append(proxy)
+            await engine.dispose(close=close)
 
-    real_dispose = AsyncEngine.dispose
-
-    async def record_dispose(self: Any, close: bool = True) -> None:
-        if self in created_engines:
-            disposed_engines.append(self)
-        await real_dispose(self, close=close)
-
-    monkeypatch.setattr(AsyncEngine, "dispose", record_dispose)
+        proxy = Mock(dispose=AsyncMock(side_effect=record_dispose))
+        created_engines.append(proxy)
+        return proxy
 
     with (
         patch(
@@ -984,8 +979,8 @@ async def test_main_gates_worker_on_schema_head_file(
             "orchestrator.temporal_worker.asyncio.start_server", new_callable=AsyncMock
         ) as bind,
         patch(
-            "orchestrator.temporal_worker.at_head",
-            new=AsyncMock(return_value=schema_ready),
+            "orchestrator.temporal_worker.schema_versions",
+            new=AsyncMock(return_value=["0001_initial"] if schema_ready else []),
         ) as check,
         patch("orchestrator.temporal_worker.random.uniform", side_effect=pause),
         patch.object(loop, "add_signal_handler", side_effect=register),
@@ -1000,7 +995,7 @@ async def test_main_gates_worker_on_schema_head_file(
     assert disposed_engines == created_engines
     assert check.await_count >= 1
     assert check.await_args is not None
-    assert check.await_args.args == (created_engines[0], "0001_initial")
+    assert check.await_args.args == (created_engines[0],)
     assert worker.validation_started.is_set() is schema_ready
     assert worker.shutdown_calls == (1 if schema_ready else 0)
 
@@ -1042,17 +1037,38 @@ async def test_schema_gate_caches_true_only_and_logs_mismatch_once_per_change(
     gate = SchemaGate(engine, head_file)
 
     with patch(
-        "orchestrator.temporal_worker.at_head", new=AsyncMock(return_value=False)
+        "orchestrator.temporal_worker.schema_versions",
+        new=AsyncMock(return_value=["0000_old"]),
     ) as check:
         assert await gate.check() is False
         assert await gate.check() is False
         assert check.await_count == 2
         assert len(caplog.records) == 1
+        assert "0000_old" in caplog.records[0].getMessage()
         assert "0001_initial" in caplog.records[0].getMessage()
+
+    # A different stored mismatch (including multiple rows) logs again.
+    with patch(
+        "orchestrator.temporal_worker.schema_versions",
+        new=AsyncMock(return_value=[]),
+    ):
+        assert await gate.check() is False
+        assert len(caplog.records) == 2
+        assert "none" in caplog.records[1].getMessage()
+        assert "0001_initial" in caplog.records[1].getMessage()
+
+    with patch(
+        "orchestrator.temporal_worker.schema_versions",
+        new=AsyncMock(return_value=["0001_initial", "0000_old"]),
+    ):
+        assert await gate.check() is False
+        assert len(caplog.records) == 3
+        assert "0000_old, 0001_initial" in caplog.records[2].getMessage()
 
     caplog.clear()
     with patch(
-        "orchestrator.temporal_worker.at_head", new=AsyncMock(return_value=True)
+        "orchestrator.temporal_worker.schema_versions",
+        new=AsyncMock(return_value=["0001_initial"]),
     ) as check:
         assert await gate.check() is True
         now[0] += temporal_worker.SCHEMA_TRUE_CACHE_SECONDS - 1
@@ -1063,13 +1079,15 @@ async def test_schema_gate_caches_true_only_and_logs_mismatch_once_per_change(
         assert check.await_count == 2
         assert caplog.records == []
 
-    # After a match, a new mismatch logs again.
-    gate.clear_cache()
+    # After a match expires, the same mismatch logs again.
+    now[0] += temporal_worker.SCHEMA_TRUE_CACHE_SECONDS + 1
     with patch(
-        "orchestrator.temporal_worker.at_head", new=AsyncMock(return_value=False)
+        "orchestrator.temporal_worker.schema_versions",
+        new=AsyncMock(return_value=[]),
     ):
         assert await gate.check() is False
         assert len(caplog.records) == 1
+        assert "none" in caplog.records[0].getMessage()
 
 
 @pytest.mark.asyncio
@@ -1084,7 +1102,7 @@ async def test_schema_gate_fails_closed_on_error_timeout_and_bad_head_file(
     # Error message with host and secret must not leak into logs.
     gate = SchemaGate(engine, head_file)
     with patch(
-        "orchestrator.temporal_worker.at_head",
+        "orchestrator.temporal_worker.schema_versions",
         new=AsyncMock(side_effect=RuntimeError("db.platform.svc SENTINEL")),
     ):
         assert await gate.check() is False
@@ -1093,16 +1111,20 @@ async def test_schema_gate_fails_closed_on_error_timeout_and_bad_head_file(
     assert "db.platform.svc" not in caplog.text
 
     # Timeout fails closed.
-    async def hang(*_args: object, **_kwargs: object) -> bool:
+    async def hang(*_args: object, **_kwargs: object) -> list[str]:
         await asyncio.Event().wait()
         raise AssertionError
 
+    caplog.clear()
     timed_gate = SchemaGate(engine, head_file, timeout_seconds=0.01)
-    with patch("orchestrator.temporal_worker.at_head", side_effect=hang):
+    with patch("orchestrator.temporal_worker.schema_versions", side_effect=hang):
         assert await timed_gate.check() is False
+    assert "TimeoutError" in caplog.text
 
     # Missing or empty head file fails closed without querying the engine.
-    with patch("orchestrator.temporal_worker.at_head", new=AsyncMock()) as check:
+    with patch(
+        "orchestrator.temporal_worker.schema_versions", new=AsyncMock()
+    ) as check:
         assert await SchemaGate(engine, tmp_path / "absent").check() is False
         empty = tmp_path / "empty"
         empty.write_text("\n", encoding="ascii")

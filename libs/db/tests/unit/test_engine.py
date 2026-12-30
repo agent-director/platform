@@ -14,6 +14,7 @@ from agent_director_db.engine import (
     create_sync,
     database_url,
     require_head,
+    schema_versions,
 )
 
 SENTINEL = "s3cr3t@:/%pw"
@@ -260,21 +261,25 @@ async def test_at_head_reports_missing_table_match_mismatch_and_multiple_rows(
     owner = create_sync(db_env.owner)
     async_engine = create_async(db_env.owner)
     try:
+        assert await schema_versions(async_engine) == []
         assert await at_head(async_engine, "abc123") is False
         with owner.begin() as connection:
             connection.execute(
                 text("CREATE TABLE alembic_version (version_num varchar(32) NOT NULL)")
             )
         try:
+            assert await schema_versions(async_engine) == []
             assert await at_head(async_engine, "abc123") is False
             with owner.begin() as connection:
                 connection.execute(
                     text("INSERT INTO alembic_version VALUES ('abc123')")
                 )
+            assert await schema_versions(async_engine) == ["abc123"]
             assert await at_head(async_engine, "abc123") is True
             assert await at_head(async_engine, "other") is False
             with owner.begin() as connection:
                 connection.execute(text("INSERT INTO alembic_version VALUES ('other')"))
+            assert sorted(await schema_versions(async_engine)) == ["abc123", "other"]
             assert await at_head(async_engine, "abc123") is False
         finally:
             with owner.begin() as connection:

@@ -24,7 +24,11 @@ with workflow.unsafe.imports_passed_through():
     from temporalio.client import Client
     from temporalio.worker import Worker
 
-    from agent_director_db.engine import AsyncEngine, at_head, create_async
+    from agent_director_db.engine import (
+        AsyncEngine,
+        create_async,
+        schema_versions,
+    )
     from orchestrator.failures import (
         WITHHOLDING_DATA_CONVERTER,
         withhold_failures_from_log,
@@ -378,9 +382,8 @@ class SchemaGate:
     """Fail-closed, cached check that ``alembic_version`` matches a head file.
 
     Caches a ``True`` result for ``true_cache_seconds`` so readiness probes do not
-    query the database on every call. Logs one warning per mismatch until the
-    database matches or the expected revision changes, and never logs connection
-    details.
+    query the database on every call. Logs one warning per mismatch until either
+    the stored or expected revision changes, and never logs connection details.
     """
 
     def __init__(
@@ -396,11 +399,7 @@ class SchemaGate:
         self._timeout_seconds = timeout_seconds
         self._true_cache_seconds = true_cache_seconds
         self._true_until = 0.0
-        self._reported_mismatch: str | None = None
-
-    def clear_cache(self) -> None:
-        self._true_until = 0.0
-        self._reported_mismatch = None
+        self._reported_mismatch: tuple[str, str] | None = None
 
     async def check(self) -> bool:
         if time.monotonic() < self._true_until:
@@ -410,17 +409,18 @@ class SchemaGate:
             if not expected:
                 return False
             async with asyncio.timeout(self._timeout_seconds):
-                matched = await at_head(self._engine, expected)
+                versions = await schema_versions(self._engine)
         except Exception as exc:  # noqa: BLE001 -- the gate must fail closed on any error
             logger.warning("schema head check failed: %s", type(exc).__name__)
             return False
-        if not matched:
-            if expected != self._reported_mismatch:
+        if versions != [expected]:
+            mismatch = (", ".join(sorted(versions)) or "none", expected)
+            if mismatch != self._reported_mismatch:
                 logger.warning(
-                    "schema revision mismatch: the database is not at expected %s",
-                    expected,
+                    "schema revision mismatch: the database is at %s, expected %s",
+                    *mismatch,
                 )
-                self._reported_mismatch = expected
+                self._reported_mismatch = mismatch
             return False
         self._reported_mismatch = None
         self._true_until = time.monotonic() + self._true_cache_seconds
@@ -444,15 +444,12 @@ async def serve(
     head_file = settings.schema_head_file
     schema_open = head_file is None
     owned_engine: AsyncEngine | None = None
-    if head_file is not None and db_engine is None:
-        owned_engine = create_async(os.environ, pool_size=DB_POOL_SIZE)
-        db_engine = owned_engine
-
-    schema_gate = (
-        SchemaGate(db_engine, head_file)
-        if head_file is not None and db_engine is not None
-        else None
-    )
+    schema_gate: SchemaGate | None = None
+    if head_file is not None:
+        if db_engine is None:
+            owned_engine = create_async(os.environ, pool_size=DB_POOL_SIZE)
+            db_engine = owned_engine
+        schema_gate = SchemaGate(db_engine, head_file)
 
     async def check_schema() -> bool:
         return schema_gate is None or await schema_gate.check()

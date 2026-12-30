@@ -8,8 +8,8 @@ import signal
 from collections.abc import Iterator
 
 import pytest
+from libs.db.tests.pg_plugin import restore_registries, snapshot_registries
 
-from agent_director_db.migrations import helpers
 from agent_director_db.termination import STOP_SIGNALS
 
 
@@ -28,31 +28,9 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 @pytest.fixture(autouse=True)
 def _isolated_registries() -> Iterator[None]:
     """Undo whatever a test registers through the helpers on throwaway tables."""
-    before = (
-        frozenset(helpers.REGISTERED_APPEND_ONLY_TABLES),
-        frozenset(helpers.REGISTERED_TRIGGERS),
-        frozenset(helpers.REGISTERED_VIEWS),
-        dict(helpers.REGISTERED_CHECK_FUNCTIONS),
-        frozenset(helpers.REGISTERED_PURGE_FUNCTIONS),
-    )
+    before = snapshot_registries()
     yield
-    (
-        append_only_tables,
-        triggers,
-        views,
-        check_functions,
-        purge_functions,
-    ) = before
-    helpers.REGISTERED_APPEND_ONLY_TABLES.clear()
-    helpers.REGISTERED_APPEND_ONLY_TABLES.update(append_only_tables)
-    helpers.REGISTERED_TRIGGERS.clear()
-    helpers.REGISTERED_TRIGGERS.update(triggers)
-    helpers.REGISTERED_VIEWS.clear()
-    helpers.REGISTERED_VIEWS.update(views)
-    helpers.REGISTERED_CHECK_FUNCTIONS.clear()
-    helpers.REGISTERED_CHECK_FUNCTIONS.update(check_functions)
-    helpers.REGISTERED_PURGE_FUNCTIONS.clear()
-    helpers.REGISTERED_PURGE_FUNCTIONS.update(purge_functions)
+    restore_registries(before)
 
 
 @pytest.fixture

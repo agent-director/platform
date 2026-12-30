@@ -646,7 +646,7 @@ class FrozenRegistries:
     purge_functions: frozenset[str]
 
 
-def _snapshot_registries() -> FrozenRegistries:
+def snapshot_registries() -> FrozenRegistries:
     from agent_director_db.migrations import helpers
 
     return FrozenRegistries(
@@ -656,6 +656,22 @@ def _snapshot_registries() -> FrozenRegistries:
         dict(helpers.REGISTERED_CHECK_FUNCTIONS),
         frozenset(helpers.REGISTERED_PURGE_FUNCTIONS),
     )
+
+
+def restore_registries(snapshot: FrozenRegistries, *, clear: bool = True) -> None:
+    from agent_director_db.migrations import helpers
+
+    if clear:
+        helpers.REGISTERED_APPEND_ONLY_TABLES.clear()
+        helpers.REGISTERED_TRIGGERS.clear()
+        helpers.REGISTERED_VIEWS.clear()
+        helpers.REGISTERED_CHECK_FUNCTIONS.clear()
+        helpers.REGISTERED_PURGE_FUNCTIONS.clear()
+    helpers.REGISTERED_APPEND_ONLY_TABLES.update(snapshot.append_only_tables)
+    helpers.REGISTERED_TRIGGERS.update(snapshot.triggers)
+    helpers.REGISTERED_VIEWS.update(snapshot.views)
+    helpers.REGISTERED_CHECK_FUNCTIONS.update(snapshot.check_functions)
+    helpers.REGISTERED_PURGE_FUNCTIONS.update(snapshot.purge_functions)
 
 
 @dataclass(frozen=True)
@@ -677,26 +693,24 @@ def _migrated_template(pg_server: PgServer) -> Iterator[_Template]:
     try:
         # Start from empty registries so the frozen copy holds exactly what the
         # revisions registered, whatever earlier tests left behind.
-        saved = _snapshot_registries()
-        for registry in (
-            helpers.REGISTERED_APPEND_ONLY_TABLES,
-            helpers.REGISTERED_TRIGGERS,
-            helpers.REGISTERED_VIEWS,
-            helpers.REGISTERED_CHECK_FUNCTIONS,
-            helpers.REGISTERED_PURGE_FUNCTIONS,
-        ):
-            registry.clear()
-        migrate.upgrade(
-            pg_env(pg_server, template, "platform"),
-            lock_timeout_s=60,
-            backup=NoBackupConfigured(),
-        )
-        frozen = _snapshot_registries()
-        helpers.REGISTERED_APPEND_ONLY_TABLES.update(saved.append_only_tables)
-        helpers.REGISTERED_TRIGGERS.update(saved.triggers)
-        helpers.REGISTERED_VIEWS.update(saved.views)
-        helpers.REGISTERED_CHECK_FUNCTIONS.update(saved.check_functions)
-        helpers.REGISTERED_PURGE_FUNCTIONS.update(saved.purge_functions)
+        saved = snapshot_registries()
+        try:
+            for registry in (
+                helpers.REGISTERED_APPEND_ONLY_TABLES,
+                helpers.REGISTERED_TRIGGERS,
+                helpers.REGISTERED_VIEWS,
+                helpers.REGISTERED_CHECK_FUNCTIONS,
+                helpers.REGISTERED_PURGE_FUNCTIONS,
+            ):
+                registry.clear()
+            migrate.upgrade(
+                pg_env(pg_server, template, "platform"),
+                lock_timeout_s=60,
+                backup=NoBackupConfigured(),
+            )
+            frozen = snapshot_registries()
+        finally:
+            restore_registries(saved, clear=False)
         yield _Template(template, frozen)
     finally:
         drop_database(pg_server, template)
