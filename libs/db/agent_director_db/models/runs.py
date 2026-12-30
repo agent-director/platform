@@ -56,7 +56,7 @@ _TERMINAL = " OR ".join(
 )
 
 
-def _is_event_seq(value: object) -> bool:
+def is_event_seq(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
@@ -214,7 +214,7 @@ register_row_schema(
     inputs=("event_type", "run_id", "payload_object_key"),
     validate_on_inputs=True,
 )
-register_value_rule(RunEvent, "seq", "positive integer", _is_event_seq)
+register_value_rule(RunEvent, "seq", "positive integer", is_event_seq)
 register_text_rule(RunEvent, "event_type", "run event type", is_run_event_type)
 register_text_rule(RunEvent, "node_key", "node path", is_node_path)
 register_text_rule(RunEvent, "payload_object_key", "run object key", is_run_object_key)

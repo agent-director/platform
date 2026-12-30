@@ -14,6 +14,7 @@ through ``validate_row`` before executing SQL and omits ``occurred_at`` so the
 database clock fills it.
 """
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -65,7 +66,7 @@ from agent_director_db.models.catalogue import (
 )
 from agent_director_db.models.config_schemas import RowValidationError, validate_row
 from agent_director_db.models.identity import Project
-from agent_director_db.models.runs import Run, RunEvent
+from agent_director_db.models.runs import Run, RunEvent, is_event_seq
 from agent_director_db.models.spec import Task
 from contracts.conditions import ConditionError
 from contracts.conditions import parse as parse_condition
@@ -106,6 +107,7 @@ __all__ = [
     "FrozenWorkflow",
     "Refused",
     "RunCursor",
+    "RunEventConflict",
     "RunIdentity",
     "RunIdentityConflict",
     "RunNotRecordable",
@@ -135,6 +137,13 @@ _STATEMENT_CHUNK: Final = 2_000
 TERMINAL_RUN_STATUSES: Final = frozenset({"succeeded", "failed", "cancelled"})
 OPEN_RUN_STATUSES: Final = frozenset({"pending", "running", "paused"})
 _VALID_RUN_STATUSES: Final = frozenset(RUN_STATUS.values)
+_TERMINAL_EVENT_TYPES_FOR_STATUS: Final[dict[str, frozenset[str]]] = {
+    "succeeded": frozenset({RunEventType.run_succeeded.value}),
+    "failed": frozenset(
+        {RunEventType.run_failed.value, RunEventType.run_refused.value}
+    ),
+    "cancelled": frozenset({RunEventType.run_cancelled.value}),
+}
 
 # Lightweight table descriptors containing only the worker-writable columns, so
 # SQLAlchemy does not inject ImportProvenance.origin's Python-side default into
@@ -179,6 +188,10 @@ class RunNotRecordable(Exception):
 
 class RunIdentityConflict(Exception):
     """Raised when an existing run row conflicts with the requested identity."""
+
+
+class RunEventConflict(Exception):
+    """Raised when an incoming event disagrees with an already-stored event at the same seq."""
 
 
 # --- Frozen snapshot models ------------------------------------------------
@@ -1469,19 +1482,23 @@ def load_snapshot(connection: Connection, request: RunRequest) -> Snapshot | Ref
     autocommit = driver.autocommit
     isolation_level = driver.isolation_level
     read_only = driver.read_only
-    dbapi_connection.set_autocommit(False)
-    dbapi_connection.set_isolation_level(IsolationLevel.REPEATABLE_READ)
-    dbapi_connection.set_read_only(True)
     try:
+        dbapi_connection.set_autocommit(False)
+        dbapi_connection.set_isolation_level(IsolationLevel.REPEATABLE_READ)
+        dbapi_connection.set_read_only(True)
         with connection.begin():
             return _load_snapshot_in_tx(connection, request)
     finally:
         if not connection.invalidated:
-            # Does nothing unless a failed ``begin`` hook left a transaction open.
-            dbapi_connection.rollback()
-            dbapi_connection.set_autocommit(autocommit)
-            dbapi_connection.set_isolation_level(isolation_level)
-            dbapi_connection.set_read_only(read_only)
+            try:
+                # Does nothing unless a failed ``begin`` hook left a transaction open.
+                dbapi_connection.rollback()
+                dbapi_connection.set_autocommit(autocommit)
+                dbapi_connection.set_isolation_level(isolation_level)
+                dbapi_connection.set_read_only(read_only)
+            except Exception:
+                connection.invalidate()
+                raise
 
 
 # --- Write runs and events -------------------------------------------------
@@ -1613,27 +1630,15 @@ def _prepare_event_payload(event: RunEventRecord, run_id: str) -> dict[str, Any]
     return cast("dict[str, Any]", checked["payload"])
 
 
-def append_events(
-    connection: Connection,
+def _validate_append_inputs(
     run_id: str,
     events: Sequence[RunEventRecord],
     *,
-    status: str | None = None,
-    current_node_key: str | None | _UnsetType = _UNSET,
-    state_object_key: str | None | _UnsetType = _UNSET,
-) -> Written | Closed:
-    """Lock the run row, append validated events idempotently, and update the run.
-
-    Returns ``Closed`` without writing anything if the run row does not exist or
-    is already in a terminal status. Never sends ``occurred_at`` (the database
-    clock fills it). Always sets ``runs.updated_at`` to ``now()``, but never moves it
-    back, and clears ``current_node_key`` when setting a terminal status.
-
-    A batch whose highest ``seq`` is not above the highest stored one is a replay:
-    its missing events are stored, but ``status``, ``current_node_key`` and
-    ``state_object_key`` are ignored, because the run may have moved on. To change
-    them without a new event, pass no events.
-    """
+    status: str | None,
+    current_node_key: str | None | _UnsetType,
+    state_object_key: str | None | _UnsetType,
+) -> list[tuple[RunEventRecord, dict[str, Any]]]:
+    """Validate ``append_events`` arguments and event payloads before locking."""
     if status is not None and status not in _VALID_RUN_STATUSES:
         raise ValueError(f"invalid run status: {status!r}")
     if (
@@ -1649,15 +1654,10 @@ def append_events(
     ):
         raise ValueError("state_object_key must be a valid object key for this run")
 
-    # Validate every event before taking any lock or executing SQL.
     validated_events: list[tuple[RunEventRecord, dict[str, Any]]] = []
     seen_seqs: set[int] = set()
     for event in events:
-        if (
-            not isinstance(event.seq, int)
-            or isinstance(event.seq, bool)
-            or event.seq < 1
-        ):
+        if not is_event_seq(event.seq):
             raise ValueError("event seq must be a positive integer")
         if event.seq in seen_seqs:
             raise ValueError("duplicate event seq in batch")
@@ -1665,8 +1665,193 @@ def append_events(
         payload = _prepare_event_payload(event, run_id)
         validated_events.append((event, payload))
 
-    runs_t = Run.__table__
+    validated_events.sort(key=lambda item: item[0].seq)
 
+    if status in TERMINAL_RUN_STATUSES:
+        expected_types = _TERMINAL_EVENT_TYPES_FOR_STATUS[status]
+        if not any(
+            str(event.event_type) in expected_types for event, _ in validated_events
+        ):
+            raise ValueError(
+                f"terminal status {status!r} requires a matching terminal event"
+            )
+
+    return validated_events
+
+
+def _event_matches_row(
+    event: RunEventRecord, payload: dict[str, Any], row: Mapping[Any, Any]
+) -> bool:
+    """Return True when an incoming event matches a stored ``run_events`` row."""
+    return (
+        row["event_type"] == str(event.event_type)
+        and row["node_key"] == event.node_key
+        and row["payload_object_key"] == event.payload_object_key
+        and json.dumps(row["payload"], sort_keys=True)
+        == json.dumps(payload, sort_keys=True)
+    )
+
+
+def _verify_and_split_events(
+    connection: Connection,
+    run_id: str,
+    stored_seq: int,
+    validated_events: Sequence[tuple[RunEventRecord, dict[str, Any]]],
+) -> list[tuple[RunEventRecord, dict[str, Any]]]:
+    """Verify overlapping events match stored rows and new events are contiguous."""
+    overlap_events: list[tuple[RunEventRecord, dict[str, Any]]] = []
+    new_events: list[tuple[RunEventRecord, dict[str, Any]]] = []
+    for item in validated_events:
+        if item[0].seq <= stored_seq:
+            overlap_events.append(item)
+        else:
+            new_events.append(item)
+
+    expected_seq = max(stored_seq, 0) + 1
+    for event, _ in new_events:
+        if event.seq != expected_seq:
+            raise ValueError(
+                f"event seq must be contiguous starting at {max(stored_seq, 0) + 1}"
+            )
+        expected_seq += 1
+
+    if overlap_events:
+        events_t = RunEvent.__table__
+        overlap_seqs = [event.seq for event, _ in overlap_events]
+        existing_by_seq: dict[int, Mapping[Any, Any]] = {}
+        for start in range(0, len(overlap_seqs), _STATEMENT_CHUNK):
+            chunk = overlap_seqs[start : start + _STATEMENT_CHUNK]
+            rows = (
+                connection.execute(
+                    select(
+                        events_t.c.seq,
+                        events_t.c.event_type,
+                        events_t.c.node_key,
+                        events_t.c.payload,
+                        events_t.c.payload_object_key,
+                    ).where(
+                        events_t.c.run_id == run_id,
+                        events_t.c.seq.in_(chunk),
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            for row in rows:
+                existing_by_seq[int(row["seq"])] = row
+
+        for event, payload in overlap_events:
+            existing = existing_by_seq.get(event.seq)
+            if existing is None:
+                raise ValueError(
+                    f"event seq {event.seq} cannot fill a gap below highest stored seq {stored_seq}"
+                )
+            if not _event_matches_row(event, payload, existing):
+                raise RunEventConflict(
+                    f"existing event at seq {event.seq} differs from incoming event"
+                )
+
+    return new_events
+
+
+def _insert_run_events(
+    connection: Connection,
+    run_row: Mapping[Any, Any],
+    new_events: Sequence[tuple[RunEventRecord, dict[str, Any]]],
+) -> int:
+    """Insert verified new events in parameter-bounded chunks."""
+    event_prefix = prefix_for("run_events")
+    insert_rows = [
+        {
+            "id": make_id(event_prefix),
+            "owner_id": run_row["owner_id"],
+            "project_id": run_row["project_id"],
+            "run_id": run_row["id"],
+            "seq": event.seq,
+            "event_type": str(event.event_type),
+            "node_key": event.node_key,
+            "payload": payload,
+            "payload_object_key": event.payload_object_key,
+        }
+        for event, payload in new_events
+    ]
+    inserted = 0
+    for start in range(0, len(insert_rows), _STATEMENT_CHUNK):
+        res = connection.execute(
+            pg_insert(_RUN_EVENTS_INSERT_TABLE)
+            .values(insert_rows[start : start + _STATEMENT_CHUNK])
+            .on_conflict_do_nothing(index_elements=["run_id", "seq"])
+            .returning(_RUN_EVENTS_INSERT_TABLE.c.seq)
+        )
+        inserted += len(res.all())
+    if inserted != len(new_events):
+        raise RunEventConflict(
+            "concurrent event write conflicted on run_events sequence"
+        )
+    return inserted
+
+
+def _build_run_updates(
+    *,
+    apply_state: bool,
+    status: str | None,
+    current_node_key: str | None | _UnsetType,
+    state_object_key: str | None | _UnsetType,
+) -> dict[str, Any]:
+    """Build monotonic ``runs`` column updates for ``append_events``."""
+    # now() is transaction start time, which can precede started_at or updated_at.
+    monotonic_now = func.greatest(Run.started_at, Run.updated_at, func.now())
+    updates: dict[str, Any] = {"updated_at": monotonic_now}
+    if not apply_state:
+        return updates
+    is_terminal = status is not None and status in TERMINAL_RUN_STATUSES
+    if status is not None:
+        updates["status"] = status
+        if is_terminal:
+            updates["ended_at"] = monotonic_now
+            updates["current_node_key"] = None
+    if not isinstance(current_node_key, _UnsetType) and not is_terminal:
+        updates["current_node_key"] = current_node_key
+    if not isinstance(state_object_key, _UnsetType):
+        updates["state_object_key"] = state_object_key
+    return updates
+
+
+def append_events(
+    connection: Connection,
+    run_id: str,
+    events: Sequence[RunEventRecord],
+    *,
+    status: str | None = None,
+    current_node_key: str | None | _UnsetType = _UNSET,
+    state_object_key: str | None | _UnsetType = _UNSET,
+) -> Written | Closed:
+    """Lock the run row, append validated events idempotently, and update the run.
+
+    Returns ``Closed`` without writing anything if the run row does not exist or
+    is already in a terminal status. Never sends ``occurred_at`` (the database
+    clock fills it). Clamps ``updated_at`` and ``ended_at`` with
+    ``GREATEST(started_at, updated_at, now())`` so an older transaction never
+    moves timestamps backward or sets ``ended_at < started_at``.
+
+    Events must form a contiguous sequence without gaps: new events must start at
+    ``stored_seq + 1``, and overlapping events (``seq <= stored_seq``) must match
+    the already-stored rows identically or ``RunEventConflict`` is raised before
+    any write. Setting a terminal ``status`` requires a matching terminal event
+    in the batch. A pure replay (``last_seq <= stored_seq``) ignores ``status``,
+    ``current_node_key`` and ``state_object_key``, except that replaying a
+    matching terminal event at ``stored_seq`` closes an open run row. To change
+    non-terminal fields without a new event, pass no events.
+    """
+    validated_events = _validate_append_inputs(
+        run_id,
+        events,
+        status=status,
+        current_node_key=current_node_key,
+        state_object_key=state_object_key,
+    )
+
+    runs_t = Run.__table__
     run_row = (
         connection.execute(
             select(
@@ -1688,58 +1873,31 @@ def append_events(
 
     inserted = 0
     last_seq: int | None = None
-    is_replay = False
+    apply_state = True
     if validated_events:
-        last_seq = max(event.seq for event, _ in validated_events)
-        # Read before the insert; the lock on the run row keeps other writers out.
+        last_seq = validated_events[-1][0].seq
         events_t = RunEvent.__table__
-        stored_seq = connection.execute(
-            select(func.coalesce(func.max(events_t.c.seq), 0)).where(
-                events_t.c.run_id == run_row["id"]
-            )
-        ).scalar_one()
-        is_replay = last_seq <= stored_seq
-        event_prefix = prefix_for("run_events")
-        insert_rows = [
-            {
-                "id": make_id(event_prefix),
-                "owner_id": run_row["owner_id"],
-                "project_id": run_row["project_id"],
-                "run_id": run_row["id"],
-                "seq": event.seq,
-                "event_type": str(event.event_type),
-                "node_key": event.node_key,
-                "payload": payload,
-                "payload_object_key": event.payload_object_key,
-            }
-            for event, payload in validated_events
-        ]
-        for start in range(0, len(insert_rows), _STATEMENT_CHUNK):
-            res = connection.execute(
-                pg_insert(_RUN_EVENTS_INSERT_TABLE)
-                .values(insert_rows[start : start + _STATEMENT_CHUNK])
-                .on_conflict_do_nothing(index_elements=["run_id", "seq"])
-                .returning(_RUN_EVENTS_INSERT_TABLE.c.seq)
-            )
-            inserted += len(res.all())
-        if inserted == 0:
-            is_replay = True
+        stored_seq = int(
+            connection.execute(
+                select(func.coalesce(func.max(events_t.c.seq), 0)).where(
+                    events_t.c.run_id == run_row["id"]
+                )
+            ).scalar_one()
+        )
+        new_events = _verify_and_split_events(
+            connection, run_row["id"], stored_seq, validated_events
+        )
+        if new_events:
+            inserted = _insert_run_events(connection, run_row, new_events)
+        else:
+            apply_state = status in TERMINAL_RUN_STATUSES and last_seq == stored_seq
 
-    # now() is when the transaction began, which can be before the last stored update.
-    updates: dict[str, Any] = {"updated_at": func.greatest(Run.updated_at, func.now())}
-    if not is_replay:
-        if status is not None:
-            updates["status"] = status
-            if status in TERMINAL_RUN_STATUSES:
-                updates["ended_at"] = func.now()
-                updates["current_node_key"] = None
-        if not isinstance(current_node_key, _UnsetType) and (
-            status is None or status not in TERMINAL_RUN_STATUSES
-        ):
-            updates["current_node_key"] = current_node_key
-        if not isinstance(state_object_key, _UnsetType):
-            updates["state_object_key"] = state_object_key
-
+    updates = _build_run_updates(
+        apply_state=apply_state,
+        status=status,
+        current_node_key=current_node_key,
+        state_object_key=state_object_key,
+    )
     connection.execute(update(Run).where(Run.id == run_id).values(**updates))
     return Written(inserted=inserted, last_seq=last_seq)
 
@@ -1798,6 +1956,7 @@ def close_run(connection: Connection, run_id: str, *, code: RunErrorCode) -> boo
             owner_id=row["owner_id"],
             project_id=row["project_id"],
             run_id=row["id"],
+            # Floor at 0 so a direct-SQL row with seq <= 0 still gets a positive seq.
             seq=max(int(max_seq), 0) + 1,
             event_type=RunEventType.run_failed.value,
             node_key=None,
@@ -1805,14 +1964,15 @@ def close_run(connection: Connection, run_id: str, *, code: RunErrorCode) -> boo
             payload_object_key=None,
         )
     )
+    monotonic_now = func.greatest(Run.started_at, Run.updated_at, func.now())
     connection.execute(
         update(Run)
         .where(Run.id == row["id"])
         .values(
             status="failed",
-            ended_at=func.now(),
+            ended_at=monotonic_now,
             current_node_key=None,
-            updated_at=func.now(),
+            updated_at=monotonic_now,
         )
     )
     return True
@@ -1861,6 +2021,7 @@ def interrupt_open_runs(connection: Connection) -> int:
                         "owner_id": row["owner_id"],
                         "project_id": row["project_id"],
                         "run_id": row["id"],
+                        # Floor at 0 so a direct-SQL row with seq <= 0 still gets a positive seq.
                         "seq": max(max_seq_by_run.get(row["id"], 0), 0) + 1,
                         "event_type": RunEventType.run_failed.value,
                         "node_key": None,
@@ -1871,14 +2032,15 @@ def interrupt_open_runs(connection: Connection) -> int:
                 ]
             )
         )
+        monotonic_now = func.greatest(Run.started_at, Run.updated_at, func.now())
         connection.execute(
             update(Run)
             .where(runs_t.c.id.in_(run_ids))
             .values(
                 status="failed",
-                ended_at=func.now(),
+                ended_at=monotonic_now,
                 current_node_key=None,
-                updated_at=func.now(),
+                updated_at=monotonic_now,
             )
         )
     return len(open_rows)
