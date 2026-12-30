@@ -34,16 +34,27 @@ check_scan_settings() {
 # Trivy only logs a package list that it cannot read, and reports no finding for it. Any warning
 # or error therefore fails the scan, except these advisories, after which Trivy still reads all.
 check_scan_log() {
-    local tab=$'\t' trouble
+    local tab=$'\t' matched="" trouble="" match_rc=0 filter_rc=0
     grep -aq "${tab}DEBUG$tab" "$1" || {
         printf 'scan-local: the log of Trivy has an unknown format\n' >&2
         return 1
     }
-    trouble="$(grep -aE "$tab(WARN|ERROR)$tab|${tab}DEBUG$tab(\[[^]]*\] )?(Walk error|Analysis error)" "$1" |
-        grep -avF -e "${tab}Using severities from other vendors" \
+    matched="$(grep -aE "$tab(WARN|ERROR)$tab|${tab}DEBUG$tab(\[[^]]*\] )?(Walk error|Analysis error)" "$1")" || match_rc=$?
+    if [ "$match_rc" -gt 1 ]; then
+        printf 'scan-local: failed to inspect Trivy log (grep exit %d)\n' "$match_rc" >&2
+        return 1
+    fi
+    if [ "$match_rc" -eq 0 ]; then
+        trouble="$(printf '%s\n' "$matched" | grep -avF \
+            -e "${tab}Using severities from other vendors" \
             -e "${tab}[secret] The size of the scanned file is too large." \
             -e "${tab}Third-party SBOM may lead to inaccurate vulnerability detection" \
-            -e "${tab}Recommend using Trivy to generate SBOMs" || true)"
+            -e "${tab}Recommend using Trivy to generate SBOMs")" || filter_rc=$?
+        if [ "$filter_rc" -gt 1 ]; then
+            printf 'scan-local: failed to filter Trivy log (grep exit %d)\n' "$filter_rc" >&2
+            return 1
+        fi
+    fi
     [[ -z "$trouble" ]] || {
         printf '%s\n' "$trouble" >&2
         printf 'scan-local: Trivy could not read everything in the image, see the lines above\n' >&2
@@ -55,6 +66,13 @@ if [ "$#" -eq 0 ]; then
     printf 'usage: scan-local.sh IMAGE [IMAGE...]\n' >&2
     exit 2
 fi
+
+for image in "$@"; do
+    if [[ -z "$image" || "$image" == -* ]]; then
+        printf 'scan-local: invalid image name: %s\n' "$image" >&2
+        exit 2
+    fi
+done
 
 if ! command -v trivy > /dev/null 2>&1; then
     printf 'scan-local: trivy is not installed. Install it (see https://trivy.dev; on macOS: brew install trivy) and run again.\n' >&2
@@ -91,7 +109,7 @@ for image in "$@"; do
         --ignore-unfixed \
         --exit-code 1 \
         --no-progress \
-        "$image" 2> "$scan_log" || scan_status=$?
+        -- "$image" 2> "$scan_log" || scan_status=$?
     grep -av $'\tDEBUG\t' "$scan_log" >&2 || true
     if [ "$scan_status" -ne 0 ] || ! check_scan_log "$scan_log"; then
         printf 'scan-local: findings or a scan error for %s\n' "$image" >&2

@@ -131,11 +131,41 @@ def test_a_clean_scan_reads_everything(toolkit: Toolkit) -> None:
     for call in scan.calls:
         argv = call["argv"]
         assert argv[0] == "image"
+        assert argv[argv.index("--image-src") + 1] == "docker"
         assert argv[argv.index("--cache-backend") + 1] == "memory"
         assert argv[argv.index("--exit-code") + 1] == "1"
         assert argv[argv.index("--scanners") + 1] == "vuln,secret"
+        assert argv[argv.index("--pkg-types") + 1] == "os,library"
+        assert argv[argv.index("--severity") + 1] == "HIGH,CRITICAL"
+        assert "--ignore-unfixed" in argv
         assert "--debug" in argv
+        assert argv[-2] == "--"
         assert call["no_color"] == "1"
+
+
+def test_a_leading_hyphen_image_name_is_refused(toolkit: Toolkit) -> None:
+    scan = toolkit.scan("--download-db-only")
+    assert scan.proc.returncode == 2
+    assert "invalid image name" in scan.proc.stderr
+    assert scan.calls == []
+    assert "All images are clean." not in scan.proc.stdout
+
+
+def test_a_failing_grep_does_not_pass_the_scan(toolkit: Toolkit) -> None:
+    fake_grep = toolkit.bin / "grep"
+    fake_grep.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  *-aq*) exec /usr/bin/grep "$@" ;;\n'
+        "  *-aE*) exit 2 ;;\n"
+        '  *) exec /usr/bin/grep "$@" ;;\n'
+        "esac\n"
+    )
+    fake_grep.chmod(0o755)
+    scan = toolkit.scan("a:dev")
+    assert scan.proc.returncode == 1
+    assert "grep exit 2" in scan.proc.stderr
+    assert "All images are clean." not in scan.proc.stdout
 
 
 def test_trivy_reads_the_rules_from_a_randomly_named_copy(toolkit: Toolkit) -> None:

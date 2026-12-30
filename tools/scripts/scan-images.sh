@@ -134,11 +134,16 @@ check_single_platform() {
 # Trivy only logs a package list that it cannot read, and reports no finding for it. Any warning
 # or error therefore fails the scan, except these advisories, after which Trivy still reads all.
 check_scan_log() {
-    local tab=$'\t' trouble
-    grep -q "${tab}DEBUG$tab" "$1" || scan_error "the log of Trivy has an unknown format"
-    trouble="$(grep -E "$tab(WARN|ERROR)$tab|${tab}DEBUG$tab(\[[^]]*\] )?(Walk error|Analysis error)" "$1" |
-        grep -vF -e "${tab}Using severities from other vendors" \
-            -e "$tab[secret] The size of the scanned file is too large." || true)"
+    local tab=$'\t' matched="" trouble="" match_rc=0 filter_rc=0
+    grep -aq "${tab}DEBUG$tab" "$1" || scan_error "the log of Trivy has an unknown format"
+    matched="$(grep -aE "$tab(WARN|ERROR)$tab|${tab}DEBUG$tab(\[[^]]*\] )?(Walk error|Analysis error)" "$1")" || match_rc=$?
+    [[ "$match_rc" -le 1 ]] || scan_error "failed to inspect Trivy log (grep exit $match_rc)"
+    if [[ "$match_rc" -eq 0 ]]; then
+        trouble="$(printf '%s\n' "$matched" | grep -avF \
+            -e "${tab}Using severities from other vendors" \
+            -e "${tab}[secret] The size of the scanned file is too large.")" || filter_rc=$?
+        [[ "$filter_rc" -le 1 ]] || scan_error "failed to filter Trivy log (grep exit $filter_rc)"
+    fi
     [[ -z "$trouble" ]] || {
         printf '%s\n' "$trouble" >&2
         scan_error "Trivy could not read everything in the image, see the lines above"
