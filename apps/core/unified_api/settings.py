@@ -9,16 +9,36 @@ import httpx
 from pydantic import BaseModel, ConfigDict, field_validator
 
 
+def _canonicalize_origin(value: str, env_name: str) -> str:
+    parsed = urlsplit(value)
+    if (
+        any(char.isspace() for char in value)
+        or parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.path not in {"", "/"}
+        or "?" in value
+        or "#" in value
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
+        raise ValueError(f"{env_name} must contain explicit HTTP(S) origins")
+    if parsed.port == 0:
+        raise ValueError(f"{env_name} port must be greater than zero")
+    try:
+        return str(httpx.URL(value).copy_with(path=""))
+    except httpx.InvalidURL as exc:
+        raise ValueError(f"{env_name} must contain valid HTTP(S) origins") from exc
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     litellm_url: str
     litellm_config_path: Path = Path("/app/unified_api/litellm_config.yaml")
     admin_allowlist_path: Path = Path("/etc/unified-api/allowlist.yaml")
-    allowed_origins: tuple[str, ...] = (
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    )
+    public_origin: str | None = None
+    allowed_origins: tuple[str, ...] = ()
     environment: str = "production"
     internal_service_user: str = "orchestrator@internal"
     internal_token: str | None = None
@@ -52,31 +72,27 @@ class Settings(BaseModel):
         except httpx.InvalidURL as exc:
             raise ValueError("LITELLM_URL must be a valid HTTP(S) service URL") from exc
 
+    @field_validator("public_origin")
+    @classmethod
+    def validate_public_origin(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return _canonicalize_origin(stripped, "PUBLIC_ORIGIN")
+
     @field_validator("allowed_origins")
     @classmethod
     def validate_origins(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        for value in values:
-            parsed = urlsplit(value)
-            if (
-                any(char.isspace() for char in value)
-                or parsed.scheme not in {"http", "https"}
-                or not parsed.hostname
-                or parsed.path not in {"", "/"}
-                or "?" in value
-                or "#" in value
-                or parsed.username is not None
-            ):
-                raise ValueError(
-                    "ALLOWED_ORIGINS must contain explicit HTTP(S) origins"
-                )
-            if parsed.port == 0:
-                raise ValueError("ALLOWED_ORIGINS port must be greater than zero")
-        try:
-            return tuple(str(httpx.URL(value).copy_with(path="")) for value in values)
-        except httpx.InvalidURL as exc:
-            raise ValueError(
-                "ALLOWED_ORIGINS must contain valid HTTP(S) origins"
-            ) from exc
+        return tuple(_canonicalize_origin(value, "ALLOWED_ORIGINS") for value in values)
+
+    @classmethod
+    def public_origin_from_environment(
+        cls, environ: Mapping[str, str] | None = None
+    ) -> str | None:
+        env = os.environ if environ is None else environ
+        return cls.validate_public_origin(env.get("PUBLIC_ORIGIN"))
 
     @classmethod
     def origins_from_environment(
@@ -86,9 +102,7 @@ class Settings(BaseModel):
         return cls.validate_origins(
             tuple(
                 value.strip()
-                for value in env.get(
-                    "ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
-                ).split(",")
+                for value in env.get("ALLOWED_ORIGINS", "").split(",")
                 if value.strip()
             )
         )
@@ -99,6 +113,7 @@ class Settings(BaseModel):
         endpoint = env.get("LITELLM_URL")
         if not endpoint:
             raise ValueError("LITELLM_URL is required")
+        public_origin = cls.public_origin_from_environment(env)
         origins = cls.origins_from_environment(env)
         return cls(
             litellm_url=endpoint,
@@ -108,6 +123,7 @@ class Settings(BaseModel):
             admin_allowlist_path=Path(
                 env.get("ADMIN_ALLOWLIST_PATH", "/etc/unified-api/allowlist.yaml")
             ),
+            public_origin=public_origin,
             allowed_origins=origins,
             environment=env.get("ENV", "production"),
             internal_service_user=env.get(

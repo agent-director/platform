@@ -28,8 +28,10 @@ from unified_api.main import (
 from unified_api.settings import Settings
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
+TEST_ORIGIN = "https://platform.test.ts.net"
 USER_HEADERS = {
-    "X-Requested-With": "XMLHttpRequest",
+    "X-Platform-CSRF": "1",
+    "Origin": TEST_ORIGIN,
     "Tailscale-User-Login": "user@example.com",
 }
 ADMIN_HEADERS = {**USER_HEADERS, "Tailscale-User-Login": "admin@example.com"}
@@ -222,7 +224,8 @@ def test_chat_proxy_never_forwards_the_internal_token(
     request = proxied_request(
         client,
         [
-            ("X-Requested-With", "XMLHttpRequest"),
+            ("X-Platform-CSRF", "1"),
+            ("Origin", TEST_ORIGIN),
             ("Tailscale-User-Login", login),
             ("Authorization", "Bearer unit-test-token"),
             ("Authorization", "Bearer second-value"),
@@ -241,7 +244,8 @@ def test_chat_proxy_lets_the_internal_service_bring_a_litellm_key(
     request = proxied_request(
         client,
         {
-            "X-Requested-With": "XMLHttpRequest",
+            "X-Platform-CSRF": "1",
+            "Origin": TEST_ORIGIN,
             "Tailscale-User-Login": "orchestrator@internal",
             "Authorization": "Bearer unit-test-token",
             "X-LiteLLM-API-Key": "sk-service-key",
@@ -258,7 +262,8 @@ def test_chat_proxy_withholds_the_internal_service_bearer_without_a_configured_t
     request = proxied_request(
         client,
         {
-            "X-Requested-With": "XMLHttpRequest",
+            "X-Platform-CSRF": "1",
+            "Origin": TEST_ORIGIN,
             "Tailscale-User-Login": "orchestrator@internal",
             "Authorization": "Bearer unknown-token",
         },
@@ -494,7 +499,7 @@ def test_update_config_github_upstream_failure(
         response = client.post(
             "/api/config", json=CONFIG_PAYLOAD, headers=ADMIN_HEADERS
         )
-    assert response.status_code == 500
+    assert response.status_code == 503
     assert "Failed to fetch repo info" in response.json()["detail"]
 
 
@@ -513,7 +518,7 @@ def test_update_config_pr_creation_failure(
         response = client.post(
             "/api/config", json=CONFIG_PAYLOAD, headers=ADMIN_HEADERS
         )
-    assert response.status_code == 500
+    assert response.status_code == 503
     assert "Failed to create Pull Request" in response.json()["detail"]
 
 
@@ -530,7 +535,7 @@ def test_update_config_branch_creation_failure(
         response = client.post(
             "/api/config", json=CONFIG_PAYLOAD, headers=ADMIN_HEADERS
         )
-    assert response.status_code == 500
+    assert response.status_code == 503
     assert "Failed to create configuration branch" in response.json()["detail"]
 
 
@@ -831,7 +836,10 @@ def test_i16_missing_login_is_rejected_under_default_settings() -> None:
     with i16_client() as client:
         response = client.get(STATE_PATH)
     assert response.status_code == 401
-    assert response.json() == {"detail": "Missing Tailscale-User-Login header"}
+    assert response.json() == {
+        "detail": "Missing Tailscale-User-Login header",
+        "code": "unauthenticated",
+    }
 
 
 @pytest.mark.parametrize(
@@ -848,7 +856,10 @@ def test_i16_internal_login_without_the_token_is_rejected_under_default_settings
     with i16_client() as client:
         response = client.get(STATE_PATH, headers={**INTERNAL_LOGIN, **extra_headers})
     assert response.status_code == 401
-    assert response.json() == {"detail": "Invalid internal service token"}
+    assert response.json() == {
+        "detail": "Invalid internal service token",
+        "code": "unauthenticated",
+    }
 
 
 def test_i16_internal_login_is_rejected_when_a_token_is_configured_but_not_sent() -> (
@@ -857,7 +868,10 @@ def test_i16_internal_login_is_rejected_when_a_token_is_configured_but_not_sent(
     with i16_client(internal_token="configured-token") as client:
         response = client.get(STATE_PATH, headers=INTERNAL_LOGIN)
     assert response.status_code == 401
-    assert response.json() == {"detail": "Invalid internal service token"}
+    assert response.json() == {
+        "detail": "Invalid internal service token",
+        "code": "unauthenticated",
+    }
 
 
 def test_i16_dev_environment_control_reaches_both_fallbacks() -> None:

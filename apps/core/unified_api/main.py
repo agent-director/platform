@@ -17,14 +17,14 @@ import yaml
 from cachetools.func import ttl_cache
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, JsonValue, TypeAdapter
-from starlette.middleware.base import RequestResponseEndpoint
-from starlette.responses import Response
 from starlette.types import ASGIApp
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
 from contracts import ConfigUpdateRequest, ConfigUpdateResponse
+from unified_api.csrf import CsrfOriginMiddleware
+from unified_api.errors import BodySizeLimitMiddleware, register_error_handlers
 from unified_api.settings import Settings
 
 MALICIOUS_REGEX = re.compile(r"\.\./|<script>|system\(|exec\(", re.IGNORECASE)
@@ -65,22 +65,6 @@ def get_settings() -> Settings:
 
 def get_http_client(request: Request) -> httpx.AsyncClient:
     return cast(httpx.AsyncClient, request.app.state.http_client)
-
-
-async def verify_csrf_header(
-    request: Request, call_next: RequestResponseEndpoint
-) -> Response:
-    if (
-        request.method in ["POST", "PUT", "PATCH", "DELETE"]
-        and request.headers.get("X-Requested-With") != "XMLHttpRequest"
-    ):
-        return JSONResponse(
-            status_code=403,
-            content={
-                "detail": "CSRF verification failed: Missing X-Requested-With header"
-            },
-        )
-    return await call_next(request)
 
 
 def get_current_user(
@@ -373,7 +357,9 @@ async def update_config(
             raise TypeError("YAML must be a dictionary")
         if "model_list" not in data or not isinstance(data["model_list"], list):
             raise ValueError("Configuration must contain a valid 'model_list'")
-    except (yaml.YAMLError, ValueError, TypeError) as exc:
+    except yaml.YAMLError as exc:
+        raise HTTPException(status_code=400, detail="Invalid YAML provided") from exc
+    except (ValueError, TypeError) as exc:
         raise HTTPException(
             status_code=400, detail=f"Invalid YAML provided: {exc!s}"
         ) from exc
@@ -470,9 +456,9 @@ def configured_cors(application: ASGIApp, settings: Settings | None) -> ASGIApp:
     return CORSMiddleware(
         application,
         allow_origins=list(origins),
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Content-Type", "X-Platform-CSRF"],
     )
 
 
@@ -494,8 +480,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application = FastAPI(title="Unified API BFF", lifespan=lifespan)
     if settings is not None:
         application.dependency_overrides[get_settings] = lambda: settings
+    register_error_handlers(application)
+    application.add_middleware(BodySizeLimitMiddleware, max_bytes=MAX_BODY_SIZE)
+    application.add_middleware(CsrfOriginMiddleware, settings=settings)
     application.add_middleware(configured_cors, settings=settings)
-    application.middleware("http")(verify_csrf_header)
     application.include_router(router)
     return application
 

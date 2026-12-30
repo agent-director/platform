@@ -416,7 +416,7 @@ A 400 is a body that cannot be decoded: text in an encoding that JSON does not a
 
 Each operation is emitted with `x-auth`, `x-permissions`, `x-constraints`, `x-status` and `x-roadmap-entry`. There are no `securitySchemes`: the platform's ingress authenticates the caller, so `x-auth` and `x-permissions` are authoritative. Every operation with an unsafe method also requires the header `X-Platform-CSRF: 1`. Every non-2xx response is an `ErrorResponse`, whose `code` fixes the status (`contracts.ERROR_STATUS`).
 
-The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XMLHttpRequest` on unsafe methods, and its errors carry a `detail` and no `code`. No test compares either with the document.
+The API enforces `X-Platform-CSRF: 1` with `Origin`/`Referer` checks on unsafe methods and returns `ErrorResponse` (`detail` and `code`) on non-2xx responses. No test yet compares FastAPI route models and status codes with the document.
 
 ### Writing models
 

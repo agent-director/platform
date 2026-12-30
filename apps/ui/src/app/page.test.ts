@@ -420,7 +420,7 @@ test("a chat request sends the headers the API requires", async () => {
 		[
 			{
 				"content-type": "application/json",
-				"x-requested-with": "XMLHttpRequest",
+				"x-platform-csrf": "1",
 			},
 		],
 	);

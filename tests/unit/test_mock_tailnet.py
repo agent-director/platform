@@ -1776,7 +1776,7 @@ def patch_probe(
         assert options["trust_env"] is False
         assert options["headers"] == {
             "User-Agent": "Mozilla/5.0",
-            "X-Requested-With": "XMLHttpRequest",
+            "X-Platform-CSRF": "1",
         }
         clock[0] += 5
         answer = answers.pop(0) if len(answers) > 1 else answers[0]

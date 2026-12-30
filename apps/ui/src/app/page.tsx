@@ -97,7 +97,7 @@ export default function Dashboard() {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
-					"X-Requested-With": "XMLHttpRequest", // Required for CSRF mitigation
+					"X-Platform-CSRF": "1",
 				},
 				body: JSON.stringify({ config_yaml: configInput }),
 			});
@@ -112,7 +112,7 @@ export default function Dashboard() {
 					setPrUrl(candidateUrl);
 				}
 			} else {
-				alert(`Failed to submit PR: ${await res.text()}`);
+				alert(await describeHttpError("Config PR submission", res));
 			}
 		} catch (e) {
 			console.error("Failed to update config", e);
@@ -138,7 +138,7 @@ export default function Dashboard() {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
-					"X-Requested-With": "XMLHttpRequest",
+					"X-Platform-CSRF": "1",
 				},
 				body: JSON.stringify(payload),
 			});

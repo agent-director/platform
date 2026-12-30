@@ -3,12 +3,35 @@ import asyncio
 import httpx
 import pytest
 
+from tests.integration.conftest import IntegrationEnvironment
+
+
+def _api_public_origin(integration_env: IntegrationEnvironment) -> str:
+    for resource in integration_env.platform_manifest:
+        if (
+            resource.get("kind") == "Deployment"
+            and resource.get("spec", {})
+            .get("selector", {})
+            .get("matchLabels", {})
+            .get("app")
+            == "unified-api"
+        ):
+            for container in resource["spec"]["template"]["spec"]["containers"]:
+                if container.get("name") == "unified-api":
+                    for entry in container.get("env", []):
+                        if entry.get("name") == "PUBLIC_ORIGIN":
+                            return str(entry["value"])
+    pytest.fail("Deployed unified-api Deployment does not define PUBLIC_ORIGIN")
+
 
 @pytest.mark.asyncio
-async def test_concurrent_api_workflow_stub_requests(api_url: str) -> None:
+async def test_concurrent_api_workflow_stub_requests(
+    api_url: str, integration_env: IntegrationEnvironment
+) -> None:
     """The deployed API stub handles concurrent HTTP requests; this is not Temporal execution."""
     headers = {
-        "X-Requested-With": "XMLHttpRequest",
+        "X-Platform-CSRF": "1",
+        "Origin": _api_public_origin(integration_env),
         "Tailscale-User-Login": "load-tester@example.com",
     }
     async with httpx.AsyncClient(base_url=api_url, timeout=10.0) as client:
@@ -31,37 +54,54 @@ async def test_concurrent_api_workflow_stub_requests(api_url: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_missing_security_headers_are_rejected(api_url: str) -> None:
-    """Missing auth/CSRF headers fail predictably on the real deployed API."""
+async def test_missing_security_headers_are_rejected(
+    api_url: str, integration_env: IntegrationEnvironment
+) -> None:
+    """Missing auth/CSRF/Origin headers fail predictably on the real deployed API."""
+    origin = _api_public_origin(integration_env)
     async with httpx.AsyncClient(base_url=api_url, timeout=5.0) as client:
         response = await client.post(
             "/api/workflows",
             json={"name": "test", "args": {}},
-            headers={"Tailscale-User-Login": "user@example.com"},
+            headers={"Tailscale-User-Login": "user@example.com", "Origin": origin},
         )
         assert response.status_code == 403
+        assert response.json()["code"] == "csrf_failed"
         response = await client.post(
             "/api/workflows",
             json={"name": "test", "args": {}},
-            headers={"X-Requested-With": "XMLHttpRequest"},
+            headers={
+                "Tailscale-User-Login": "user@example.com",
+                "X-Platform-CSRF": "1",
+            },
+        )
+        assert response.status_code == 403
+        assert response.json()["code"] == "csrf_failed"
+        response = await client.post(
+            "/api/workflows",
+            json={"name": "test", "args": {}},
+            headers={"X-Platform-CSRF": "1", "Origin": origin},
         )
         assert response.status_code == 401
+        assert response.json()["code"] == "unauthenticated"
         response = await client.post(
             "/api/workflows", json={"name": "test", "args": {}}
         )
         assert response.status_code == 403  # CSRF is evaluated before auth.
+        assert response.json()["code"] == "csrf_failed"
 
 
 @pytest.mark.asyncio
 async def test_admin_endpoint_has_no_auth_bypass(api_url: str) -> None:
     """Non-admin users and unauthenticated requests cannot read deployed configuration."""
     headers = {
-        "X-Requested-With": "XMLHttpRequest",
         "Tailscale-User-Login": "hacker@example.com",
     }
     async with httpx.AsyncClient(base_url=api_url, timeout=5.0) as client:
         response = await client.get("/api/config", headers=headers)
         assert response.status_code == 403
+        assert response.json()["code"] == "forbidden"
         assert "Admin privileges required" in response.json()["detail"]
         response = await client.get("/api/config")
         assert response.status_code == 401
+        assert response.json()["code"] == "unauthenticated"
