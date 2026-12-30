@@ -8,7 +8,7 @@ so concurrent edits cannot produce a torn snapshot, and reads only the tables
 and columns granted to ``platform_worker`` (no credentials, accounts or model
 deployments).
 
-Every ``UPDATE`` of ``runs`` sets ``updated_at = now()`` because the table has
+Every ``UPDATE`` of ``runs`` sets ``updated_at`` from ``now()`` because the table has
 no update-timestamp trigger. Every write to ``run_events`` validates each row
 through ``validate_row`` before executing SQL and omits ``occurred_at`` so the
 database clock fills it.
@@ -20,6 +20,7 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Final, Literal, cast
 
+from psycopg import IsolationLevel
 from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
 from sqlalchemy import (
     Connection,
@@ -128,6 +129,8 @@ MAX_SNAPSHOT_EDGES: Final = 2_000
 MAX_SNAPSHOT_DEPTH: Final = 5
 MAX_RUN_LIST_LIMIT: Final = 200
 MAX_EVENT_LIST_LIMIT: Final = 1_000
+# Rows or ids per statement, to stay well below PostgreSQL's 65,535 bind-parameter limit.
+_STATEMENT_CHUNK: Final = 2_000
 
 TERMINAL_RUN_STATUSES: Final = frozenset({"succeeded", "failed", "cancelled"})
 OPEN_RUN_STATUSES: Final = frozenset({"pending", "running", "paused"})
@@ -1450,17 +1453,35 @@ def load_snapshot(connection: Connection, request: RunRequest) -> Snapshot | Ref
 
     Raises ``RunNotRecordable`` when the project or workflow does not exist for
     ``request.owner_id``, and ``RuntimeError`` if ``connection`` already has an
-    open transaction.
+    open transaction. ``connection`` keeps its own isolation level and stays
+    writable afterwards.
     """
     if connection.in_transaction():
         raise RuntimeError(
             "load_snapshot must own its REPEATABLE READ READ ONLY transaction"
         )
-    isolated = connection.execution_options(
-        isolation_level="REPEATABLE READ", postgresql_readonly=True
-    )
-    with isolated.begin():
-        return _load_snapshot_in_tx(isolated, request)
+    # ``Connection.execution_options`` changes the caller's connection for good, and
+    # ``SET TRANSACTION`` fails once a ``begin`` hook has run a query. So the modes
+    # are set on the driver connection before the transaction, and restored after it.
+    dbapi_connection = cast("Any", connection.connection.dbapi_connection)
+    # The async adapter has no ``isolation_level`` to read; the driver always does.
+    driver = cast("Any", connection.connection.driver_connection)
+    autocommit = driver.autocommit
+    isolation_level = driver.isolation_level
+    read_only = driver.read_only
+    dbapi_connection.set_autocommit(False)
+    dbapi_connection.set_isolation_level(IsolationLevel.REPEATABLE_READ)
+    dbapi_connection.set_read_only(True)
+    try:
+        with connection.begin():
+            return _load_snapshot_in_tx(connection, request)
+    finally:
+        if not connection.invalidated:
+            # Does nothing unless a failed ``begin`` hook left a transaction open.
+            dbapi_connection.rollback()
+            dbapi_connection.set_autocommit(autocommit)
+            dbapi_connection.set_isolation_level(isolation_level)
+            dbapi_connection.set_read_only(read_only)
 
 
 # --- Write runs and events -------------------------------------------------
@@ -1605,8 +1626,13 @@ def append_events(
 
     Returns ``Closed`` without writing anything if the run row does not exist or
     is already in a terminal status. Never sends ``occurred_at`` (the database
-    clock fills it). Always sets ``runs.updated_at = now()`` and clears
-    ``current_node_key`` when setting a terminal status.
+    clock fills it). Always sets ``runs.updated_at`` to ``now()``, but never moves it
+    back, and clears ``current_node_key`` when setting a terminal status.
+
+    A batch whose highest ``seq`` is not above the highest stored one is a replay:
+    its missing events are stored, but ``status``, ``current_node_key`` and
+    ``state_object_key`` are ignored, because the run may have moved on. To change
+    them without a new event, pass no events.
     """
     if status is not None and status not in _VALID_RUN_STATUSES:
         raise ValueError(f"invalid run status: {status!r}")
@@ -1662,7 +1688,17 @@ def append_events(
 
     inserted = 0
     last_seq: int | None = None
+    is_replay = False
     if validated_events:
+        last_seq = max(event.seq for event, _ in validated_events)
+        # Read before the insert; the lock on the run row keeps other writers out.
+        events_t = RunEvent.__table__
+        stored_seq = connection.execute(
+            select(func.coalesce(func.max(events_t.c.seq), 0)).where(
+                events_t.c.run_id == run_row["id"]
+            )
+        ).scalar_one()
+        is_replay = last_seq <= stored_seq
         event_prefix = prefix_for("run_events")
         insert_rows = [
             {
@@ -1678,29 +1714,31 @@ def append_events(
             }
             for event, payload in validated_events
         ]
-        # Chunk multi-row inserts to stay well below PostgreSQL's 65,535 bind-parameter limit.
-        for start in range(0, len(insert_rows), 2_000):
+        for start in range(0, len(insert_rows), _STATEMENT_CHUNK):
             res = connection.execute(
                 pg_insert(_RUN_EVENTS_INSERT_TABLE)
-                .values(insert_rows[start : start + 2_000])
+                .values(insert_rows[start : start + _STATEMENT_CHUNK])
                 .on_conflict_do_nothing(index_elements=["run_id", "seq"])
                 .returning(_RUN_EVENTS_INSERT_TABLE.c.seq)
             )
             inserted += len(res.all())
-        last_seq = max(event.seq for event, _ in validated_events)
+        if inserted == 0:
+            is_replay = True
 
-    updates: dict[str, Any] = {"updated_at": func.now()}
-    if status is not None:
-        updates["status"] = status
-        if status in TERMINAL_RUN_STATUSES:
-            updates["ended_at"] = func.now()
-            updates["current_node_key"] = None
-    if not isinstance(current_node_key, _UnsetType) and (
-        status is None or status not in TERMINAL_RUN_STATUSES
-    ):
-        updates["current_node_key"] = current_node_key
-    if not isinstance(state_object_key, _UnsetType):
-        updates["state_object_key"] = state_object_key
+    # now() is when the transaction began, which can be before the last stored update.
+    updates: dict[str, Any] = {"updated_at": func.greatest(Run.updated_at, func.now())}
+    if not is_replay:
+        if status is not None:
+            updates["status"] = status
+            if status in TERMINAL_RUN_STATUSES:
+                updates["ended_at"] = func.now()
+                updates["current_node_key"] = None
+        if not isinstance(current_node_key, _UnsetType) and (
+            status is None or status not in TERMINAL_RUN_STATUSES
+        ):
+            updates["current_node_key"] = current_node_key
+        if not isinstance(state_object_key, _UnsetType):
+            updates["state_object_key"] = state_object_key
 
     connection.execute(update(Run).where(Run.id == run_id).values(**updates))
     return Written(inserted=inserted, last_seq=last_seq)
@@ -1760,7 +1798,7 @@ def close_run(connection: Connection, run_id: str, *, code: RunErrorCode) -> boo
             owner_id=row["owner_id"],
             project_id=row["project_id"],
             run_id=row["id"],
-            seq=int(max_seq) + 1,
+            seq=max(int(max_seq), 0) + 1,
             event_type=RunEventType.run_failed.value,
             node_key=None,
             payload=payload,
@@ -1796,53 +1834,53 @@ def interrupt_open_runs(connection: Connection) -> int:
     if not open_rows:
         return 0
 
-    run_ids = [row["id"] for row in open_rows]
     events_t = RunEvent.__table__
-    max_seq_by_run: dict[str, int] = {
-        row["run_id"]: int(row["max_seq"])
-        for row in connection.execute(
-            select(
-                events_t.c.run_id,
-                func.coalesce(func.max(events_t.c.seq), 0).label("max_seq"),
-            )
-            .where(events_t.c.run_id.in_(run_ids))
-            .group_by(events_t.c.run_id)
-        )
-        .mappings()
-        .all()
-    }
-    payload = _validated_close_payload(run_ids[0], RunErrorCode.interrupted)
+    payload = _validated_close_payload(open_rows[0]["id"], RunErrorCode.interrupted)
     event_prefix = prefix_for("run_events")
-    event_rows = [
-        {
-            "id": make_id(event_prefix),
-            "owner_id": row["owner_id"],
-            "project_id": row["project_id"],
-            "run_id": row["id"],
-            "seq": max_seq_by_run.get(row["id"], 0) + 1,
-            "event_type": RunEventType.run_failed.value,
-            "node_key": None,
-            "payload": payload,
-            "payload_object_key": None,
+    for start in range(0, len(open_rows), _STATEMENT_CHUNK):
+        rows = open_rows[start : start + _STATEMENT_CHUNK]
+        run_ids = [row["id"] for row in rows]
+        max_seq_by_run: dict[str, int] = {
+            row["run_id"]: int(row["max_seq"])
+            for row in connection.execute(
+                select(
+                    events_t.c.run_id,
+                    func.coalesce(func.max(events_t.c.seq), 0).label("max_seq"),
+                )
+                .where(events_t.c.run_id.in_(run_ids))
+                .group_by(events_t.c.run_id)
+            )
+            .mappings()
+            .all()
         }
-        for row in open_rows
-    ]
-    for start in range(0, len(event_rows), 2_000):
         connection.execute(
             pg_insert(_RUN_EVENTS_INSERT_TABLE).values(
-                event_rows[start : start + 2_000]
+                [
+                    {
+                        "id": make_id(event_prefix),
+                        "owner_id": row["owner_id"],
+                        "project_id": row["project_id"],
+                        "run_id": row["id"],
+                        "seq": max(max_seq_by_run.get(row["id"], 0), 0) + 1,
+                        "event_type": RunEventType.run_failed.value,
+                        "node_key": None,
+                        "payload": payload,
+                        "payload_object_key": None,
+                    }
+                    for row in rows
+                ]
             )
         )
-    connection.execute(
-        update(Run)
-        .where(runs_t.c.id.in_(run_ids))
-        .values(
-            status="failed",
-            ended_at=func.now(),
-            current_node_key=None,
-            updated_at=func.now(),
+        connection.execute(
+            update(Run)
+            .where(runs_t.c.id.in_(run_ids))
+            .values(
+                status="failed",
+                ended_at=func.now(),
+                current_node_key=None,
+                updated_at=func.now(),
+            )
         )
-    )
     return len(open_rows)
 
 
