@@ -1251,6 +1251,7 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/.kube-linter.yaml",
         "{workspaceRoot}/.checkov.yaml",
         "{workspaceRoot}/images/**/*",
+        "{workspaceRoot}/upgrades/**/*",
         "{workspaceRoot}/.github/workflows/**/*",
         "{workspaceRoot}/.schemas/**/*",
         "{workspaceRoot}/tools/contracts-codegen/**/*",

@@ -306,7 +306,7 @@ JSON Schema is a partial pre-check: the exported schemas do not express cross-fi
 
 ## Run events
 
-A run records an event when it or one of its steps starts, ends or is skipped, and after each turn of an agent. No run records events yet. The records export and import already handle event rows, without these models. The names below, and `scrub_message`, which removes known forms of credentials from text, are imported from `contracts.run_events` and `contracts.run_types`, not from `contracts`.
+A run records an event when it or one of its steps starts, ends or is skipped, and after each turn of an agent. The database write path (`agent_director_db.run_store` and ORM writes) and the records import validate every event row against these models. The names below, `RunEventRecord`, and `scrub_message`, which removes known forms of credentials from text, are imported from `contracts.run_events` and `contracts.run_types`, not from `contracts`.
 
 The event type is stored beside the payload and is not part of it. `RUN_EVENT_PAYLOADS` maps each `RunEventType` to its payload model. To write an event, store `payload.model_dump(mode="json", exclude_none=True)`. To read one, validate the stored payload with the model of its type.
 
@@ -359,7 +359,7 @@ These models describe the stored form. An API response defines its own models an
 
 The payload models have no field for free text, such as the text of an exception, a command's output or a server's answer. Such text can hold a credential in a form that no pattern knows, and events are not encrypted. It belongs in an encrypted object, named in the event's `payload_object_key`.
 
-The models only define this. Nothing enforces it yet where data is stored: the `run_events` table and the records import accept a payload that was not validated with these models.
+The database write path and the records import enforce these models on `run_events`, re-validating each payload from its plain JSON form so a payload built with `model_construct` is refused as well.
 
 An event of a refusal or a failure says what went wrong in `error`, whose fields are optional except `code`:
 

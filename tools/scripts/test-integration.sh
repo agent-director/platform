@@ -98,6 +98,10 @@ pid_pgid() {
             rest=${line##*)}
             read -r _state _ppid pgid _ <<< "$rest"
         fi
+    elif kill -0 -- "-$pid" 2>/dev/null; then
+        # Only called for an unreaped child in job_active: group -$pid can exist
+        # only if that child already isolated itself as its own group leader.
+        pgid="$pid"
     fi
     printf '%s' "$pgid"
 }
@@ -285,9 +289,12 @@ run_owned() {
             break
         fi
     done
+    if [[ "$ready_pgid" == "$OWNED_PID" ]]; then
+        OWNED_GROUP=$OWNED_PID
+    fi
     exec 3<&-
     rm -f "$ready_fifo"
-    if [[ "$ready_pgid" != "$OWNED_PID" ]]; then
+    if [[ -z "$OWNED_GROUP" ]]; then
         if job_active "$OWNED_PID"; then
             stop_unconfirmed_child "$OWNED_PID" || true
         else
@@ -296,7 +303,6 @@ run_owned() {
         OWNED_PID=
         fail 'Operational child was not isolated in its own group.'
     fi
-    OWNED_GROUP=$OWNED_PID
     wait "$OWNED_PID" || status=$?
     OWNED_PID=
     OWNED_GROUP=
