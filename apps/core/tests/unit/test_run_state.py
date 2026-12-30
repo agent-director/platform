@@ -1990,6 +1990,32 @@ class TestEdgeCasesAndHardening:
             await objects.list_runs(deadline=1.0, waiting=_advance_clock)
         assert calls == 1
 
+        # delete_run enforces expired shared deadline before issuing delete_objects or wt/ discovery.
+        clock[0] = 300.0
+        delete_calls = 0
+
+        def _list_advances_past_deadline(**_kwargs: Any) -> dict[str, Any]:
+            clock[0] = 305.0
+            return {
+                "IsTruncated": False,
+                "Contents": [{"Key": "runs/run-1/a", "LastModified": now}],
+            }
+
+        def _record_delete(**_kwargs: Any) -> dict[str, Any]:
+            nonlocal delete_calls
+            delete_calls += 1
+            return {}
+
+        with (
+            patch.object(
+                s3, "list_objects_v2", side_effect=_list_advances_past_deadline
+            ),
+            patch.object(s3, "delete_objects", side_effect=_record_delete),
+            pytest.raises(RunObjectError, match="exceeded deadline"),
+        ):
+            await objects.delete_run("run-1", namespace="default", deadline=1.0)
+        assert delete_calls == 0
+
     def test_redacted_failure_converter_preserves_control_exceptions_and_withholds_text(
         self,
     ) -> None:
@@ -2031,9 +2057,42 @@ class TestEdgeCasesAndHardening:
         )
         assert timeout_failure.WhichOneof("failure_info") == "timeout_failure_info"
         assert timeout_failure.message == WITHHELD
+        assert timeout_failure.stack_trace == ""
+        assert secret not in timeout_failure.SerializeToString().decode(
+            "utf-8", errors="ignore"
+        )
         assert not timeout_failure.timeout_failure_info.HasField(
             "last_heartbeat_details"
         )
+
+        # Deep cause chain (>10) with unsafe nested application_failure_info.type is scrubbed and truncated.
+        from run_state.client import _MAX_FAILURE_CAUSES, _scrub_failure_tree
+
+        root_failure = Failure(message=secret, stack_trace=secret, source=secret)
+        cursor = root_failure
+        for i in range(_MAX_FAILURE_CAUSES + 3):
+            cursor.cause.message = f"{secret}-{i}"
+            cursor.cause.stack_trace = f"trace-{secret}-{i}"
+            cursor.cause.source = "PythonSDK"
+            cursor.cause.application_failure_info.type = (
+                "bad nested type" if i == 1 else f"SafeType{i}"
+            )
+            cursor = cursor.cause
+        _scrub_failure_tree(root_failure)
+        assert secret not in root_failure.SerializeToString().decode(
+            "utf-8", errors="ignore"
+        )
+        depth = 0
+        node: Failure | None = root_failure
+        while node is not None:
+            depth += 1
+            assert node.message == WITHHELD
+            assert node.stack_trace == ""
+            assert node.source == ""
+            if depth == 3:
+                assert node.application_failure_info.type == "ApplicationError"
+            node = node.cause if node.HasField("cause") else None
+        assert depth == _MAX_FAILURE_CAUSES
 
         # ApplicationError preserves safe type, non_retryable, category, and next_retry_delay.
         app_failure = Failure()
@@ -2191,3 +2250,42 @@ class TestEdgeCasesAndHardening:
                     },
                 )
             assert await objects.delete_run("run-1") == 0
+
+        # Out-of-scope Errors[].Key in DeleteObjects is refused (never re-sent to delete_objects).
+        with Stubber(s3) as stubber:
+            stubber.add_response(
+                "list_objects_v2",
+                {
+                    "IsTruncated": False,
+                    "Contents": [{"Key": "runs/run-1/k-1", "LastModified": now}],
+                },
+                {"Bucket": "run-state", "Prefix": "runs/run-1/"},
+            )
+            stubber.add_response(
+                "delete_objects",
+                {
+                    "Errors": [
+                        {
+                            "Key": "runs/run-other/victim",
+                            "Code": "SlowDown",
+                            "Message": "slow",
+                        }
+                    ]
+                },
+                {
+                    "Bucket": "run-state",
+                    "Delete": {
+                        "Objects": [{"Key": "runs/run-1/k-1"}],
+                        "Quiet": True,
+                    },
+                },
+            )
+            with pytest.raises(RunObjectError):
+                await objects.delete_run("run-1", namespace="")
+
+        # Large (>= 64 KiB) RunObjects.put()/get() round-trip exercises asyncio.to_thread offload.
+        mem_s3 = _InMemoryBotoS3("run-state")
+        mem_objects = RunObjects(mem_s3, "run-state", ring)
+        big_data = b"L" * (70 * 1024)
+        big_ref = await mem_objects.put("run-big", "blob", big_data)
+        assert await mem_objects.get(big_ref, "run-big") == big_data

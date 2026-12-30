@@ -544,16 +544,13 @@ class RunObjects(S3StorageDriverClient):
         loop = asyncio.get_running_loop()
         deleted = 0
         pending_keys: list[str] = []
-        first_batch = True
 
         async def _flush(batch: list[str]) -> int:
-            nonlocal first_batch
             remaining_batch = list(batch)
             delay = self._initial_backoff
             while True:
-                if not first_batch and loop.time() >= end_time:
+                if loop.time() >= end_time:
                     raise RunObjectError("object storage delete exceeded deadline")
-                first_batch = False
                 payload = {
                     "Objects": [{"Key": k} for k in remaining_batch],
                     "Quiet": True,
@@ -568,17 +565,25 @@ class RunObjects(S3StorageDriverClient):
                 errors = resp.get("Errors") or []
                 if not errors:
                     return len(batch)
+                remaining_set = set(remaining_batch)
                 retry_keys: list[str] = []
+                seen_retry: set[str] = set()
                 for err in errors:
                     code = str(err.get("Code", ""))
                     if code in _ACCESS_DENIED_CODES:
                         raise ObjectAccessDenied("object storage delete denied")
                     err_key = err.get("Key")
-                    if code not in _RETRYABLE_S3_CODES or not isinstance(err_key, str):
+                    if (
+                        code not in _RETRYABLE_S3_CODES
+                        or not isinstance(err_key, str)
+                        or err_key not in remaining_set
+                    ):
                         raise RunObjectError(
                             "object storage delete failed for one or more keys"
                         )
-                    retry_keys.append(err_key)
+                    if err_key not in seen_retry:
+                        seen_retry.add(err_key)
+                        retry_keys.append(err_key)
                 remaining_batch = retry_keys
                 delay = await self._wait_for_retry(
                     resolved_end=end_time,
@@ -630,6 +635,7 @@ class RunObjects(S3StorageDriverClient):
         if wt and not ns:
             raise ValueError("workflow_type requires namespace for delete_run")
         end_time = self._compute_end_time(deadline)
+        loop = asyncio.get_running_loop()
         deleted = await self._delete_prefix(
             f"runs/{valid_run_id}/", end_time=end_time, waiting=waiting
         )
@@ -642,6 +648,8 @@ class RunObjects(S3StorageDriverClient):
             if wt:
                 wt_prefixes.append(f"{wt_root}{_s3_percent_encode(wt)}/")
             else:
+                if loop.time() >= end_time:
+                    raise RunObjectError("object storage delete exceeded deadline")
                 wt_prefixes.extend(
                     await self._list_common_prefixes(
                         wt_root, end_time=end_time, waiting=waiting
@@ -650,6 +658,8 @@ class RunObjects(S3StorageDriverClient):
             if null_prefix not in wt_prefixes:
                 wt_prefixes.append(null_prefix)
             for wt_prefix in wt_prefixes:
+                if loop.time() >= end_time:
+                    raise RunObjectError("object storage delete exceeded deadline")
                 temporal_prefix = f"{wt_prefix}wi/{enc_run_id}/"
                 deleted += await self._delete_prefix(
                     temporal_prefix, end_time=end_time, waiting=waiting
