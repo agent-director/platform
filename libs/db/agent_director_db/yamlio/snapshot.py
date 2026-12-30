@@ -226,6 +226,8 @@ def _render_value(col: Col, value: object, snapshot: Snapshot) -> object:
         case "credential_ref":
             credential = snapshot.row("credentials", str(value))
             return Fields(scope=credential["scope"], slug=credential["slug"])
+        case "binding_name":
+            return snapshot.row("project_integration_bindings", str(value))["name"]
         case "node_key":
             return snapshot.row("workflow_nodes", str(value))["node_key"]
     raise AssertionError(col.render)  # pragma: no cover - the match is exhaustive

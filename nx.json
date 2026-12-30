@@ -1,6 +1,5 @@
 {
   "$schema": "./node_modules/nx/schemas/nx-schema.json",
-  "cacheDirectory": ".cache/nx",
   "defaultBase": "main",
   "namedInputs": {
     "default": [
@@ -16,7 +15,9 @@
       "{workspaceRoot}/mise.toml",
       "{workspaceRoot}/mise.lock",
       "{workspaceRoot}/libs/contracts/**/*",
-      "{workspaceRoot}/libs/db/**/*"
+      "!{workspaceRoot}/libs/contracts/**/*.md",
+      "{workspaceRoot}/libs/db/**/*",
+      "!{workspaceRoot}/libs/db/**/*.md"
     ],
     "nodeWorkspace": [
       "{workspaceRoot}/apps/ui/scripts/**/*",

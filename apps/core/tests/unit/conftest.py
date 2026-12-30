@@ -40,6 +40,9 @@ def _restore_failure_output(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         vars(adapter).pop("process", None)
 
 
+TEST_PUBLIC_ORIGIN = "https://platform.test.ts.net"
+
+
 @pytest.fixture
 def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[TestClient]:
     for name in (
@@ -51,9 +54,11 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[TestClie
         "GITHUB_REPO",
         "GITHUB_CONFIG_PATH",
         "ALLOWED_ORIGINS",
+        "PUBLIC_ORIGIN",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("LITELLM_URL", "http://litellm.test:4141")
+    monkeypatch.setenv("PUBLIC_ORIGIN", TEST_PUBLIC_ORIGIN)
     monkeypatch.setenv("LITELLM_CONFIG_PATH", str(tmp_path / "models.yaml"))
     monkeypatch.setenv("ADMIN_ALLOWLIST_PATH", str(tmp_path / "admins.yaml"))
     with TestClient(app) as test_client:

@@ -16,7 +16,14 @@
       "command": "mise exec -- uv run --locked --no-sync pyrefly check --config pyproject.toml apps/core"
     },
     "test": {
-      "command": "mise exec -- uv run --locked --no-sync pytest apps/core/tests/unit --basetemp=.cache/pytest/tmp-core"
+      "command": "mise exec -- uv run --locked --no-sync pytest apps/core/tests/unit --basetemp=.cache/pytest/tmp-core",
+      "inputs": [
+        "default",
+        "^default",
+        "pythonWorkspace",
+        "{workspaceRoot}/conftest.py",
+        "{workspaceRoot}/charts/platform/files/litellm_config.yaml"
+      ]
     }
   }
 }
