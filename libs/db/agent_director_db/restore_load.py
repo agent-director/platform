@@ -37,7 +37,7 @@ from agent_director_db.backup_types import (
     RestoreVerificationError,
 )
 from agent_director_db.locks import RESTORE_CHECK_LOCK_KEY, acquire_restore_check_lock
-from agent_director_db.termination import write_termination_message
+from agent_director_db.termination import hold_signals, write_termination_message
 
 SCRATCH_DATABASE: Final = "restore_check"
 SCRATCH_NAME_PATTERN: Final = re.compile(r"^restore_check(?:_[a-z0-9_]+)?$")
@@ -482,6 +482,18 @@ def _try_acquire_restore_check_lock(connection: Connection) -> bool:
     )
 
 
+def _set_ddl_timeouts(connection: Connection) -> None:
+    connection.exec_driver_sql(f"SET lock_timeout = '{_CLEANUP_LOCK_TIMEOUT}'")
+    connection.exec_driver_sql(
+        f"SET statement_timeout = '{_CLEANUP_STATEMENT_TIMEOUT}'"
+    )
+
+
+def _reset_session_timeouts(connection: Connection) -> None:
+    connection.exec_driver_sql("SET lock_timeout = '0'")
+    backup_set.limit_idle_session(connection)
+
+
 def cleanup_scratch(
     environ: Mapping[str, str],
     *,
@@ -506,10 +518,7 @@ def cleanup_scratch(
         try:
             with engine.connect() as raw:
                 conn = raw.execution_options(isolation_level="AUTOCOMMIT")
-                conn.exec_driver_sql(f"SET lock_timeout = '{_CLEANUP_LOCK_TIMEOUT}'")
-                conn.exec_driver_sql(
-                    f"SET statement_timeout = '{_CLEANUP_STATEMENT_TIMEOUT}'"
-                )
+                _set_ddl_timeouts(conn)
                 current_db, current_user, _ = _verify_scratch_database(
                     conn, cleanup_env
                 )
@@ -552,9 +561,6 @@ def check_set(
     folder.hold(CHECK_PLAIN_FILES, opener=backup_set.open_own_directory)
     scratch_dirty = False
     engine = None
-    active_conn: Connection | None = None
-    scratch_db: str | None = None
-    scratch_user: str | None = None
     previous_comment: str | None = None
     try:
         _validate_scratch_env(environ)
@@ -574,90 +580,91 @@ def check_set(
         checked: dict[backup_set.DatabaseName, digests.DatabaseDigests] = {}
         with engine.connect() as raw:
             conn = raw.execution_options(isolation_level="AUTOCOMMIT")
-            active_conn = conn
-            backup_set.limit_idle_session(conn)
+            _reset_session_timeouts(conn)
             current_db, current_user, previous_comment = _verify_scratch_database(
                 conn, environ, facts
             )
-            scratch_db = current_db
-            scratch_user = current_user
             acquire_restore_check_lock(conn, timeout_s=lock_timeout_s)
             if on_scratch_locked is not None:
                 on_scratch_locked()
-            budget = backup.Budget(timeout_s)
-            _revoke_public_access(conn, current_db)
-            for name, expected in facts.databases.items():
-                _empty_scratch(conn, current_user)
-                archive = folder.path / backup_set.dump_name(name)
-                scratch_dirty = True
-                # ``pg_restore`` runs in a separate subprocess connection for up to
-                # ``timeout_s`` while this autocommit connection holds the advisory lock.
-                conn.exec_driver_sql("SET idle_session_timeout = '0'")
-                load(
-                    archive,
-                    conn,
-                    environ=environ,
-                    privileges=False,
-                    budget=budget,
-                    folder=folder,
-                )
-                backup_set.limit_idle_session(conn)
-                actual = digests.snapshot_digests(
-                    conn,
-                    lock_timeout_s=lock_timeout_s,
-                    remaining=budget.remaining,
-                )
-                differences = digests.compare(expected, actual)
-                _empty_scratch(conn, current_user)
+            try:
+                budget = backup.Budget(timeout_s)
+                _set_ddl_timeouts(conn)
                 _revoke_public_access(conn, current_db)
-                _set_database_comment(conn, current_db, previous_comment)
-                scratch_dirty = False
-                if differences:
-                    raise RestoreVerificationError(
-                        f"{name} backup failed restore check: " + "; ".join(differences)
+                for name, expected in facts.databases.items():
+                    _set_ddl_timeouts(conn)
+                    _empty_scratch(conn, current_user)
+                    _reset_session_timeouts(conn)
+                    archive = folder.path / backup_set.dump_name(name)
+                    scratch_dirty = True
+                    # ``pg_restore`` runs in a separate subprocess connection for up to
+                    # ``timeout_s`` while this autocommit connection holds the advisory lock.
+                    conn.exec_driver_sql("SET idle_session_timeout = '0'")
+                    load(
+                        archive,
+                        conn,
+                        environ=environ,
+                        privileges=False,
+                        budget=budget,
+                        folder=folder,
                     )
-                checked[name] = actual
-            record = RestoreCheckRecord(
-                checked_at=clock(),
-                taken_at=facts.taken_at,
-                databases=tuple(sorted(checked)),
-            )
-            rendered = _record_check_success(conn, current_db, record)
-            write_termination_message(rendered)
-            active_conn = None
-            if on_scratch_cleaned is not None:
-                on_scratch_cleaned()
+                    _reset_session_timeouts(conn)
+                    actual = digests.snapshot_digests(
+                        conn,
+                        lock_timeout_s=lock_timeout_s,
+                        remaining=budget.remaining,
+                    )
+                    differences = digests.compare(expected, actual)
+                    _set_ddl_timeouts(conn)
+                    _empty_scratch(conn, current_user)
+                    _revoke_public_access(conn, current_db)
+                    _set_database_comment(conn, current_db, previous_comment)
+                    scratch_dirty = False
+                    if differences:
+                        raise RestoreVerificationError(
+                            f"{name} backup failed restore check: "
+                            + "; ".join(differences)
+                        )
+                    checked[name] = actual
+                record = RestoreCheckRecord(
+                    checked_at=clock(),
+                    taken_at=facts.taken_at,
+                    databases=tuple(sorted(checked)),
+                )
+                _set_ddl_timeouts(conn)
+                rendered = _record_check_success(conn, current_db, record)
+                write_termination_message(rendered)
+                if on_scratch_cleaned is not None:
+                    on_scratch_cleaned()
+            except BaseException:
+                # Clean up while ``conn`` is still open and still holds the advisory lock.
+                with hold_signals():
+                    if scratch_dirty and not conn.closed and not conn.invalidated:
+                        try:
+                            _set_ddl_timeouts(conn)
+                            _empty_scratch(conn, current_user)
+                            _revoke_public_access(conn, current_db)
+                            _set_database_comment(conn, current_db, previous_comment)
+                            scratch_dirty = False
+                        except Exception as exc:  # noqa: BLE001 - fall back to fresh connection
+                            _logger.warning(
+                                "in-session scratch cleanup failed; falling back: %s",
+                                exc,
+                            )
+                raise
         engine.dispose()
         engine = None
         folder.clear()
         return checked
     except BaseException:
-        if scratch_dirty and scratch_user is not None and scratch_db is not None:
-            cleaned = False
-            if active_conn is not None and not active_conn.invalidated:
-                try:
-                    active_conn.exec_driver_sql(
-                        f"SET lock_timeout = '{_CLEANUP_LOCK_TIMEOUT}'"
-                    )
-                    active_conn.exec_driver_sql(
-                        f"SET statement_timeout = '{_CLEANUP_STATEMENT_TIMEOUT}'"
-                    )
-                    _empty_scratch(active_conn, scratch_user)
-                    _revoke_public_access(active_conn, scratch_db)
-                    _set_database_comment(active_conn, scratch_db, previous_comment)
-                    cleaned = True
-                except Exception:  # noqa: BLE001 - fall back to fresh connection
-                    cleaned = False
+        with hold_signals():
             if engine is not None:
                 with contextlib.suppress(Exception):
                     engine.dispose()
                 engine = None
-            if not cleaned:
+            if scratch_dirty:
                 cleanup_scratch(environ, restore_comment=(True, previous_comment))
-        if on_scratch_cleaned is not None:
-            on_scratch_cleaned()
-        if engine is not None:
-            with contextlib.suppress(Exception):
-                engine.dispose()
-        folder.discard()
+            if on_scratch_cleaned is not None:
+                on_scratch_cleaned()
+            folder.discard()
         raise

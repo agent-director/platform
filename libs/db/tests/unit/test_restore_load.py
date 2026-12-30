@@ -1222,3 +1222,59 @@ def test_hostile_dump_cannot_forge_ok_comment_or_public_grant_on_failure(
         ).fetchone()
     assert public_connect == (False,)
     assert _foreign_objects(scratch_target.env) == []
+
+
+def test_in_session_cleanup_reverts_non_record_comment_without_falling_back(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_load = restore_load.load
+    fallback_called = False
+
+    def fail_fallback(*_: object, **__: object) -> None:
+        nonlocal fallback_called
+        fallback_called = True
+
+    def hostile_garbage_comment(
+        archive: Path,
+        connection: Any,
+        *,
+        environ: Mapping[str, str],
+        privileges: bool,
+        budget: Any = None,
+        folder: Any = None,
+    ) -> None:
+        real_load(
+            archive,
+            connection,
+            environ=environ,
+            privileges=privileges,
+            budget=budget,
+            folder=folder,
+        )
+        digests.run_sql(
+            connection,
+            sql.SQL("COMMENT ON DATABASE {} IS 'foreign garbage'").format(
+                sql.Identifier(scratch_target.database)
+            ),
+        )
+        raise RestoreLoadError("simulated failure after foreign comment")
+
+    monkeypatch.setattr(restore_load, "load", hostile_garbage_comment)
+    monkeypatch.setattr(restore_load, "cleanup_scratch", fail_fallback)
+    with (
+        backup_set.Folder(seeded_backup.work) as folder,
+        pytest.raises(RestoreLoadError, match="simulated failure"),
+    ):
+        restore_load.check_set(scratch_target.env, folder)
+
+    # In-session cleanup ran on the still-open connection holding the lock; fallback was not needed.
+    assert not fallback_called
+    assert _foreign_objects(scratch_target.env) == []
+    with connect(scratch_target.env) as conn:
+        comment = conn.execute(
+            "SELECT shobj_description(oid, 'pg_database') "
+            "FROM pg_database WHERE datname = current_database()"
+        ).fetchone()
+    assert comment == (None,)
