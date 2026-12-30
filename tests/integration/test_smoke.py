@@ -957,6 +957,75 @@ def _assert_worker_role_is_least_privilege(
             worker_connection.execute(
                 "SELECT * FROM project_integration_bindings LIMIT 1"
             )
+        # Allowed write paths on runs/run_events pass PostgreSQL privilege checks
+        # (hitting ForeignKeyViolation on synthetic ids, never InsufficientPrivilege).
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            worker_connection.execute(
+                "INSERT INTO runs "
+                "(id, owner_id, project_id, temporal_workflow_id, temporal_run_id) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (
+                    "run-" + IMPOSSIBLE_ID_BODY,
+                    "user-" + IMPOSSIBLE_ID_BODY,
+                    "project-" + IMPOSSIBLE_ID_BODY,
+                    "smoke-wf-" + IMPOSSIBLE_ID_BODY,
+                    "smoke-run-" + IMPOSSIBLE_ID_BODY,
+                ),
+            )
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            worker_connection.execute(
+                "INSERT INTO run_events "
+                "(id, owner_id, project_id, run_id, seq, event_type) "
+                "VALUES (%s, %s, %s, %s, 1, 'run.started')",
+                (
+                    "run_event-" + IMPOSSIBLE_ID_BODY,
+                    "user-" + IMPOSSIBLE_ID_BODY,
+                    "project-" + IMPOSSIBLE_ID_BODY,
+                    "run-" + IMPOSSIBLE_ID_BODY,
+                ),
+            )
+        updated = worker_connection.execute(
+            "UPDATE runs SET status = 'failed' WHERE id = %s",
+            ("run-" + IMPOSSIBLE_ID_BODY,),
+        )
+        assert updated.rowcount == 0
+        # Unlisted columns and DELETE on runs/run_events are refused.
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table runs",
+        ):
+            worker_connection.execute("INSERT INTO runs (origin) VALUES ('import')")
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table run_events",
+        ):
+            worker_connection.execute(
+                "INSERT INTO run_events (origin) VALUES ('import')"
+            )
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table runs",
+        ):
+            worker_connection.execute(
+                "UPDATE runs SET origin = 'import' WHERE id = %s",
+                ("run-" + IMPOSSIBLE_ID_BODY,),
+            )
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table runs",
+        ):
+            worker_connection.execute(
+                "DELETE FROM runs WHERE id = %s",
+                ("run-" + IMPOSSIBLE_ID_BODY,),
+            )
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table run_events",
+        ):
+            worker_connection.execute(
+                "DELETE FROM run_events WHERE id = %s",
+                ("run_event-" + IMPOSSIBLE_ID_BODY,),
+            )
         _assert_executable_functions_are_exactly_expected(
             worker_connection, WORKER_GRANTED_FUNCTIONS
         )

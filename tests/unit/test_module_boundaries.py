@@ -290,6 +290,85 @@ def test_workspace_packages_only_import_declared_dependencies() -> None:
                 )
 
 
+def _resolve_db_module_file(module_name: str) -> Path | None:
+    parts = module_name.split(".")
+    if not parts or parts[0] != "agent_director_db":
+        return None
+    base = REPO_ROOT / "libs/db" / Path(*parts)
+    if base.with_suffix(".py").is_file():
+        return base.with_suffix(".py")
+    if (base / "__init__.py").is_file():
+        return base / "__init__.py"
+    return None
+
+
+def _imported_db_module_names(py_file: Path, current_module: str | None) -> set[str]:
+    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "agent_director_db" or alias.name.startswith(
+                    "agent_director_db."
+                ):
+                    found.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base: str | None = None
+            if node.level > 0 and current_module is not None:
+                pkg_parts = current_module.split(".")
+                if py_file.name != "__init__.py":
+                    pkg_parts = pkg_parts[:-1]
+                anchor = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                if anchor:
+                    base = ".".join(anchor + ([node.module] if node.module else []))
+            elif node.module and (
+                node.module == "agent_director_db"
+                or node.module.startswith("agent_director_db.")
+            ):
+                base = node.module
+            if base and (
+                base == "agent_director_db" or base.startswith("agent_director_db.")
+            ):
+                found.add(base)
+                for alias in node.names:
+                    if alias.name != "*":
+                        found.add(f"{base}.{alias.name}")
+    return found
+
+
+def _reachable_db_files(seed_files: list[Path]) -> set[Path]:
+    db_root = REPO_ROOT / "libs/db"
+    queue: list[str] = []
+    for py_file in seed_files:
+        queue.extend(sorted(_imported_db_module_names(py_file, None)))
+    visited_modules: set[str] = set()
+    visited_files: set[Path] = set()
+    while queue:
+        mod = queue.pop()
+        if mod in visited_modules:
+            continue
+        visited_modules.add(mod)
+        # Importing a submodule also executes its parent packages' __init__.py.
+        parts = mod.split(".")
+        for i in range(1, len(parts)):
+            parent = ".".join(parts[:i])
+            if parent not in visited_modules:
+                queue.append(parent)
+        resolved = _resolve_db_module_file(mod)
+        if resolved is None or resolved in visited_files:
+            continue
+        visited_files.add(resolved)
+        rel = resolved.relative_to(db_root)
+        if rel.name == "__init__.py":
+            cur_mod = ".".join(rel.parts[:-1])
+        else:
+            cur_mod = ".".join(rel.with_suffix("").parts)
+        for child in _imported_db_module_names(resolved, cur_mod):
+            if child not in visited_modules:
+                queue.append(child)
+    return visited_files
+
+
 def test_orchestrator_uses_db_base_dependencies_only_never_ops() -> None:
     core_manifest = tomllib.loads((REPO_ROOT / "apps/core/pyproject.toml").read_text())
     db_deps = [
@@ -302,23 +381,57 @@ def test_orchestrator_uses_db_base_dependencies_only_never_ops() -> None:
     )
 
     db_manifest = tomllib.loads((REPO_ROOT / "libs/db/pyproject.toml").read_text())
+    core_dists = {
+        _normalize_dist_name(dep)
+        for dep in core_manifest["project"].get("dependencies", [])
+    }
+    db_base_dists = {
+        _normalize_dist_name(dep)
+        for dep in db_manifest["project"].get("dependencies", [])
+    }
     ops_dists = {
         _normalize_dist_name(dep)
         for dep in db_manifest["project"]
         .get("optional-dependencies", {})
         .get("ops", [])
     }
+    ops_only_dists = ops_dists - core_dists - db_base_dists
     dist_map = _dist_to_top_level_modules()
-    ops_modules = {mod for dist in ops_dists for mod in dist_map.get(dist, set())}
-    assert ops_modules, "Expected [ops] modules from libs/db/pyproject.toml"
+    ops_only_modules = {
+        mod for dist in ops_only_dists for mod in dist_map.get(dist, set())
+    }
+    assert ops_only_modules, (
+        "Expected libs/db [ops]-only modules outside apps/core dependencies"
+    )
+
+    worker_allowed = set(sys.stdlib_module_names) | CONTROL_PLANE_MODULES | DB_MODULES
+    for dist in core_dists | db_base_dists:
+        worker_allowed.update(dist_map.get(dist, set()))
 
     files = _python_files_under("apps/core/orchestrator")
     assert files, "Expected Python files in apps/core/orchestrator"
-    for py_file in files:
-        overlap = _imported_top_level_modules(py_file) & ops_modules
+    reachable_db = _reachable_db_files(files)
+    assert reachable_db, "Expected orchestrator to import agent_director_db"
+    for py_file in sorted([*files, *reachable_db]):
+        imported = _imported_top_level_modules(py_file)
+        overlap = imported & ops_only_modules
         assert not overlap, (
-            f"{py_file.relative_to(REPO_ROOT)} imports forbidden [ops] modules {overlap}"
+            f"{py_file.relative_to(REPO_ROOT)} imports forbidden [ops]-only modules {overlap}"
         )
+        undeclared = imported - worker_allowed
+        assert not undeclared, (
+            f"{py_file.relative_to(REPO_ROOT)} imports {undeclared} unavailable in the worker image"
+        )
+
+    # Positive control: an indirect import of an [ops] submodule is caught.
+    yamlio_load = REPO_ROOT / "libs/db/agent_director_db/yamlio/load.py"
+    yamlio_closure = _reachable_db_files([yamlio_load]) | {yamlio_load}
+    yamlio_imports = {
+        mod for path in yamlio_closure for mod in _imported_top_level_modules(path)
+    }
+    assert yamlio_imports & ops_only_modules, (
+        "Expected transitive walker to detect [ops]-only imports from agent_director_db.yamlio.load"
+    )
 
 
 def test_nx_project_graph_enforces_layered_dependency_boundaries() -> None:
