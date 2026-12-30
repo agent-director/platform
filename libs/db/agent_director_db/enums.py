@@ -14,6 +14,13 @@ from contracts.enums import (
     TransportKind,
     WorkflowNodeKind,
 )
+from contracts.permissions import (
+    GRANTABLE_ACTION_CLASSES,
+    TAINT_OPT_IN_ACTION_CLASSES,
+    ActionClass,
+    CallerKind,
+    SubjectKind,
+)
 
 _COLUMN_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
 # A value is wholly lowercase or wholly uppercase, never mixed: some value sets
@@ -93,9 +100,14 @@ __all__ = [
     "GRADE_OUTCOME",
     "GRADE_SEVERITY",
     "GRADE_VERDICT",
+    "GRANTABLE_ACTION_CLASS",
+    "GRANT_REVOKE_REASON",
     "LADDER_PHASE",
     "LANDING_POSTURE",
     "MISS_TAG",
+    "OUTSIDE_ACTION_STATUS",
+    "PERMISSION_REQUEST_REASON",
+    "PERMISSION_REQUEST_STATUS",
     "PLATFORM_ROLE",
     "POLICY_LAYER",
     "PROJECT_ROLE",
@@ -106,11 +118,13 @@ __all__ = [
     "SAFETY_NETS",
     "STRATUM_MODE",
     "SYMBOL_KIND",
+    "TAINT_OPT_IN_ACTION_CLASS",
     "TASK_ORIGIN",
     "USER_IDENTITY_SURFACE",
     "VERIFICATION_ORACLE",
     "WORKFLOW_PROFILE",
     "AccountKind",
+    "ActionClass",
     "ActorKind",
     "ApprovalAction",
     "ApproverKind",
@@ -119,6 +133,7 @@ __all__ = [
     "Audience",
     "AutoAdvanceBasis",
     "BlockKind",
+    "CallerKind",
     "ChangeClass",
     "ClientSurface",
     "CredentialScope",
@@ -130,12 +145,17 @@ __all__ = [
     "GradeOutcome",
     "GradeSeverity",
     "GradeVerdict",
+    "GrantRevokeReason",
+    "GrantableActionClass",
     "InstructionCategory",
     "IntegrationAccess",
     "IntegrationKind",
     "LadderPhase",
     "LandingPosture",
     "MissTag",
+    "OutsideActionStatus",
+    "PermissionRequestReason",
+    "PermissionRequestStatus",
     "PlatformRole",
     "PolicyLayer",
     "ProjectRole",
@@ -145,7 +165,9 @@ __all__ = [
     "RunStatus",
     "SafetyNets",
     "StratumMode",
+    "SubjectKind",
     "SymbolKind",
+    "TaintOptInActionClass",
     "TaskOrigin",
     "TextEnum",
     "TransportKind",
@@ -332,6 +354,42 @@ POLICY_LAYER = TextEnum(
     "PolicyLayer", ["global_base", "project_override", "agent_override"]
 )
 
+# Unified permissions and outside-action DB-local enums (subsets/lifecycles).
+GRANTABLE_ACTION_CLASS = TextEnum(
+    "GrantableActionClass", sorted(c.value for c in GRANTABLE_ACTION_CLASSES)
+)
+TAINT_OPT_IN_ACTION_CLASS = TextEnum(
+    "TaintOptInActionClass", sorted(c.value for c in TAINT_OPT_IN_ACTION_CLASSES)
+)
+PERMISSION_REQUEST_STATUS = TextEnum(
+    "PermissionRequestStatus",
+    ["pending", "approved", "denied", "consumed", "expired", "cancelled"],
+)
+PERMISSION_REQUEST_REASON = TextEnum(
+    "PermissionRequestReason",
+    ["no_matching_grant", "grant_limit_reached", "tainted_session", "policy_ask"],
+)
+OUTSIDE_ACTION_STATUS = TextEnum(
+    "OutsideActionStatus",
+    ["dispatched", "succeeded", "failed", "outcome_unknown", "refused"],
+)
+GRANT_REVOKE_REASON = TextEnum(
+    "GrantRevokeReason",
+    [
+        "user_revoked",
+        "superseded",
+        "expired",
+        "binding_account_changed",
+        "binding_credential_changed",
+    ],
+)
+
+GrantableActionClass = GRANTABLE_ACTION_CLASS.enum
+TaintOptInActionClass = TAINT_OPT_IN_ACTION_CLASS.enum
+PermissionRequestStatus = PERMISSION_REQUEST_STATUS.enum
+PermissionRequestReason = PERMISSION_REQUEST_REASON.enum
+OutsideActionStatus = OUTSIDE_ACTION_STATUS.enum
+GrantRevokeReason = GRANT_REVOKE_REASON.enum
 PolicyLayer = POLICY_LAYER.enum
 RiskTier = RISK_TIER.enum
 Audience = AUDIENCE.enum

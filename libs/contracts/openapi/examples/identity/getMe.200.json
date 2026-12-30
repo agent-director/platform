@@ -40,6 +40,7 @@
     "platform.catalog.view",
     "platform.legacy_config.manage",
     "platform.memberships.manage",
+    "platform.permissions.revoke",
     "platform.projects.create",
     "platform.projects.list_all",
     "platform.usage.view",

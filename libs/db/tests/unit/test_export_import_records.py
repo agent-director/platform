@@ -197,12 +197,16 @@ def test_the_record_kinds_are_in_the_order_pack_writes_them() -> None:
         "run_events",
         "phase_transitions",
         "decisions",
+        "permission_grants",
+        "permission_grant_uses",
+        "permission_requests",
         "pr_risk_evaluations",
         "module_review_checkpoints",
         "dormant_symbol_registry",
         "pr_operator_grades",
         "pr_grade_outcomes",
         "stratum_calibration_state",
+        "outside_actions",
         "audit_events",
     ]
 
@@ -1776,7 +1780,7 @@ def test_the_purge_leaves_nothing_of_a_project_but_its_audit_trail(
             (alpha, "regression", make_id("audit")),
         )
     for name in project_tables:
-        if name == "audit_events":
+        if name in ("audit_events", "outside_actions"):
             continue
         assert (
             scalar(
@@ -1788,13 +1792,14 @@ def test_the_purge_leaves_nothing_of_a_project_but_its_audit_trail(
     assert (
         scalar(source.owner, f"SELECT count(*) FROM projects WHERE id = '{alpha}'") == 0
     )
-    assert (
-        scalar(
-            source.owner,
-            f"SELECT count(*) FROM audit_events WHERE project_id = '{alpha}'",
-        )
-        > 0
-    )
+    for kept in ("audit_events", "outside_actions"):
+        assert (
+            scalar(
+                source.owner,
+                f"SELECT count(*) FROM {kept} WHERE project_id = '{alpha}'",
+            )
+            > 0
+        ), kept
     for name in project_tables:
         assert (
             scalar(

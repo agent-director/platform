@@ -45,12 +45,12 @@ from contracts import uids
 PURGE_PROJECT = "agent_director_purge_project"
 PURGE_RUNS = "agent_director_purge_runs_before"
 # Tables that carry a ``project_id`` but are never purged.
-KEPT_TABLES = frozenset({"audit_events"})
+KEPT_TABLES = frozenset({"audit_events", "outside_actions"})
 # The revisions that last froze the run-purge references and the project-purge list.
 _RUN_PURGE_REVISION = last_revision_with("_RUN_REFERENCES")
 _PROJECT_PURGE_REVISION = last_revision_with("_PURGE_TABLES")
 # The tables whose run_id keeps a run from the run purge, as the revision froze them.
-RUN_REFERENCES = ("phase_transitions", "decisions")
+RUN_REFERENCES = ("phase_transitions", "decisions", "permission_requests")
 
 
 def _adapt(value: object) -> object:
@@ -174,8 +174,13 @@ class Seed:
     child_task: str = ""
     artifact: str = ""
     credential: str = ""
+    integration_binding: str = ""
     run: str = ""
     forked_run: str = ""
+    open_run: str = ""
+    grant: str = ""
+    grant_use: str = ""
+    perm_request: str = ""
     repo: str = ""
     profile: str = ""
     evaluation: str = ""
@@ -237,9 +242,12 @@ def _binding_seeder(entity: str) -> Seeder:
         }
         if entity == "integrations":
             row["name"] = "tool"
+            row["access"] = "change"
             row["account_id"] = seed.shared.account
             row["credential_id"] = seed.credential
-        seed.put(BINDING_ENTITIES[entity].__tablename__, row)
+        binding_id = seed.put(BINDING_ENTITIES[entity].__tablename__, row)
+        if entity == "integrations":
+            seed.integration_binding = binding_id
 
     return seed
 
@@ -339,6 +347,16 @@ def _seed_runs(seed: Seed) -> None:
             "temporal_run_id": f"tr-{seed.forked_run}",
             "status": "failed",
             "ended_at": ended,
+        },
+    )
+    seed.open_run = make_id("run")
+    seed.put(
+        "runs",
+        {
+            "id": seed.open_run,
+            "temporal_workflow_id": f"wf-{seed.open_run}",
+            "temporal_run_id": f"tr-{seed.open_run}",
+            "status": "running",
         },
     )
 
@@ -556,6 +574,102 @@ def _seed_stratum_calibration_state(seed: Seed) -> None:
     )
 
 
+def _seed_permission_grants(seed: Seed) -> None:
+    seed.grant = make_id("grant")
+    decision = seed.put(
+        "decisions",
+        {
+            "id": make_id("decision"),
+            "decision_kind": "permission",
+            "subject_type": "permission_grants",
+            "subject_id": seed.grant,
+            "outcome": "approved",
+            "reason": "allow ci reruns",
+            "actor_kind": "human",
+            "actor_user_id": seed.shared.human,
+            "surface": "ui",
+        },
+    )
+    seed.put(
+        "permission_grants",
+        {
+            "id": seed.grant,
+            "binding_id": seed.integration_binding,
+            "account_id": seed.shared.account,
+            "action_class": "ci_rerun",
+            "tool_ref": "github/rerun@1",
+            "targets": [
+                {
+                    "provider": "github",
+                    "resource_kind": "repo",
+                    "external_resource_id": "org/repo",
+                }
+            ],
+            "granted_by_user_id": seed.shared.human,
+            "grant_decision_id": decision,
+        },
+    )
+
+
+def _seed_permission_grant_uses(seed: Seed) -> None:
+    seed.grant_use = seed.put(
+        "permission_grant_uses",
+        {
+            "id": make_id("guse"),
+            "grant_id": seed.grant,
+            "run_id": seed.open_run,
+            "idempotency_key": f"idem-guse-{seed.tag}",
+            "subject_key": "check:github:repo:org/repo:chk-1",
+        },
+    )
+
+
+def _seed_permission_requests(seed: Seed) -> None:
+    seed.perm_request = seed.put(
+        "permission_requests",
+        {
+            "id": make_id("permreq"),
+            "run_id": seed.open_run,
+            "binding_id": seed.integration_binding,
+            "account_id": seed.shared.account,
+            "credential_id": seed.credential,
+            "action_class": "tracker_write",
+            "tool_ref": "github/comment@1",
+            "target": {
+                "provider": "github",
+                "resource_kind": "issue",
+                "external_resource_id": "org/repo#1",
+            },
+            "envelope_sha256": "a" * 64,
+            "envelope_object_key": f"envelopes/{seed.project}/req-1.bin",
+            "idempotency_key": f"idem-req-{seed.tag}",
+            "reason": "no_matching_grant",
+            "expires_at": datetime.now(UTC) + timedelta(hours=1),
+        },
+    )
+
+
+def _seed_outside_actions(seed: Seed) -> None:
+    seed.put(
+        "outside_actions",
+        {
+            "id": make_id("outact"),
+            "run_id": seed.open_run,
+            "idempotency_key": f"idem-act-{seed.tag}",
+            "caller_kind": "workflow_step",
+            "action_class": "ci_rerun",
+            "tool_ref": "github/rerun@1",
+            "binding_id": seed.integration_binding,
+            "account_id": seed.shared.account,
+            "credential_id": seed.credential,
+            "envelope_sha256": "b" * 64,
+            "envelope_object_key": f"envelopes/{seed.project}/act-1.bin",
+            "grant_use_id": seed.grant_use,
+            "status": "dispatched",
+        },
+    )
+
+
 def _seed_audit_events(seed: Seed) -> None:
     seed.put(
         "audit_events",
@@ -590,6 +704,10 @@ SEEDERS: dict[str, Seeder] = {
     "run_events": _seed_run_events,
     "phase_transitions": _seed_phase_transitions,
     "decisions": _seed_decisions,
+    "permission_grants": _seed_permission_grants,
+    "permission_grant_uses": _seed_permission_grant_uses,
+    "permission_requests": _seed_permission_requests,
+    "outside_actions": _seed_outside_actions,
     "project_risk_profiles": _seed_project_risk_profiles,
     "path_zone_overrides": _seed_path_zone_overrides,
     "pr_risk_evaluations": _seed_pr_risk_evaluations,

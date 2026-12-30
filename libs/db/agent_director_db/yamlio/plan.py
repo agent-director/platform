@@ -135,6 +135,8 @@ def _target_key(
         return "credentials", (owner, scoped, value["slug"])
     if col.render == "credential":
         return "credentials", (owner, None, value)
+    if col.render == "binding_name":
+        return "project_integration_bindings", (owner, project, value)
     if col.target == "projects":
         return "projects", (owner, value)
     if col.target == "repo_bindings":
