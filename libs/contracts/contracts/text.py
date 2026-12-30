@@ -22,3 +22,8 @@ def is_visible(value: str) -> bool:
     Python's Unicode version does not know do not.
     """
     return value.isprintable() and _BLANK.search(value) is None
+
+
+def has_visible_text(value: str) -> bool:
+    """Tell whether ``value`` holds at least one visible non-whitespace character."""
+    return any(is_visible(char) and not char.isspace() for char in value)

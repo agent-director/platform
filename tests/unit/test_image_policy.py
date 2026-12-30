@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -3939,3 +3940,1932 @@ def test_a_caller_file_before_the_generated_file_cannot_replace_the_list_or_name
     policy = image_policy.parse_policy(pair["policy"], pair["binding"], RELEASE)
     assert "ghcr.io/agent-director/evil:x" in policy.approved
     assert list(policy.namespaces) == ["elsewhere"]
+
+
+# Approving a release
+
+APPROVE_PROVENANCE = "https://slsa.dev/provenance/v1"
+APPROVE_SBOM = "https://spdx.dev/Document/v2.3"
+APPROVE_SCAN = "https://cosign.sigstore.dev/attestation/vuln/v1"
+APPROVE_TRIVY_URI = "https://github.com/aquasecurity/trivy"
+APPROVE_SCAN_POLICY = (
+    "no fixable HIGH or CRITICAL library finding, no fixable CRITICAL OS finding, "
+    "no HIGH or CRITICAL secret"
+)
+
+THIRD_PARTY_V1 = (
+    "docker.io/example/db",
+    "1.0.0",
+    "sha256:" + "1" * 64,
+)
+THIRD_PARTY_V2 = (
+    "docker.io/example/db",
+    "2.0.0",
+    "sha256:" + "2" * 64,
+)
+VERIFIED_THIRD_PARTY = (
+    "ghcr.io/example/signed",
+    "1.0.0",
+    "sha256:" + "3" * 64,
+)
+
+
+def approve_git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_SYSTEM"] = os.devnull
+    env["GIT_AUTHOR_NAME"] = "Test"
+    env["GIT_AUTHOR_EMAIL"] = "test@example.com"
+    env["GIT_COMMITTER_NAME"] = "Test"
+    env["GIT_COMMITTER_EMAIL"] = "test@example.com"
+    return env
+
+
+def approve_git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        env=approve_git_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def write_release_tree(
+    repo: Path,
+    *,
+    version: str,
+    third_party: tuple[str, str, str],
+    include_policy_chart: bool = True,
+    verified_third_party: bool = False,
+    include_test_scope_entry: bool = False,
+    extra_namespace: str | None = None,
+    missing_plan_image: bool = False,
+    operator_values_yaml: str | None = None,
+) -> None:
+    """Write minimal valid charts, inventory, and Dockerfiles for one release commit."""
+    for name in ("unified-api", "ateapi", "relay"):
+        dockerfile = repo / "images" / name / "Dockerfile"
+        dockerfile.parent.mkdir(parents=True, exist_ok=True)
+        dockerfile.write_text("FROM scratch\n", encoding="utf-8")
+
+    # Platform chart with a required value (requiredRecipient) and a third-party image.
+    platform_dir = repo / "charts" / "platform"
+    (platform_dir / "templates").mkdir(parents=True, exist_ok=True)
+    (platform_dir / "Chart.yaml").write_text(
+        f"apiVersion: v2\nname: platform\nversion: {version}\nappVersion: {version}\n",
+        encoding="utf-8",
+    )
+    tp_repo, tp_ver, tp_digest = third_party
+    extra_fp = (
+        "\nextra:\n  image:\n    repository: ghcr.io/agent-director/ghost\n    tag: ''\n"
+        if missing_plan_image
+        else ""
+    )
+    (platform_dir / "values.yaml").write_text(
+        f"requiredRecipient: ''\n"
+        f"unifiedApi:\n"
+        f"  image:\n"
+        f"    repository: ghcr.io/agent-director/unified-api\n"
+        f"    tag: ''\n"
+        f"db:\n"
+        f"  image:\n"
+        f"    repository: {tp_repo}\n"
+        f"    tag: '{tp_ver}@{tp_digest}'\n"
+        f"{extra_fp}",
+        encoding="utf-8",
+    )
+    extra_ns_doc = (
+        f"---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: {extra_namespace}\n"
+        if extra_namespace
+        else ""
+    )
+    (platform_dir / "templates" / "pod.yaml").write_text(
+        '{{- if not .Values.requiredRecipient -}}{{- fail "requiredRecipient is required" -}}{{- end -}}\n'
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: api\n  namespace: {{ .Release.Namespace }}\n"
+        "spec:\n  containers:\n"
+        '    - name: api\n      image: "{{ .Values.unifiedApi.image.repository }}:{{ .Values.unifiedApi.image.tag }}"\n'
+        '    - name: db\n      image: "{{ .Values.db.image.repository }}:{{ .Values.db.image.tag }}"\n'
+        + extra_ns_doc,
+        encoding="utf-8",
+    )
+
+    # Substrate chart: first-party image object has NO `tag` key (walk must add it).
+    substrate_dir = repo / "charts" / "agent-substrate"
+    (substrate_dir / "templates").mkdir(parents=True, exist_ok=True)
+    (substrate_dir / "Chart.yaml").write_text(
+        f"apiVersion: v2\nname: agent-substrate\nversion: {version}\nappVersion: {version}\n",
+        encoding="utf-8",
+    )
+    (substrate_dir / "values.yaml").write_text(
+        "ateapi:\n"
+        "  image:\n"
+        "    repository: ghcr.io/agent-director/ateapi\n"
+        "    pullPolicy: Always\n",
+        encoding="utf-8",
+    )
+    (substrate_dir / "templates" / "pod.yaml").write_text(
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: agent-workloads\n---\n"
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ate-system\n---\n"
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: ateapi\n  namespace: {{ .Release.Namespace }}\n"
+        "spec:\n  containers:\n"
+        '    - name: ateapi\n      image: "{{ .Values.ateapi.image.repository }}:{{ .Values.ateapi.image.tag }}"\n',
+        encoding="utf-8",
+    )
+
+    op_vals = repo / "charts" / "postgres-operator-values.yaml"
+    if operator_values_yaml is not None:
+        op_vals.write_text(operator_values_yaml, encoding="utf-8")
+    else:
+        reg, _, rem = tp_repo.partition("/")
+        op_vals.write_text(
+            "image:\n"
+            f"  registry: {reg}\n"
+            f"  repository: {rem}\n"
+            f"  tag: '{tp_ver}@{tp_digest}'\n"
+            "configGeneral:\n"
+            f"  docker_image: {tp_repo}:{tp_ver}@{tp_digest}\n",
+            encoding="utf-8",
+        )
+
+    policy_dir = repo / "charts" / "image-policy"
+    if policy_dir.exists():
+        shutil.rmtree(policy_dir)
+    if include_policy_chart:
+        shutil.copytree(image_policy.CHART, policy_dir)
+        inv_yaml = (
+            "images:\n"
+            f"  - repository: {tp_repo}\n"
+            f'    version: "{tp_ver}"\n'
+            f"    digest: {tp_digest}\n"
+            "    scope: platform\n"
+            "    trust:\n"
+            "      exception:\n"
+            "        reason: Upstream does not sign.\n"
+            "        upstream: null\n"
+            "        probe_tag: latest\n"
+            "        review_by: 2027-06-30\n"
+        )
+        if verified_third_party:
+            v_repo, v_ver, v_digest = VERIFIED_THIRD_PARTY
+            inv_yaml += (
+                f"  - repository: {v_repo}\n"
+                f'    version: "{v_ver}"\n'
+                f"    digest: {v_digest}\n"
+                "    scope: runtime\n"
+                "    note: Started by controller.\n"
+                "    trust:\n"
+                "      verified:\n"
+                "        repository: example/signed\n"
+                "        signer_workflow: example/signed/.github/workflows/release.yml\n"
+                "        source_ref: refs/heads/main\n"
+                "        trigger: push\n"
+            )
+        if include_test_scope_entry:
+            inv_yaml += (
+                "  - repository: docker.io/example/test-only\n"
+                '    version: "1.0.0"\n'
+                f"    digest: sha256:{'9' * 64}\n"
+                "    scope: test\n"
+                "    trust:\n"
+                "      exception:\n"
+                "        reason: Test only.\n"
+                "        upstream: null\n"
+                "        probe_tag: latest\n"
+                "        review_by: 2027-06-30\n"
+            )
+        (policy_dir / "files" / "third-party-images.yaml").write_text(
+            inv_yaml,
+            encoding="utf-8",
+        )
+
+
+def digest_for(version: str, name: str) -> str:
+    return "sha256:" + hashlib.sha256(f"{version}:{name}".encode()).hexdigest()
+
+
+def make_attestation(
+    *,
+    name: str,
+    digest: str,
+    commit: str,
+    predicate_type: str,
+    scanned_at: str = "2026-12-29T10:00:00Z",
+    db_updated_at: str = "2026-12-29T06:00:00Z",
+) -> dict[str, Any]:
+    ref = f"ghcr.io/agent-director/{name}@{digest}"
+    predicate: dict[str, Any] | None = None
+    if predicate_type == APPROVE_SBOM:
+        predicate = {
+            "spdxVersion": "SPDX-2.3",
+            "SPDXID": "SPDXRef-DOCUMENT",
+            "name": ref,
+            "packages": [{"name": "pkg-a"}],
+        }
+    elif predicate_type == APPROVE_SCAN:
+        predicate = {
+            "invocation": {"image": ref, "commit": commit},
+            "scanner": {
+                "uri": APPROVE_TRIVY_URI,
+                "version": "0.75.0",
+                "db": {
+                    "uri": "mirror.gcr.io/aquasec/trivy-db:2",
+                    "version": "2",
+                    "lastUpdate": db_updated_at,
+                },
+                "result": {
+                    "policy": APPROVE_SCAN_POLICY,
+                    "passed": True,
+                    "counts": {
+                        "library": {"high": 0, "critical": 0},
+                        "os": {"high": 1, "critical": 0},
+                        "secrets": 0,
+                    },
+                },
+            },
+            "metadata": {
+                "scanStartedOn": "2026-12-29T09:59:00Z",
+                "scanFinishedOn": scanned_at,
+            },
+        }
+    statement: dict[str, Any] = {
+        "subject": [
+            {
+                "name": f"ghcr.io/agent-director/{name}",
+                "digest": {"sha256": digest.removeprefix("sha256:")},
+            }
+        ],
+        "predicateType": predicate_type,
+    }
+    if predicate is not None:
+        statement["predicate"] = predicate
+    return {
+        "attestation": {"bundle": {}},
+        "verificationResult": {
+            "signature": {
+                "certificate": {
+                    "sourceRepositoryDigest": commit,
+                    "sourceRepositoryRef": "refs/heads/main",
+                    "githubWorkflowTrigger": "push",
+                    "githubWorkflowSHA": commit,
+                }
+            },
+            "statement": statement,
+        },
+    }
+
+
+@dataclass
+class FakeApproveEnv:
+    repo: Path
+    commits: dict[str, str]
+    digests: dict[tuple[str, str], str]
+    releases: dict[str, dict[str, Any]] = field(default_factory=dict)
+    tags: dict[str, str] = field(default_factory=dict)
+    revision_override: dict[str, str] = field(default_factory=dict)
+    missing_images: set[tuple[str, str]] = field(default_factory=set)
+    fail_attest: dict[tuple[str, str], tuple[int, str]] = field(default_factory=dict)
+    fail_third_party: bool = False
+    fail_releases_list: bool = False
+    gh_logged_in: bool = True
+    crane_logged_in: bool = True
+    crane_secret: str = "ghp_super_secret_token_never_echo"
+    transient_failures: dict[str, int] = field(default_factory=dict)
+    calls: list[list[str]] = field(default_factory=list)
+    cluster_world: Any = None
+
+    def _next_transient(self, key: str) -> bool:
+        remaining = self.transient_failures.get(key, 0)
+        if remaining > 0:
+            self.transient_failures[key] = remaining - 1
+            return True
+        return False
+
+    def __call__(
+        self, argv: Sequence[str], *, stdin: str | None, timeout: float
+    ) -> Answer:
+        cmd = list(argv)
+        self.calls.append(cmd)
+        if cmd[0] == "helm":
+            return image_policy.run_tool(cmd, stdin=stdin, timeout=timeout)
+        if cmd[0] == "kubectl":
+            assert self.cluster_world is not None
+            return self.cluster_world(cmd, stdin=stdin, timeout=timeout)
+        if cmd[:3] == ["gh", "auth", "status"]:
+            return Answer(cmd, 0 if self.gh_logged_in else 1, "", "not logged in")
+        if cmd[:4] == ["crane", "auth", "get", "ghcr.io"]:
+            if not self.crane_logged_in:
+                return Answer(
+                    cmd,
+                    0,
+                    json.dumps(
+                        {"Username": "bot", "Secret": "", "Note": self.crane_secret}
+                    ),
+                    "",
+                )
+            return Answer(
+                cmd,
+                0,
+                json.dumps({"Username": "bot", "Secret": self.crane_secret}),
+                "",
+            )
+        if cmd[:2] == ["gh", "api"]:
+            path = cmd[3] if cmd[2] == "--paginate" else cmd[2]
+            if self._next_transient("gh_api"):
+                return Answer(cmd, 1, "", "HTTP 503 Service Unavailable")
+            if path == f"repos/{image_policy.CANONICAL_REPOSITORY}/releases":
+                if self.fail_releases_list:
+                    return Answer(cmd, 1, "", "gh: Forbidden (HTTP 403)")
+                published = [
+                    rel["tag_name"]
+                    for rel in self.releases.values()
+                    if rel.get("draft") is False and rel.get("prerelease") is False
+                ]
+                return Answer(
+                    cmd, 0, "\n".join(published) + ("\n" if published else ""), ""
+                )
+            if "/git/ref/tags/v" in path:
+                ver = path.rsplit("/git/ref/tags/v", 1)[1]
+                if ver not in self.tags:
+                    return Answer(cmd, 1, "", "gh: Not Found (HTTP 404)")
+                return Answer(cmd, 0, f"refs/tags/v{ver}\n", "")
+            if "/releases/tags/v" in path:
+                ver = path.rsplit("/releases/tags/v", 1)[1]
+                if ver not in self.releases:
+                    return Answer(cmd, 1, "", "gh: Not Found (HTTP 404)")
+                return Answer(cmd, 0, json.dumps(self.releases[ver]), "")
+            if "/commits/tags/v" in path:
+                ver = path.rsplit("/commits/tags/v", 1)[1]
+                if ver not in self.tags:
+                    return Answer(cmd, 1, "", "gh: Not Found (HTTP 404)")
+                return Answer(cmd, 0, f"{self.tags[ver]}\n", "")
+            return Answer(cmd, 1, "", f"unexpected gh api {path}")
+        if cmd[:2] == ["crane", "digest"]:
+            if self._next_transient("crane_digest"):
+                return Answer(cmd, 1, "", "connection reset by peer")
+            ref = cmd[2]
+            repo_name, _, ver = ref.rpartition(":")
+            name = repo_name.removeprefix("ghcr.io/agent-director/")
+            if (ver, name) in self.missing_images or (ver, name) not in self.digests:
+                return Answer(cmd, 1, "", "MANIFEST_UNKNOWN")
+            return Answer(cmd, 0, f"{self.digests[(ver, name)]}\n", "")
+        if cmd[:2] == ["crane", "config"]:
+            ref = cmd[-1]
+            repo_name, _, digest = ref.partition("@")
+            name = repo_name.removeprefix("ghcr.io/agent-director/")
+            # Find which commit owns this digest.
+            commit = self.revision_override.get(digest)
+            if commit is None:
+                for (ver, img_name), d in self.digests.items():
+                    if img_name == name and d == digest:
+                        commit = self.commits[ver]
+                        break
+            assert commit is not None
+            payload = {
+                "config": {"Labels": {"org.opencontainers.image.revision": commit}}
+            }
+            return Answer(cmd, 0, json.dumps(payload), "")
+        if cmd[:3] == ["gh", "attestation", "verify"]:
+            subject = cmd[3].removeprefix("oci://")
+            if self._next_transient("gh_attest"):
+                return Answer(cmd, 1, "", "502 Bad Gateway")
+            if subject.startswith(f"{VERIFIED_THIRD_PARTY[0]}@"):
+                if self.fail_third_party:
+                    return Answer(cmd, 1, "", "no attestations found")
+                v_repo, _, v_digest = VERIFIED_THIRD_PARTY
+                return Answer(
+                    cmd,
+                    0,
+                    json.dumps(
+                        [
+                            {
+                                "verificationResult": {
+                                    "signature": {
+                                        "certificate": {
+                                            "buildSignerURI": "https://github.com/example/signed/.github/workflows/release.yml@refs/heads/main",
+                                            "sourceRepositoryURI": "https://github.com/example/signed",
+                                            "sourceRepositoryRef": "refs/heads/main",
+                                            "githubWorkflowTrigger": "push",
+                                        }
+                                    },
+                                    "statement": {
+                                        "predicateType": APPROVE_PROVENANCE,
+                                        "subject": [
+                                            {
+                                                "name": v_repo,
+                                                "digest": {
+                                                    "sha256": v_digest.removeprefix(
+                                                        "sha256:"
+                                                    )
+                                                },
+                                            }
+                                        ],
+                                    },
+                                }
+                            }
+                        ]
+                    ),
+                    "",
+                )
+            pred_idx = cmd.index("--predicate-type") + 1
+            pred = cmd[pred_idx]
+            repo_name, _, digest = subject.partition("@")
+            name = repo_name.removeprefix("ghcr.io/agent-director/")
+            if (name, pred) in self.fail_attest:
+                code, err = self.fail_attest[(name, pred)]
+                return Answer(cmd, code, "", err)
+            commit = None
+            for (ver, img_name), d in self.digests.items():
+                if img_name == name and d == digest:
+                    commit = self.commits[ver]
+                    break
+            assert commit is not None
+            return Answer(
+                cmd,
+                0,
+                json.dumps(
+                    [
+                        make_attestation(
+                            name=name,
+                            digest=digest,
+                            commit=commit,
+                            predicate_type=pred,
+                        )
+                    ]
+                ),
+                "",
+            )
+        raise AssertionError(f"unexpected command: {cmd}")
+
+
+def build_approve_fixture(
+    tmp_path: Path,
+    *,
+    verified_third_party: bool = False,
+    include_test_scope_entry: bool = False,
+    v1_has_policy_chart: bool = True,
+    v2_missing_plan_image: bool = False,
+    v2_operator_values_yaml: str | None = None,
+    tag_v2_locally: bool = True,
+) -> tuple[FakeApproveEnv, Path]:
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    approve_git(repo, "init", "-b", "main")
+    approve_git(
+        repo, "remote", "add", "upstream", "git@github.com:agent-director/platform.git"
+    )
+
+    write_release_tree(
+        repo,
+        version="0.1.0",
+        third_party=THIRD_PARTY_V1,
+        include_policy_chart=v1_has_policy_chart,
+        verified_third_party=verified_third_party,
+        include_test_scope_entry=include_test_scope_entry,
+        extra_namespace="extra-v1",
+    )
+    if v1_has_policy_chart:
+        # Add a non-rendered default namespace present only in 0.1.0's policy chart.
+        v1_policy_vals = repo / "charts" / "image-policy" / "values.yaml"
+        loaded_v1 = yaml.safe_load(v1_policy_vals.read_text(encoding="utf-8"))
+        loaded_v1["namespaces"] = [*loaded_v1["namespaces"], "default-v1-only"]
+        v1_policy_vals.write_text(yaml.safe_dump(loaded_v1), encoding="utf-8")
+    approve_git(repo, "add", ".")
+    approve_git(repo, "commit", "-m", "chore(release): 0.1.0")
+    c1 = approve_git(repo, "rev-parse", "HEAD")
+    approve_git(repo, "tag", "v0.1.0")
+
+    write_release_tree(
+        repo,
+        version="0.2.0",
+        third_party=THIRD_PARTY_V2,
+        include_policy_chart=True,
+        verified_third_party=verified_third_party,
+        include_test_scope_entry=include_test_scope_entry,
+        extra_namespace="extra-v2",
+        missing_plan_image=v2_missing_plan_image,
+        operator_values_yaml=v2_operator_values_yaml,
+    )
+    approve_git(repo, "add", ".")
+    approve_git(repo, "commit", "-m", "chore(release): 0.2.0")
+    c2 = approve_git(repo, "rev-parse", "HEAD")
+    if tag_v2_locally:
+        approve_git(repo, "tag", "v0.2.0")
+    approve_git(repo, "update-ref", "refs/remotes/upstream/main", c2)
+
+    digests = {
+        (ver, name): digest_for(ver, name)
+        for ver in ("0.1.0", "0.2.0")
+        for name in ("unified-api", "ateapi", "relay")
+    }
+    env = FakeApproveEnv(
+        repo=repo,
+        commits={"0.1.0": c1, "0.2.0": c2},
+        digests=digests,
+        tags={"0.1.0": c1, "0.2.0": c2},
+        releases={
+            "0.1.0": {"tag_name": "v0.1.0", "draft": False, "prerelease": False},
+            "0.2.0": {"tag_name": "v0.2.0", "draft": False, "prerelease": False},
+        },
+    )
+    op_values = tmp_path / "op-platform.yaml"
+    op_values.write_text("requiredRecipient: age1testrecipient\n", encoding="utf-8")
+    return env, op_values
+
+
+def test_approve_happy_path_writes_values_and_exported_charts(tmp_path: Path) -> None:
+    env, op_values = build_approve_fixture(
+        tmp_path, verified_third_party=True, include_test_scope_entry=True
+    )
+    out = tmp_path / "out"
+    notes: list[str] = []
+    lines = image_policy.approve(
+        version="0.2.0",
+        out=out,
+        platform_values=[op_values],
+        root=env.repo,
+        runner=env,
+        sleep=lambda _: None,
+        progress=notes.append,
+    )
+    assert (out / "charts" / "image-policy" / "Chart.yaml").is_file()
+    policy_vals = json.loads((out / "image-policy.values.yaml").read_text())
+    platform_vals = json.loads((out / "platform.values.yaml").read_text())
+    substrate_vals = json.loads((out / "agent-substrate.values.yaml").read_text())
+
+    assert policy_vals["allowTagReferences"] is False
+    assert policy_vals["includeTestImages"] is False
+    assert policy_vals["firstPartyImages"] == sorted(
+        [
+            f"ghcr.io/agent-director/unified-api@{env.digests[('0.2.0', 'unified-api')]}",
+            f"ghcr.io/agent-director/ateapi@{env.digests[('0.2.0', 'ateapi')]}",
+        ]
+    )
+    assert policy_vals["previousImages"] == []
+    assert "extra-v2" in policy_vals["namespaces"]
+    assert "extra-v1" not in policy_vals["namespaces"]
+    assert platform_vals == {
+        "unifiedApi": {
+            "image": {"tag": f"0.2.0@{env.digests[('0.2.0', 'unified-api')]}"},
+        }
+    }
+    # Substrate values.yaml had no `tag` key; the walk adds it.
+    assert substrate_vals == {
+        "ateapi": {
+            "image": {"tag": f"0.2.0@{env.digests[('0.2.0', 'ateapi')]}"},
+        }
+    }
+    # Unused image `relay` is reported and left off the list.
+    assert not any("relay" in img for img in policy_vals["firstPartyImages"])
+    # Test-scope inventory entry is skipped and omitted from the rendered policy.
+    rendered = image_policy.render_chart(
+        out / "charts" / "image-policy",
+        RELEASE,
+        "image-policy",
+        [out / "image-policy.values.yaml"],
+        image_policy.run_tool,
+    )
+    policy = image_policy.parse_policy(
+        *image_policy.rendered_pair(rendered, RELEASE), RELEASE
+    )
+    assert not any("test-only" in img for img in policy.approved)
+    joined = "\n".join(lines)
+    assert "unused released images" in joined and "relay" in joined
+    assert "2026-12-29T10:00:00Z" in joined
+    assert "2026-12-29T06:00:00Z" in joined
+    assert any("verifying unified-api@" in line for line in notes)
+    assert any(
+        "verifying third-party ghcr.io/example/signed@" in line for line in notes
+    )
+
+
+def test_approve_walk_matches_real_repo_charts_and_images() -> None:
+    real_names = {d["name"] for d in images.image_definitions(image_policy.ROOT)}
+    digests = {name: digest_for("1.2.3", name) for name in real_names}
+    platform_path = image_policy.ROOT / "charts" / "platform" / "values.yaml"
+    substrate_path = image_policy.ROOT / "charts" / "agent-substrate" / "values.yaml"
+    p_ov, p_used = image_policy.first_party_overrides(platform_path, "1.2.3", digests)
+    s_ov, s_used = image_policy.first_party_overrides(substrate_path, "1.2.3", digests)
+
+    assert p_used and s_used
+    assert p_used.isdisjoint(s_used)
+    assert (p_used | s_used) <= real_names
+    assert s_ov["ateapi"]["image"]["tag"] == f"1.2.3@{digests['ateapi']}"
+    assert p_ov["unifiedApi"]["image"]["tag"] == f"1.2.3@{digests['unified-api']}"
+    # Every override leaf is pinned to `1.2.3@<digest>` for a used image.
+    for overrides, used in ((p_ov, p_used), (s_ov, s_used)):
+        found_tags: list[str] = []
+        stack: list[dict[str, Any]] = [overrides]
+        while stack:
+            node = stack.pop()
+            for key, value in node.items():
+                if key == "tag" and isinstance(value, str):
+                    found_tags.append(value)
+                elif isinstance(value, dict):
+                    stack.append(value)
+        assert set(found_tags) == {f"1.2.3@{digests[name]}" for name in used}
+
+
+def test_approve_with_also_unions_images_and_namespaces_and_revocation_drops_them(
+    tmp_path: Path,
+) -> None:
+    env, op_values = build_approve_fixture(tmp_path)
+    out_both = tmp_path / "both"
+    image_policy.approve(
+        version="0.2.0",
+        also="0.1.0",
+        out=out_both,
+        platform_values=[op_values],
+        root=env.repo,
+        runner=env,
+        sleep=lambda _: None,
+        progress=lambda _: None,
+    )
+    vals = json.loads((out_both / "image-policy.values.yaml").read_text())
+    assert "extra-v1" in vals["namespaces"]
+    assert "default-v1-only" in vals["namespaces"]
+    assert "extra-v2" in vals["namespaces"]
+    assert vals["previousImages"] == sorted(
+        [
+            f"ghcr.io/agent-director/unified-api@{env.digests[('0.1.0', 'unified-api')]}",
+            f"ghcr.io/agent-director/ateapi@{env.digests[('0.1.0', 'ateapi')]}",
+            f"{THIRD_PARTY_V1[0]}@{THIRD_PARTY_V1[2]}",
+        ]
+    )
+
+    # Revoked approval: re-approve 0.2.0 without --also.
+    out_revoked = tmp_path / "revoked"
+    image_policy.approve(
+        version="0.2.0",
+        out=out_revoked,
+        platform_values=[op_values],
+        root=env.repo,
+        runner=env,
+        sleep=lambda _: None,
+        progress=lambda _: None,
+    )
+    revoked_vals = json.loads((out_revoked / "image-policy.values.yaml").read_text())
+    assert revoked_vals["previousImages"] == []
+    assert "default-v1-only" not in revoked_vals["namespaces"]
+    rendered = image_policy.render_chart(
+        out_revoked / "charts" / "image-policy",
+        RELEASE,
+        "image-policy",
+        [out_revoked / "image-policy.values.yaml"],
+        image_policy.run_tool,
+    )
+    policy = image_policy.parse_policy(
+        *image_policy.rendered_pair(rendered, RELEASE), RELEASE
+    )
+    # Every 0.1.0 image is now refused (revoked / approval of another release).
+    assert (
+        f"ghcr.io/agent-director/unified-api@{env.digests[('0.1.0', 'unified-api')]}"
+        not in policy.approved
+    )
+    assert f"{THIRD_PARTY_V1[0]}@{THIRD_PARTY_V1[2]}" not in policy.approved
+
+
+def test_approve_older_version_requires_allow_older_flag(tmp_path: Path) -> None:
+    env, op_values = build_approve_fixture(tmp_path)
+    out = tmp_path / "out"
+    with pytest.raises(ImagePolicyError, match="--allow-older"):
+        image_policy.approve(
+            version="0.1.0",
+            also="0.2.0",
+            out=out,
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out.exists()
+
+    # Stale/unfetched local git tags: even without local v0.2.0 tag, GitHub's published
+    # release 0.2.0 still blocks approving 0.1.0 without --allow-older.
+    env_stale, op_values_stale = build_approve_fixture(
+        tmp_path / "stale", tag_v2_locally=False
+    )
+    out_stale = tmp_path / "out_stale"
+    with pytest.raises(ImagePolicyError, match="--allow-older"):
+        image_policy.approve(
+            version="0.1.0",
+            out=out_stale,
+            platform_values=[op_values_stale],
+            root=env_stale.repo,
+            runner=env_stale,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out_stale.exists()
+
+    # Remote releases query failure fails closed when --allow-older is not set.
+    env_stale.fail_releases_list = True
+    with pytest.raises(ImagePolicyError, match="cannot list published releases"):
+        image_policy.approve(
+            version="0.1.0",
+            out=out_stale,
+            platform_values=[op_values_stale],
+            root=env_stale.repo,
+            runner=env_stale,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out_stale.exists()
+
+    # With --allow-older (rollback): succeeds.
+    image_policy.approve(
+        version="0.1.0",
+        also="0.2.0",
+        allow_older=True,
+        out=out,
+        platform_values=[op_values],
+        root=env.repo,
+        runner=env,
+        sleep=lambda _: None,
+        progress=lambda _: None,
+    )
+    assert (out / "image-policy.values.yaml").is_file()
+
+
+def test_approve_refuses_unreleased_tag_or_missing_policy_chart(tmp_path: Path) -> None:
+    # Tag without GitHub Release.
+    env, op_values = build_approve_fixture(tmp_path)
+    del env.releases["0.2.0"]
+    out = tmp_path / "out1"
+    with pytest.raises(ImagePolicyError, match="no GitHub Release"):
+        image_policy.approve(
+            version="0.2.0",
+            out=out,
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out.exists()
+
+    # Release without charts/image-policy.
+    env2, op_values2 = build_approve_fixture(
+        tmp_path / "sub", v1_has_policy_chart=False
+    )
+    out2 = tmp_path / "out2"
+    with pytest.raises(ImagePolicyError, match="charts/image-policy"):
+        image_policy.approve(
+            version="0.1.0",
+            allow_older=True,
+            out=out2,
+            platform_values=[op_values2],
+            root=env2.repo,
+            runner=env2,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out2.exists()
+
+
+def test_approve_refuses_changed_digest_missing_image_added_override_and_bad_third_party(
+    tmp_path: Path,
+) -> None:
+    # 1. Changed digest (revision label points to another commit).
+    env, op_values = build_approve_fixture(tmp_path / "c1")
+    env.revision_override[env.digests[("0.2.0", "unified-api")]] = "0" * 40
+    out = tmp_path / "out1"
+    with pytest.raises(ImagePolicyError, match="revision label"):
+        image_policy.approve(
+            version="0.2.0",
+            out=out,
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out.exists()
+
+    # 2. Missing image in registry.
+    env2, op_values2 = build_approve_fixture(tmp_path / "c2")
+    env2.missing_images.add(("0.2.0", "unified-api"))
+    out2 = tmp_path / "out2"
+    with pytest.raises(ImagePolicyError, match="no :0.2.0 manifest"):
+        image_policy.approve(
+            version="0.2.0",
+            out=out2,
+            platform_values=[op_values2],
+            root=env2.repo,
+            runner=env2,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out2.exists()
+
+    # 3. Chart references a first-party image missing from the release plan.
+    env3, op_values3 = build_approve_fixture(
+        tmp_path / "c3", v2_missing_plan_image=True
+    )
+    out3 = tmp_path / "out3"
+    with pytest.raises(ImagePolicyError, match="ghost"):
+        image_policy.approve(
+            version="0.2.0",
+            out=out3,
+            platform_values=[op_values3],
+            root=env3.repo,
+            runner=env3,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out3.exists()
+
+    # 4. Operator values file omits required value -> helm template fails.
+    env4, _ = build_approve_fixture(tmp_path / "c4")
+    out4 = tmp_path / "out4"
+    with pytest.raises(ImagePolicyError, match="requiredRecipient"):
+        image_policy.approve(
+            version="0.2.0",
+            out=out4,
+            root=env4.repo,
+            runner=env4,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out4.exists()
+
+    # 5. Operator values file overrides an image to an unapproved digest (added/changed image).
+    env5, _ = build_approve_fixture(tmp_path / "c5")
+    override = tmp_path / "override.yaml"
+    override.write_text(
+        "requiredRecipient: age1test\n"
+        "db:\n  image:\n    repository: docker.io/evil/injected\n"
+        f"    tag: '1.0@sha256:{'f' * 64}'\n",
+        encoding="utf-8",
+    )
+    out5 = tmp_path / "out5"
+    with pytest.raises(ImagePolicyError, match="docker.io/evil/injected"):
+        image_policy.approve(
+            version="0.2.0",
+            out=out5,
+            platform_values=[override],
+            root=env5.repo,
+            runner=env5,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out5.exists()
+
+    # 6. Verified third-party image fails publisher attestation.
+    env6, op_values6 = build_approve_fixture(tmp_path / "c6", verified_third_party=True)
+    env6.fail_third_party = True
+    out6 = tmp_path / "out6"
+    with pytest.raises(ImagePolicyError, match="ghcr.io/example/signed"):
+        image_policy.approve(
+            version="0.2.0",
+            out=out6,
+            platform_values=[op_values6],
+            root=env6.repo,
+            runner=env6,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out6.exists()
+
+    # 7. Unapproved Postgres operator image in charts/postgres-operator-values.yaml is refused.
+    env7, op_values7 = build_approve_fixture(
+        tmp_path / "c7",
+        v2_operator_values_yaml=(
+            "image:\n"
+            "  registry: ghcr.io\n"
+            "  repository: zalando/postgres-operator\n"
+            f"  tag: 'v2.0.3@sha256:{'a' * 64}'\n"
+            "configGeneral:\n"
+            f"  docker_image: ghcr.io/zalando/spilo-18:4.0@sha256:{'b' * 64}\n"
+        ),
+    )
+    out7 = tmp_path / "out7"
+    with pytest.raises(ImagePolicyError, match="zalando/postgres-operator"):
+        image_policy.approve(
+            version="0.2.0",
+            out=out7,
+            platform_values=[op_values7],
+            root=env7.repo,
+            runner=env7,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out7.exists()
+
+
+def test_approve_retries_transport_errors_but_never_retries_verification_failure(
+    tmp_path: Path,
+) -> None:
+    # 3 transient transport failures succeed on the 4th attempt.
+    env, op_values = build_approve_fixture(tmp_path / "t1")
+    env.transient_failures["gh_attest"] = 3
+    out = tmp_path / "out1"
+    image_policy.approve(
+        version="0.2.0",
+        out=out,
+        platform_values=[op_values],
+        root=env.repo,
+        runner=env,
+        sleep=lambda _: None,
+        progress=lambda _: None,
+    )
+    assert (out / "image-policy.values.yaml").is_file()
+
+    # 4 transient transport failures (evidence can't be fetched) -> refusal, nothing written.
+    env2, op_values2 = build_approve_fixture(tmp_path / "t2")
+    env2.transient_failures["gh_attest"] = 4
+    out2 = tmp_path / "out2"
+    with pytest.raises(ImagePolicyError, match="502 Bad Gateway"):
+        image_policy.approve(
+            version="0.2.0",
+            out=out2,
+            platform_values=[op_values2],
+            root=env2.repo,
+            runner=env2,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out2.exists()
+
+    # Non-transport verification failure is NEVER retried.
+    env3, op_values3 = build_approve_fixture(tmp_path / "t3")
+    env3.fail_attest[("unified-api", APPROVE_SCAN)] = (1, "no attestations found")
+    out3 = tmp_path / "out3"
+    with pytest.raises(ImagePolicyError, match="no attestations found"):
+        image_policy.approve(
+            version="0.2.0",
+            out=out3,
+            platform_values=[op_values3],
+            root=env3.repo,
+            runner=env3,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out3.exists()
+    scan_calls = [
+        c
+        for c in env3.calls
+        if c[:3] == ["gh", "attestation", "verify"]
+        and "unified-api@" in c[3]
+        and APPROVE_SCAN in c
+    ]
+    assert len(scan_calls) == 1
+
+
+def test_approve_checks_logins_and_non_empty_out_before_verification(
+    tmp_path: Path,
+) -> None:
+    env, op_values = build_approve_fixture(tmp_path)
+    # Non-empty output directory is refused before any command runs.
+    non_empty = tmp_path / "existing"
+    non_empty.mkdir()
+    (non_empty / "keep.txt").write_text("hi")
+    with pytest.raises(ImagePolicyError, match="not empty"):
+        image_policy.approve(
+            version="0.2.0",
+            out=non_empty,
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert env.calls == []
+
+    # Regular file, live symlink, and dangling symlink are all refused up front.
+    regular_file = tmp_path / "plain.txt"
+    regular_file.write_text("x", encoding="utf-8")
+    with pytest.raises(ImagePolicyError, match="not a directory"):
+        image_policy.approve(
+            version="0.2.0",
+            out=regular_file,
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    empty_target = tmp_path / "empty_target"
+    empty_target.mkdir()
+    live_link = tmp_path / "live_link"
+    live_link.symlink_to(empty_target)
+    with pytest.raises(ImagePolicyError, match="symlink"):
+        image_policy.approve(
+            version="0.2.0",
+            out=live_link,
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    dangling_link = tmp_path / "dangling_link"
+    dangling_link.symlink_to(tmp_path / "does_not_exist")
+    with pytest.raises(ImagePolicyError, match="symlink"):
+        image_policy.approve(
+            version="0.2.0",
+            out=dangling_link,
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    for bad_out in (Path("."), tmp_path / "a" / "b" / ".."):
+        with pytest.raises(ImagePolicyError, match="valid output directory"):
+            image_policy.approve(
+                version="0.2.0",
+                out=bad_out,
+                platform_values=[op_values],
+                root=env.repo,
+                runner=env,
+                sleep=lambda _: None,
+                progress=lambda _: None,
+            )
+    assert env.calls == []
+
+    # gh not logged in -> refused before crane or verification.
+    env.gh_logged_in = False
+    with pytest.raises(ImagePolicyError, match="gh auth login"):
+        image_policy.approve(
+            version="0.2.0",
+            out=tmp_path / "out_gh",
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert len(env.calls) == 1
+
+    # crane not logged in -> refused, never leaks credentials.
+    env.gh_logged_in = True
+    env.crane_logged_in = False
+    with pytest.raises(ImagePolicyError, match="crane auth login") as exc_info:
+        image_policy.approve(
+            version="0.2.0",
+            out=tmp_path / "out_crane",
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert env.crane_secret not in str(exc_info.value)
+
+
+def test_approve_with_context_warns_on_report_mode_and_overdue_emergency(
+    tmp_path: Path,
+) -> None:
+    env, op_values = build_approve_fixture(tmp_path)
+    overdue = [
+        {
+            "image": POSTGRES,
+            "reason": "hotfix",
+            "added": "2026-01-01",
+            "review_by": "2026-06-01",
+        }
+    ]
+    pair = make_pair(actions=("Warn", "Audit"))
+    pair["policy"]["metadata"]["annotations"] = {
+        "agent-director.io/image-list-revision": REVISION,
+        "agent-director.io/image-policy-mode": "report",
+        "agent-director.io/image-policy-reason": "incident",
+        "agent-director.io/image-policy-allows-tags": "true",
+        "agent-director.io/image-policy-includes-test-images": "false",
+        "agent-director.io/image-policy-emergency-images": json.dumps(overdue),
+        "agent-director.io/image-policy-namespaces": json.dumps(
+            sorted(NAMESPACES), separators=(",", ":")
+        ),
+        "agent-director.io/image-policy-previous-images": "2",
+    }
+    w = world(pair=pair)
+    w.hooks.append(
+        lambda call: (
+            done(stdout='{"items": []}')
+            if call.arguments[:2] in (["get", "pods"], ["get", "events"])
+            else None
+        )
+    )
+    env.cluster_world = w
+    notes: list[str] = []
+    out = tmp_path / "out"
+    image_policy.approve(
+        version="0.2.0",
+        out=out,
+        cluster=Cluster(CONTEXT, runner=env),
+        platform_values=[op_values],
+        root=env.repo,
+        runner=env,
+        sleep=lambda _: None,
+        today=lambda: date(2026, 12, 30),
+        progress=notes.append,
+    )
+    assert any(
+        line.startswith("WARNING: live image policy is NOT ENFORCING (status exit 3):")
+        for line in notes
+    )
+    assert any(
+        line
+        == "WARNING: live image policy has kind-only switches enabled (status exit 4)"
+        for line in notes
+    )
+    assert any(
+        line.startswith("WARNING: PROBLEM: OVERDUE") and "2026-06-01" in line
+        for line in notes
+    )
+    assert any(
+        line.startswith("WARNING: unfinished deploy: 2 images of earlier versions")
+        for line in notes
+    )
+    assert (out / "image-policy.values.yaml").is_file()
+
+    # Clean enforcing cluster produces zero WARNING lines.
+    clean_pair = make_pair(actions=("Deny", "Audit"))
+    clean_pair["policy"]["metadata"]["annotations"] = {
+        "agent-director.io/image-list-revision": REVISION,
+        "agent-director.io/image-policy-mode": "enforce",
+        "agent-director.io/image-policy-reason": "",
+        "agent-director.io/image-policy-allows-tags": "false",
+        "agent-director.io/image-policy-includes-test-images": "false",
+        "agent-director.io/image-policy-emergency-images": "[]",
+        "agent-director.io/image-policy-namespaces": json.dumps(
+            sorted(NAMESPACES), separators=(",", ":")
+        ),
+        "agent-director.io/image-policy-previous-images": "0",
+    }
+    clean_world = world(pair=clean_pair)
+    clean_world.hooks.append(
+        lambda call: (
+            done(stdout='{"items": []}')
+            if call.arguments[:2] in (["get", "pods"], ["get", "events"])
+            else None
+        )
+    )
+    clean_notes: list[str] = []
+    image_policy.warn_cluster_status(
+        Cluster(CONTEXT, runner=clean_world),
+        RELEASE,
+        today=date(2026, 12, 30),
+        progress=clean_notes.append,
+    )
+    assert clean_notes == []
+
+    # Unreachable cluster during `approve --context` fails closed and writes nothing.
+    failing_world = world()
+    failing_world.hooks.append(lambda call: done(1, stderr="connection refused"))
+    env.cluster_world = failing_world
+    fail_out = tmp_path / "fail_cluster_out"
+    with pytest.raises(ImagePolicyError, match="connection refused"):
+        image_policy.approve(
+            version="0.2.0",
+            out=fail_out,
+            cluster=Cluster(CONTEXT, runner=env),
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            today=lambda: date(2026, 12, 30),
+            progress=lambda _: None,
+        )
+    assert not fail_out.exists()
+
+
+def test_approve_cli_rejects_invalid_combinations_and_off_main_commit(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # --kubeconfig with --no-cluster is refused.
+    res = go(
+        capsys,
+        world(),
+        "approve",
+        "--version",
+        "0.2.0",
+        "--no-cluster",
+        "--kubeconfig",
+        "/tmp/kc",
+        "--out",
+        str(tmp_path / "out1"),
+    )
+    assert res.code == 1
+    assert "--kubeconfig" in res.err
+
+    # Invalid release/namespace/version/missing values file via CLI are refused.
+    for bad_args, expected in (
+        (
+            ["--version", "not-semver", "--no-cluster", "--out", str(tmp_path / "b1")],
+            "version",
+        ),
+        (
+            [
+                "--version",
+                "0.2.0",
+                "--platform-release=-bad",
+                "--no-cluster",
+                "--out",
+                str(tmp_path / "b2"),
+            ],
+            "helm release name",
+        ),
+        (
+            [
+                "--version",
+                "0.2.0",
+                "--substrate-release=-bad",
+                "--no-cluster",
+                "--out",
+                str(tmp_path / "b3"),
+            ],
+            "helm release name",
+        ),
+        (
+            [
+                "--version",
+                "0.2.0",
+                "--platform-namespace",
+                "BAD_NS",
+                "--no-cluster",
+                "--out",
+                str(tmp_path / "b4"),
+            ],
+            "namespace",
+        ),
+        (
+            [
+                "--version",
+                "0.2.0",
+                "--operator-namespace",
+                "BAD_NS",
+                "--no-cluster",
+                "--out",
+                str(tmp_path / "b5"),
+            ],
+            "namespace",
+        ),
+        (
+            [
+                "--version",
+                "0.2.0",
+                "--no-cluster",
+                "--platform-values",
+                str(tmp_path / "missing.yaml"),
+                "--out",
+                str(tmp_path / "b6"),
+            ],
+            "does not exist",
+        ),
+    ):
+        bad = go(capsys, world(), "approve", *bad_args)
+        assert bad.code == 1
+        assert expected in bad.err.lower()
+
+    # Happy-path CLI invocation including --substrate-values.
+    env, op_values = build_approve_fixture(tmp_path / "cli")
+    sub_values = tmp_path / "op-substrate.yaml"
+    sub_values.write_text("extraKey: true\n", encoding="utf-8")
+    monkeypatch.setattr(image_policy, "ROOT", env.repo)
+    cli_out = tmp_path / "cli_out"
+    code = image_policy.main(
+        [
+            "approve",
+            "--version",
+            "0.2.0",
+            "--no-cluster",
+            "--platform-values",
+            str(op_values),
+            "--substrate-values",
+            str(sub_values),
+            "--out",
+            str(cli_out),
+        ],
+        runner=env,
+        sleep=lambda _: None,
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "approved release 0.2.0" in captured.out
+    assert (cli_out / "image-policy.values.yaml").is_file()
+
+    # --also equal to --version is refused.
+    with pytest.raises(ImagePolicyError, match="different version"):
+        image_policy.approve(
+            version="0.2.0",
+            also="0.2.0",
+            out=tmp_path / "out2",
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+
+    # Tag commit not on canonical main's first-parent history is refused.
+    env.tags["0.2.0"] = "9" * 40
+    out3 = tmp_path / "out3"
+    with pytest.raises(ImagePolicyError, match="canonical main"):
+        image_policy.approve(
+            version="0.2.0",
+            out=out3,
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out3.exists()
+
+
+def test_approve_atomic_publish_and_race_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src_charts = tmp_path / "src_charts"
+    src_charts.mkdir()
+    (src_charts / "marker.txt").write_text("ok", encoding="utf-8")
+    p_file = tmp_path / "p.yaml"
+    pl_file = tmp_path / "pl.yaml"
+    s_file = tmp_path / "s.yaml"
+    for f in (p_file, pl_file, s_file):
+        f.write_text("{}\n", encoding="utf-8")
+
+    # 1. Existing empty directory is atomically populated.
+    empty_out = tmp_path / "empty_out"
+    empty_out.mkdir()
+    image_policy._publish_output_bundle(
+        empty_out,
+        charts_dir=src_charts,
+        policy_values_file=p_file,
+        platform_values_file=pl_file,
+        substrate_values_file=s_file,
+    )
+    assert (empty_out / "charts" / "marker.txt").read_text() == "ok"
+    assert (empty_out / "image-policy.values.yaml").is_file()
+    assert (empty_out.stat().st_mode & 0o777) == 0o755
+
+    # 2. Mid-publish failure cleans up staging dir and leaves --out untouched.
+    interrupted_out = tmp_path / "interrupted_out"
+
+    def fail_copyfile(_src: Any, _dst: Any, *, follow_symlinks: bool = True) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(shutil, "copyfile", fail_copyfile)
+    with pytest.raises(OSError, match="disk full"):
+        image_policy._publish_output_bundle(
+            interrupted_out,
+            charts_dir=src_charts,
+            policy_values_file=p_file,
+            platform_values_file=pl_file,
+            substrate_values_file=s_file,
+        )
+    assert not interrupted_out.exists()
+    assert not list(tmp_path.glob(".interrupted_out.tmp-*"))
+    monkeypatch.undo()
+
+    # 3. Concurrent race: another run already populated --out -> fails closed, winner intact.
+    raced_out = tmp_path / "raced_out"
+    raced_out.mkdir()
+    (raced_out / "winner.txt").write_text("winner", encoding="utf-8")
+    with pytest.raises(ImagePolicyError, match="cannot publish output directory"):
+        image_policy._publish_output_bundle(
+            raced_out,
+            charts_dir=src_charts,
+            policy_values_file=p_file,
+            platform_values_file=pl_file,
+            substrate_values_file=s_file,
+        )
+    assert (raced_out / "winner.txt").read_text() == "winner"
+    assert not (raced_out / "charts").exists()
+    assert not list(tmp_path.glob(".raced_out.tmp-*"))
+
+
+def test_approve_render_chart_never_leaks_stdout_secrets(tmp_path: Path) -> None:
+    secret = "super-secret-k8s-credential-value"
+
+    def failing_helm(
+        argv: Sequence[str], *, stdin: str | None, timeout: float
+    ) -> Answer:
+        return Answer(list(argv), 1, f"kind: Secret\ndata: {secret}\n", "")
+
+    with pytest.raises(ImagePolicyError, match="no output") as exc_info:
+        image_policy.render_chart(tmp_path, "platform", "platform", [], failing_helm)
+    assert secret not in str(exc_info.value)
+
+
+def test_approve_verify_rendered_policy_refuses_weak_or_drifted_policy() -> None:
+    expected = set(IMAGES)
+
+    # Non-enforcing policy refused.
+    pair_report = make_pair(actions=("Warn", "Audit"))
+    with pytest.raises(ImagePolicyError, match="not enforcing"):
+        image_policy._verify_rendered_policy(
+            pair_report["policy"],
+            pair_report["binding"],
+            RELEASE,
+            expected_approved=expected,
+            expected_namespaces=NAMESPACES,
+            all_workload_images=expected,
+        )
+
+    # Kind-only annotations enabled or missing refused.
+    bad_annotations: tuple[dict[str, str], ...] = (
+        {
+            "agent-director.io/image-policy-allows-tags": "true",
+            "agent-director.io/image-policy-includes-test-images": "false",
+        },
+        {
+            "agent-director.io/image-policy-allows-tags": "false",
+            "agent-director.io/image-policy-includes-test-images": "true",
+        },
+        {},
+    )
+    for annotations in bad_annotations:
+        pair_tags = make_pair()
+        pair_tags["policy"]["metadata"]["annotations"] = annotations
+        with pytest.raises(ImagePolicyError, match="kind-only switches"):
+            image_policy._verify_rendered_policy(
+                pair_tags["policy"],
+                pair_tags["binding"],
+                RELEASE,
+                expected_approved=expected,
+                expected_namespaces=NAMESPACES,
+                all_workload_images=expected,
+            )
+
+    # Non-digest tag reference in approved list refused.
+    pair_tag_ref = make_pair(images_=[*IMAGES, "ghcr.io/agent-director/api:latest"])
+    pair_tag_ref["policy"]["metadata"]["annotations"] = {
+        "agent-director.io/image-policy-allows-tags": "false",
+        "agent-director.io/image-policy-includes-test-images": "false",
+    }
+    with pytest.raises(ImagePolicyError, match="non-digest"):
+        image_policy._verify_rendered_policy(
+            pair_tag_ref["policy"],
+            pair_tag_ref["binding"],
+            RELEASE,
+            expected_approved=expected,
+            expected_namespaces=NAMESPACES,
+            all_workload_images=expected,
+        )
+
+    # Extra unverified digest in rendered policy refused.
+    pair_extra = make_pair()
+    pair_extra["policy"]["metadata"]["annotations"] = {
+        "agent-director.io/image-policy-allows-tags": "false",
+        "agent-director.io/image-policy-includes-test-images": "false",
+    }
+    with pytest.raises(ImagePolicyError, match="unverified images"):
+        image_policy._verify_rendered_policy(
+            pair_extra["policy"],
+            pair_extra["binding"],
+            RELEASE,
+            expected_approved={IMAGES[0]},
+            expected_namespaces=NAMESPACES,
+            all_workload_images={IMAGES[0]},
+        )
+
+    # Omitted verified image in rendered policy refused.
+    missing_verified = f"ghcr.io/agent-director/extra@sha256:{'e' * 64}"
+    with pytest.raises(ImagePolicyError, match="omitted verified images"):
+        image_policy._verify_rendered_policy(
+            pair_extra["policy"],
+            pair_extra["binding"],
+            RELEASE,
+            expected_approved=expected | {missing_verified},
+            expected_namespaces=NAMESPACES,
+            all_workload_images=expected,
+        )
+
+    # Omitted or unexpected namespace in rendered binding refused.
+    with pytest.raises(ImagePolicyError, match="omitted covered namespaces"):
+        image_policy._verify_rendered_policy(
+            pair_extra["policy"],
+            pair_extra["binding"],
+            RELEASE,
+            expected_approved=expected,
+            expected_namespaces=[*NAMESPACES, "extra-ns"],
+            all_workload_images=expected,
+        )
+    with pytest.raises(ImagePolicyError, match="unexpected namespaces"):
+        image_policy._verify_rendered_policy(
+            pair_extra["policy"],
+            pair_extra["binding"],
+            RELEASE,
+            expected_approved=expected,
+            expected_namespaces=NAMESPACES[:-1],
+            all_workload_images=expected,
+        )
+
+
+def test_approve_operator_values_images_and_helper_edge_cases(tmp_path: Path) -> None:
+    # Missing postgres-operator-values.yaml fails closed.
+    with pytest.raises(ImagePolicyError, match="missing"):
+        image_policy.operator_values_images(tmp_path)
+
+    # Valid postgres-operator-values.yaml extracts both operator and Spilo images.
+    op_file = tmp_path / "postgres-operator-values.yaml"
+    op_file.write_text(
+        "image:\n"
+        "  registry: ghcr.io\n"
+        "  repository: zalando/postgres-operator\n"
+        f"  tag: 'v2.0.3@sha256:{'a' * 64}'\n"
+        "configGeneral:\n"
+        f"  docker_image: ghcr.io/zalando/spilo-18:4.0@sha256:{'b' * 64}\n",
+        encoding="utf-8",
+    )
+    assert image_policy.operator_values_images(tmp_path) == {
+        f"ghcr.io/zalando/postgres-operator@sha256:{'a' * 64}",
+        f"ghcr.io/zalando/spilo-18@sha256:{'b' * 64}",
+    }
+
+    # Invalid YAML, non-mapping root, and partial/malformed fields fail closed.
+    op_file.write_text("image: [unclosed\n", encoding="utf-8")
+    with pytest.raises(ImagePolicyError, match="not valid YAML"):
+        image_policy.operator_values_images(tmp_path)
+    op_file.write_text("- not-a-mapping\n", encoding="utf-8")
+    with pytest.raises(ImagePolicyError, match="not a YAML mapping"):
+        image_policy.operator_values_images(tmp_path)
+    op_file.write_text("configGeneral:\n  docker_image: x\n", encoding="utf-8")
+    with pytest.raises(ImagePolicyError, match="missing an image mapping"):
+        image_policy.operator_values_images(tmp_path)
+    op_file.write_text(
+        "image:\n  registry: ghcr.io\n  repository: zalando/op\n  tag: 2.0\n"
+        "configGeneral:\n  docker_image: x\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ImagePolicyError, match="non-empty string"):
+        image_policy.operator_values_images(tmp_path)
+    op_file.write_text(
+        "image:\n  registry: ghcr.io\n  repository: zalando/op\n"
+        f"  tag: 'v2.0.3@sha256:{'a' * 64}'\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ImagePolicyError, match="missing a configGeneral mapping"):
+        image_policy.operator_values_images(tmp_path)
+    op_file.write_text(
+        "image:\n  registry: ghcr.io\n  repository: zalando/op\n"
+        f"  tag: 'v2.0.3@sha256:{'a' * 64}'\n"
+        "configGeneral:\n  docker_image: ''\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ImagePolicyError, match="docker_image"):
+        image_policy.operator_values_images(tmp_path)
+
+    # first_party_overrides invalid YAML / non-mapping.
+    bad_vals = tmp_path / "values.yaml"
+    bad_vals.write_text("a: [unclosed\n", encoding="utf-8")
+    with pytest.raises(ImagePolicyError, match="not valid YAML"):
+        image_policy.first_party_overrides(bad_vals, "1.0.0", {})
+    bad_vals.write_text("- list\n", encoding="utf-8")
+    with pytest.raises(ImagePolicyError, match="not a YAML mapping"):
+        image_policy.first_party_overrides(bad_vals, "1.0.0", {})
+
+    # format_date_range empty, single, distinct, mixed fractional precision, and mixed UTC offsets.
+    assert image_policy.format_date_range([]) == "none"
+    assert image_policy.format_date_range(["2026-12-29"]) == "2026-12-29"
+    assert (
+        image_policy.format_date_range(["2026-12-30", "2026-12-28"])
+        == "2026-12-28 .. 2026-12-30"
+    )
+    assert (
+        image_policy.format_date_range(
+            ["2026-12-29T10:00:00.500Z", "2026-12-29T10:00:00Z"]
+        )
+        == "2026-12-29T10:00:00Z .. 2026-12-29T10:00:00.500Z"
+    )
+    assert (
+        image_policy.format_date_range(
+            ["2026-12-29T10:30:00Z", "2026-12-29T12:00:00+02:00"]
+        )
+        == "2026-12-29T12:00:00+02:00 .. 2026-12-29T10:30:00Z"
+    )
+    assert (
+        image_policy.format_date_range(
+            ["2026-12-29T10:00:00.000000001Z", "2026-12-29T10:00:00Z"]
+        )
+        == "2026-12-29T10:00:00Z .. 2026-12-29T10:00:00.000000001Z"
+    )
+    assert (
+        image_policy.format_date_range(
+            ["2026-12-29 10:00:00.000000001z", "2026-12-29T10:00:00Z"]
+        )
+        == "2026-12-29T10:00:00Z .. 2026-12-29 10:00:00.000000001z"
+    )
+
+
+def test_approve_also_values_override_handles_schema_incompatible_upgrade(
+    tmp_path: Path,
+) -> None:
+    env, op_v1 = build_approve_fixture(tmp_path)
+    # Add a strict schema to 0.1.0 that rejects `newKey` required by 0.2.0.
+    approve_git(env.repo, "checkout", "v0.1.0")
+    (env.repo / "charts" / "platform" / "values.schema.json").write_text(
+        json.dumps(
+            {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "requiredRecipient": {"type": "string"},
+                    "unifiedApi": {"type": "object"},
+                    "db": {"type": "object"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    approve_git(env.repo, "add", "charts/platform/values.schema.json")
+    approve_git(env.repo, "commit", "-m", "test: strict v0.1.0 schema")
+    c1 = approve_git(env.repo, "rev-parse", "HEAD")
+    approve_git(env.repo, "tag", "-f", "v0.1.0", c1)
+
+    write_release_tree(
+        env.repo,
+        version="0.2.0",
+        third_party=THIRD_PARTY_V2,
+        include_policy_chart=True,
+        extra_namespace="extra-v2",
+    )
+    (env.repo / "charts" / "platform" / "values.schema.json").unlink()
+    pod_tpl = env.repo / "charts" / "platform" / "templates" / "pod.yaml"
+    pod_tpl.write_text(
+        '{{- if not .Values.newKey -}}{{- fail "newKey is required" -}}{{- end -}}\n'
+        + pod_tpl.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    approve_git(env.repo, "add", "-A")
+    approve_git(env.repo, "commit", "-m", "chore(release): 0.2.0 with newKey")
+    c2 = approve_git(env.repo, "rev-parse", "HEAD")
+    approve_git(env.repo, "tag", "-f", "v0.2.0", c2)
+    approve_git(env.repo, "update-ref", "refs/remotes/upstream/main", c2)
+    env.commits = {"0.1.0": c1, "0.2.0": c2}
+    env.tags = {"0.1.0": c1, "0.2.0": c2}
+
+    op_v2 = tmp_path / "op-platform-v2.yaml"
+    op_v2.write_text(
+        "requiredRecipient: age1testrecipient\nnewKey: enabled\n", encoding="utf-8"
+    )
+
+    # Without --also-platform-values, 0.1.0's schema rejects 0.2.0's newKey.
+    with pytest.raises(ImagePolicyError, match="helm template platform failed"):
+        image_policy.approve(
+            version="0.2.0",
+            also="0.1.0",
+            out=tmp_path / "out_fail",
+            platform_values=[op_v2],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+
+    # Passing --also-platform-values or --also-substrate-values without --also is refused.
+    sub_v1 = tmp_path / "op-substrate-v1.yaml"
+    sub_v1.write_text("extra: true\n", encoding="utf-8")
+    with pytest.raises(ImagePolicyError, match="require --also"):
+        image_policy.approve(
+            version="0.2.0",
+            out=tmp_path / "out_no_also",
+            platform_values=[op_v2],
+            also_platform_values=[op_v1],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    with pytest.raises(ImagePolicyError, match="require --also"):
+        image_policy.approve(
+            version="0.2.0",
+            out=tmp_path / "out_no_also_sub",
+            platform_values=[op_v2],
+            also_substrate_values=[sub_v1],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+
+    # With --also-platform-values and --also-substrate-values, both releases render cleanly
+    # and each substrate render receives its own values file.
+    sub_v2 = tmp_path / "op-substrate-v2.yaml"
+    sub_v2.write_text("extraV2: true\n", encoding="utf-8")
+    env.calls.clear()
+    out_ok = tmp_path / "out_ok"
+    image_policy.approve(
+        version="0.2.0",
+        also="0.1.0",
+        out=out_ok,
+        platform_values=[op_v2],
+        substrate_values=[sub_v2],
+        also_platform_values=[op_v1],
+        also_substrate_values=[sub_v1],
+        root=env.repo,
+        runner=env,
+        sleep=lambda _: None,
+        progress=lambda _: None,
+    )
+    assert (out_ok / "image-policy.values.yaml").is_file()
+    substrate_helm_calls = [
+        call
+        for call in env.calls
+        if call[:3] == ["helm", "template", "agent-substrate"]
+    ]
+    assert len(substrate_helm_calls) == 2
+    assert str(sub_v2) in substrate_helm_calls[0]
+    assert str(sub_v1) not in substrate_helm_calls[0]
+    assert str(sub_v1) in substrate_helm_calls[1]
+    assert str(sub_v2) not in substrate_helm_calls[1]
+
+
+def test_approve_refuses_target_image_only_in_also_and_dropped_live_namespace(
+    tmp_path: Path,
+) -> None:
+    env, op_values = build_approve_fixture(tmp_path)
+
+    # 1. Target values pin a third-party digest present only in --also (0.1.0), not in 0.2.0.
+    stale_override = tmp_path / "stale-override.yaml"
+    stale_override.write_text(
+        "requiredRecipient: age1testrecipient\n"
+        f"db:\n  image:\n    repository: {THIRD_PARTY_V1[0]}\n"
+        f"    tag: '{THIRD_PARTY_V1[1]}@{THIRD_PARTY_V1[2]}'\n",
+        encoding="utf-8",
+    )
+    out_stale = tmp_path / "out_stale"
+    with pytest.raises(ImagePolicyError, match="not approved by release 0.2.0"):
+        image_policy.approve(
+            version="0.2.0",
+            also="0.1.0",
+            out=out_stale,
+            platform_values=[stale_override],
+            also_platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out_stale.exists()
+
+    # 2. With --context, dropping a namespace still present on the live cluster is refused.
+    pair_old_ns = make_pair(
+        namespaces=[*NAMESPACES, "legacy-workloads"],
+        actions=("Deny", "Audit"),
+    )
+    pair_old_ns["policy"]["metadata"]["annotations"] = {
+        "agent-director.io/image-list-revision": REVISION,
+        "agent-director.io/image-policy-mode": "enforce",
+        "agent-director.io/image-policy-reason": "",
+        "agent-director.io/image-policy-allows-tags": "false",
+        "agent-director.io/image-policy-includes-test-images": "false",
+        "agent-director.io/image-policy-emergency-images": "[]",
+        "agent-director.io/image-policy-namespaces": json.dumps(
+            sorted([*NAMESPACES, "legacy-workloads"]), separators=(",", ":")
+        ),
+        "agent-director.io/image-policy-previous-images": "0",
+    }
+    w_kept = world(pair=pair_old_ns)
+    w_kept.hooks.append(
+        lambda call: (
+            done(stdout='{"items": []}')
+            if call.arguments[:2] in (["get", "pods"], ["get", "events"])
+            else (
+                done(stdout="namespace/legacy-workloads\n")
+                if call.arguments[:3] == ["get", "namespace", "legacy-workloads"]
+                else None
+            )
+        )
+    )
+    env.cluster_world = w_kept
+    out_drop = tmp_path / "out_drop"
+    with pytest.raises(
+        image_policy.PolicyMismatch,
+        match="the live binding covers namespace legacy-workloads",
+    ):
+        image_policy.approve(
+            version="0.2.0",
+            out=out_drop,
+            cluster=Cluster(CONTEXT, runner=env),
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            today=lambda: date(2026, 12, 30),
+            progress=lambda _: None,
+        )
+    assert not out_drop.exists()
+
+    # Once legacy-workloads is deleted from the cluster, final approval succeeds.
+    w_gone = world(pair=pair_old_ns)
+    w_gone.hooks.append(
+        lambda call: (
+            done(stdout='{"items": []}')
+            if call.arguments[:2] in (["get", "pods"], ["get", "events"])
+            else (
+                done(stdout="")
+                if call.arguments[:3] == ["get", "namespace", "legacy-workloads"]
+                else None
+            )
+        )
+    )
+    env.cluster_world = w_gone
+    image_policy.approve(
+        version="0.2.0",
+        out=out_drop,
+        cluster=Cluster(CONTEXT, runner=env),
+        platform_values=[op_values],
+        root=env.repo,
+        runner=env,
+        sleep=lambda _: None,
+        today=lambda: date(2026, 12, 30),
+        progress=lambda _: None,
+    )
+    assert (out_drop / "image-policy.values.yaml").is_file()
+
+
+def test_approve_retrying_runner_and_check_logins_error_branches() -> None:
+    # NON_RETRYABLE takes precedence over TRANSPORT_ERROR.
+    assert not image_policy.is_transport_error("HTTP 404 Not Found; connection timeout")
+    assert image_policy.is_transport_error("502 Bad Gateway")
+
+    # TimeoutExpired retries and succeeds on 3rd attempt.
+    attempts = 0
+
+    def timeout_then_ok(
+        argv: Sequence[str], *, stdin: str | None, timeout: float
+    ) -> Answer:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise subprocess.TimeoutExpired(list(argv), timeout)
+        return Answer(list(argv), 0, "ok", "")
+
+    retrying = image_policy.make_retrying_runner(timeout_then_ok, sleep=lambda _: None)
+    assert retrying(["gh", "api", "test"]).stdout == "ok"
+    assert attempts == 3
+
+    # TimeoutExpired exhausted after TRANSPORT_RETRIES + 1 attempts.
+    def always_timeout(
+        argv: Sequence[str], *, stdin: str | None, timeout: float
+    ) -> Answer:
+        raise subprocess.TimeoutExpired(list(argv), timeout)
+
+    with pytest.raises(ImagePolicyError, match="timed out after 4 attempts"):
+        image_policy.make_retrying_runner(always_timeout, sleep=lambda _: None)(
+            ["gh", "api", "test"]
+        )
+
+    # OSError fails immediately without retry.
+    os_calls = 0
+
+    def missing_bin(
+        argv: Sequence[str], *, stdin: str | None, timeout: float
+    ) -> Answer:
+        nonlocal os_calls
+        os_calls += 1
+        raise FileNotFoundError(2, "No such file or directory")
+
+    with pytest.raises(ImagePolicyError, match="could not run"):
+        image_policy.make_retrying_runner(missing_bin, sleep=lambda _: None)(
+            ["crane", "digest", "ref"]
+        )
+    assert os_calls == 1
+
+    # check_logins: IdentityToken auth succeeds; non-zero crane, invalid JSON (no secret leak),
+    # non-dict JSON, TimeoutExpired, and OSError all fail closed.
+    secret = "ghp_never_leak_this_token"
+    image_policy.check_logins(
+        lambda argv, *, stdin, timeout: (
+            Answer(list(argv), 0, "", "")
+            if argv[0] == "gh"
+            else Answer(list(argv), 0, '{"IdentityToken":"tok"}', "")
+        )
+    )
+    with pytest.raises(ImagePolicyError, match="crane auth login"):
+        image_policy.check_logins(
+            lambda argv, *, stdin, timeout: (
+                Answer(list(argv), 0, "", "")
+                if argv[0] == "gh"
+                else Answer(list(argv), 1, "", "err")
+            )
+        )
+    with pytest.raises(ImagePolicyError, match="invalid JSON") as exc_info:
+        image_policy.check_logins(
+            lambda argv, *, stdin, timeout: (
+                Answer(list(argv), 0, "", "")
+                if argv[0] == "gh"
+                else Answer(list(argv), 0, f"not-json {secret}", "")
+            )
+        )
+    assert secret not in str(exc_info.value)
+    with pytest.raises(ImagePolicyError, match="no credentials stored"):
+        image_policy.check_logins(
+            lambda argv, *, stdin, timeout: (
+                Answer(list(argv), 0, "", "")
+                if argv[0] == "gh"
+                else Answer(list(argv), 0, '["not-a-dict"]', "")
+            )
+        )
+    with pytest.raises(ImagePolicyError, match="gh auth status timed out"):
+        image_policy.check_logins(always_timeout)
+    with pytest.raises(ImagePolicyError, match="gh auth status could not run"):
+        image_policy.check_logins(missing_bin)

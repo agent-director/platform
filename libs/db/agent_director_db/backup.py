@@ -440,7 +440,8 @@ def _run_process(
             argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             **options,
         )
         try:
@@ -469,6 +470,11 @@ def _run_tool(
         raise BackupTimeoutError(
             f"{label} exceeded the {budget.seconds:g} second backup budget"
         ) from None
+
+
+first_line = _first_line
+parse_major = _major
+run_tool = _run_tool
 
 
 def scratch_limit(environ: Mapping[str, str], directory: Path) -> int:

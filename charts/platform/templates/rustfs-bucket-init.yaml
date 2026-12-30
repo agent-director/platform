@@ -45,11 +45,11 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       {{- if $migrator }}
-      # The mc image is distroless (no shell), so each provisioning step is one initContainer. The root key
-      # reaches mc only through MC_HOST_rfs. The writer key is in argv (mc admin user add takes the secret as
-      # an argument); it is a PutObject-only key, so that exposure is accepted.
+      # Each provisioning step runs rc directly without a shell, one initContainer per step. The root key
+      # reaches rc only through RC_HOST_rfs, and the writer secret reaches rc-user-add only through
+      # --secret-from-env, so neither secret appears in argv.
       initContainers:
-        {{- range $step := list (dict "name" "mc-user-add" "user" true) (dict "name" "mc-policy-create") (dict "name" "mc-policy-attach" "user" true) }}
+        {{- range $step := list (dict "name" "rc-user-add" "user" true) (dict "name" "rc-policy-create") (dict "name" "rc-policy-attach" "user" true) }}
         - name: {{ $step.name }}
           image: {{ $.Values.rustfs.bucketInit.adminImage | quote }}
           imagePullPolicy: {{ $.Values.rustfs.bucketInit.image.pullPolicy }}
@@ -65,9 +65,9 @@ spec:
             limits:
               cpu: 200m
               memory: 128Mi
-          {{- if eq $step.name "mc-user-add" }}
-          args: [admin, user, add, rfs, "$(WRITER_ACCESS_KEY)", "$(WRITER_SECRET_KEY)"]
-          {{- else if eq $step.name "mc-policy-create" }}
+          {{- if eq $step.name "rc-user-add" }}
+          args: [admin, user, add, rfs, "$(WRITER_ACCESS_KEY)", --secret-from-env, WRITER_SECRET_KEY]
+          {{- else if eq $step.name "rc-policy-create" }}
           args: [admin, policy, create, rfs, {{ $policyName }}, /etc/db-backup-policy/policy.json]
           {{- else }}
           args: [admin, policy, attach, rfs, {{ $policyName }}, --user, "$(WRITER_ACCESS_KEY)"]
@@ -83,7 +83,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "platform.resourceName" (dict "root" $ "component" "rustfs-auth") }}
                   key: secretKey
-            - name: MC_HOST_rfs
+            - name: RC_HOST_rfs
               value: {{ printf "https://$(RUSTFS_ROOT_USER):$(RUSTFS_ROOT_SECRET)@%s:%s" (include "platform.serviceDNS" (dict "root" $ "component" "rustfs")) (include "platform.port" (dict "root" $ "component" "rustfs")) | quote }}
             {{- if $step.user }}
             - name: WRITER_ACCESS_KEY
@@ -92,7 +92,7 @@ spec:
                   name: {{ include "platform.dbBackupWriterSecret" $ }}
                   key: accessKey
             {{- end }}
-            {{- if eq $step.name "mc-user-add" }}
+            {{- if eq $step.name "rc-user-add" }}
             - name: WRITER_SECRET_KEY
               valueFrom:
                 secretKeyRef:
@@ -103,8 +103,6 @@ spec:
               value: /etc/rustfs-ca/ca.crt
             - name: HOME
               value: /tmp
-            - name: MC_CONFIG_DIR
-              value: /tmp/.mc
           volumeMounts:
             - name: tmp
               mountPath: /tmp

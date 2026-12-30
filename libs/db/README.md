@@ -34,13 +34,14 @@
 | `agent_director_db/migrate.py` | The advisory-lock runner (`upgrade`), `SchemaAheadError` and the head helpers |
 | `agent_director_db/database_mark.py` | Reads and writes the mark that tells a restored database from the original (see "The mark of a database") |
 | `agent_director_db/runtime_grants.py` | The check of what each runtime role holds and of the triggers of every append-only and delete-guarded table, `RuntimeGrantsError`, `ProtectionTriggerError` and `repair_statements` |
-| `agent_director_db/locks.py` | `MIGRATION_LOCK_KEY`, `VIKUNJA_PROVISION_LOCK_KEY`, the exclusive, transaction-level and shared acquire helpers, and the retryable `LockTimeout`, `LockConflict` and `DatabaseUnavailable` |
+| `agent_director_db/locks.py` | `MIGRATION_LOCK_KEY`, `VIKUNJA_PROVISION_LOCK_KEY`, `RESTORE_CHECK_LOCK_KEY`, the exclusive, transaction-level and shared acquire helpers, and the retryable `LockTimeout`, `LockConflict` and `DatabaseUnavailable` |
 | `agent_director_db/termination.py` | Appends a line to the container's termination message (`/dev/termination-log`), and turns Ctrl-C, `SIGHUP`, `SIGQUIT` and `SIGTERM` into an exit that cleans up; importable without the `ops` extra |
 | `agent_director_db/first_run.py` | The first-run records restore behind `director-db first-run-restore` (see "First-run records restore") |
 | `agent_director_db/backup_types.py` | Dependency-free `BackupReceipt`, `BackupHook`, `LazyBackupHook`, `NoBackupConfigured` and the error classes of a backup |
 | `agent_director_db/backup.py` | `BackupConfig`, `PgDumpBackup`, `S3ObjectWriter`, `run_backup_selftest`, and the dump steps that `backup_set` shares, such as `check_server`, `dump_database` and `verify_archive` (needs the `ops` extra) |
 | `agent_director_db/backup_crypto.py` | Recipient validation, streaming age encryption and single-pass digests (needs the `ops` extra) |
 | `agent_director_db/backup_set.py` | `dump_set` and `seal_set` behind `director-db backup`, and the strict models of `facts.json`, `set.json` and `upload.json` (needs the `ops` extra; see "Backup sets") |
+| `agent_director_db/restore_load.py` | `load` (the shared archive filter and `pg_restore` wrapper) and `check_set` behind `director-db backup check` (needs the `ops` extra; see "Restore check") |
 | `agent_director_db/digests.py` | `snapshot_digests`: the row count and content hash of every table in one exported snapshot; `compare` |
 | `agent_director_db/yamlio/` | The definitions export and import (needs the `ops` extra; see "Definitions export and import") |
 | `agent_director_db/vikunja.py` | Pre-migration inspection, backup coordination, and service-account provisioning behind `director-db vikunja` (see "Vikunja database tooling") |
@@ -62,7 +63,7 @@ Connections are described only by libpq variables: `PGHOST` (a hostname or an ab
 | `director-db heads` | Print the revision heads; opens no database connection |
 | `director-db revision -m MSG [--autogenerate]` | Developer only: create `NNNN_<slug>` on a database at head and rewrite `SCHEMA_HEAD` |
 | `director-db export`, `pack`, `import`, `first-run-restore` | Move a catalogue or records between databases (see "Definitions export and import" and "First-run records restore") |
-| `director-db backup dump`, `backup seal` | Dump both databases with a digest of every table, and encrypt them as one set (see "Backup sets") |
+| `director-db backup dump`, `backup seal`, `backup check` | Dump both databases with a digest of every table, encrypt them as one set, and test-restore the plain dumps into the scratch database (see "Backup sets" and "Restore check") |
 | `director-db vikunja prepare --expected-head ID --expected-count N [--lock-timeout SECONDS] [--dump-timeout SECONDS]` | Inspect `public.migration` in the Vikunja database, refuse unmanaged or ahead schemas, and take an encrypted backup before pending migrations (see "Vikunja database tooling") |
 | `director-db vikunja provision --token-dir DIR [--lock-timeout SECONDS]` | Validate token files, check `public.users` and `public.api_tokens`, and reconcile the Vikunja owner and bot accounts and their token hashes in one transaction (see "Vikunja database tooling") |
 
@@ -417,7 +418,7 @@ The steps use the one-off pod of "Running commands in the cluster" (`<ns>` is th
 
    ```sh
    kubectl exec -i -n <ns> db-owner -- sh -c 'cat > /work/restore.dump && sha256sum /work/restore.dump' < restore.dump
-   kubectl exec -n <ns> db-owner -- sh -c "pg_restore -l -f /work/all.list /work/restore.dump && grep -v -E ' SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public| EXTENSION - | COMMENT - EXTENSION ' /work/all.list > /work/restore.list && pg_restore -L /work/restore.list --no-owner --exit-on-error -d platform /work/restore.dump && echo restored"
+   kubectl exec -n <ns> db-owner -- sh -c "pg_restore -l -f /work/all.list /work/restore.dump && grep -v -E '^[0-9]+;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+(SCHEMA - public( |$)|COMMENT - SCHEMA public( |$)|ACL - SCHEMA public( |$)|EXTENSION - |COMMENT - EXTENSION )' /work/all.list > /work/restore.list && pg_restore -L /work/restore.list --no-owner --exit-on-error -d platform /work/restore.dump && echo restored"
    ```
 
    `kubectl exec` can exit `0` when it has lost the connection, so go by what the commands print and not by the exit code. The first must print the `sha256(plain)` of the receipt line, or the dump was cut off. The second lists, filters and loads in one go, because `pg_restore` reports no error for what is missing in the list. If it does not print `restored`, do not scale up: start again at step 4. A migrator that runs on such a half-filled database usually refuses it for a missing revision, trigger or privilege. Do not repair those with `repair_statements`: rows, constraints and indexes can be missing as well, and the migrator does not check them. If nothing was restored yet, the migrator takes the empty database for a new installation, and the platform starts without your data. Delete the pod and the folder of step 2 when `restored` has appeared, and also when you stop here: both hold the plain dump, and the pod holds the login of the owner.
@@ -508,6 +509,26 @@ Other exit codes are those of "Migrations and the `director-db` CLI". An error t
 - Everything written after `taken_at` is lost. What was taken away or deleted after it comes back without a message: roles, memberships, revoked credentials, purged projects and runs.
 - The installation must run the release that `set.json` names, or a newer one, with the role names from the time of the set. A set from before the first `v*` release needs exactly the build that it names, because `0001_baseline` was edited in place until then.
 - After an interrupted load a database can be half filled, and `dump` does not notice that.
+
+### Restore check
+
+```sh
+director-db backup check --work DIR [--max-bytes BYTES] [--lock-timeout SECONDS] [--timeout SECONDS]
+```
+
+`director-db backup check` restores the plain dumps that `backup seal --keep-plain` left in `--work` into a dedicated scratch database (`restore_check`) one database after the other, compares every table and sequence against `facts.json` (`digests.compare`), empties the scratch database again, and deletes the plain files.
+
+| Setting | Meaning |
+|---|---|
+| `PG*` | Server, TLS settings, scratch database (`restore_check` or `restore_check_<suffix>`) and its non-superuser owner role (`restore_check` or `restore_check_<suffix>`). Any live database name, live role, superuser/privileged role, or database carrying an `agent-director v1` mark is refused before any DDL runs |
+| `--work DIR` | Private folder written by `backup dump` and kept by `backup seal --keep-plain`. Plain files are deleted on success, non-retryable error and signal interruption, and kept on retryable exit `75` failures |
+| `--max-bytes BYTES` | Default `2147483648` (2 GiB). Refuses a database or dump above this size so the scratch copy does not fill the shared database volume |
+| `--lock-timeout SECONDS` | Default `300`. How long to wait on the scratch database's session advisory lock (`RESTORE_CHECK_LOCK_KEY`); exits `75` on expiry |
+| `--timeout SECONDS` | Default `1200`. One time budget for restoring and hashing every database in the set; exits `1` on expiry |
+
+Before loading, the check revokes `PUBLIC` access on the scratch database (`REVOKE ALL ON DATABASE ... FROM PUBLIC`) and empties it with `DROP OWNED BY <scratch_role> CASCADE`, so leftovers from an earlier killed run do not disturb the next check. Each archive is loaded through `restore_load.load(..., privileges=False)` (`pg_restore --no-owner --no-privileges --exit-on-error` with the shared archive filter, never `--create`, `--clean` or `--role`), then hashed with `digests.snapshot_digests` and compared with `facts.json`. Size violations exit `1` before connecting to the scratch database (after deleting the plain files); differences and damaged or truncated archives exit `1` after emptying the scratch database and deleting the plain files. Retryable lock timeouts and transient database errors exit `75` and keep the plain files so the check can be retried.
+
+On success, the check records its result in the scratch database's comment (`COMMENT ON DATABASE <scratch> IS 'agent-director restore-check v1 status=ok checked_at=<UTC> taken_at=<UTC> databases=<names>'`, readable cluster-wide from `pg_shdescription` without connecting to `restore_check`) and appends the same summary line to `/dev/termination-log`.
 
 ## Identity schema
 

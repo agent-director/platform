@@ -50,6 +50,7 @@ RELEASE = "v0.1.0"
 COMMIT = "a" * 40
 OTHER_COMMIT = "b" * 40
 TAG_OBJ_SHA = "c" * 40
+PLATFORM_COMMIT = "d" * 40
 IMAGE_REPO = "ghcr.io/agent-director/toolkit-core-mcp"
 DIGEST = f"sha256:{'1' * 64}"
 OTHER_DIGEST = f"sha256:{'2' * 64}"
@@ -180,6 +181,10 @@ class FakeEnv:
         default_branch: str = "main",
         full_name: str | None = None,
         blob_overrides: Mapping[str, dict[str, Any]] | None = None,
+        platform_commit: str = PLATFORM_COMMIT,
+        platform_dirty: bool = False,
+        platform_git_error: bool = False,
+        platform_status_error: bool = False,
     ) -> None:
         self.repository = repository
         self.release = release
@@ -202,6 +207,10 @@ class FakeEnv:
         self.default_branch = default_branch
         self.full_name = repository if full_name is None else full_name
         self.blob_overrides = dict(blob_overrides or {})
+        self.platform_commit = platform_commit
+        self.platform_dirty = platform_dirty
+        self.platform_git_error = platform_git_error
+        self.platform_status_error = platform_status_error
 
         if verify_payload is not None:
             self.verify_payload = verify_payload
@@ -270,6 +279,26 @@ class FakeEnv:
     ) -> subprocess.CompletedProcess[str]:
         cmd = list(argv)
         self.calls.append((cmd, env))
+        if cmd[0] == "git":
+            if "rev-parse" in cmd:
+                if self.platform_git_error:
+                    return subprocess.CompletedProcess(
+                        cmd, 128, "", "fatal: not a git repository\n"
+                    )
+                return subprocess.CompletedProcess(
+                    cmd, 0, f"{toolkit_import.ROOT}\n{self.platform_commit}\n", ""
+                )
+            if "status" in cmd:
+                if self.platform_status_error:
+                    return subprocess.CompletedProcess(
+                        cmd, 128, "", "fatal: status failed\n"
+                    )
+                stdout = (
+                    " M libs/contracts/contracts/tools.py\n"
+                    if self.platform_dirty
+                    else ""
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout, "")
         if cmd[0] == "gh":
             assert cmd[1] == "api"
             return self._gh(cmd[2])
@@ -415,6 +444,7 @@ def test_check_release_writes_valid_lock_with_mode_0600(
     assert lock.source.release == RELEASE
     assert lock.source.commit == COMMIT
     assert lock.platform == "linux/amd64"
+    assert lock.platform_commit == PLATFORM_COMMIT
     assert len(lock.integrations) == 1
     assert lock.integrations[0].image.digest == DIGEST
     assert result.left_out == {"toolkit-core-mcp": {"read_file": ["icons"]}}
@@ -1065,6 +1095,7 @@ def test_cli_prints_escaped_summary_and_hidden_char_note(
     stdout, stderr = capsys.readouterr()
     assert stderr == ""
     assert "invisible or format characters" in stdout
+    assert f"platform_commit: {PLATFORM_COMMIT}" in stdout
     assert "sha256: " in stdout
 
 
@@ -1772,3 +1803,212 @@ def test_cli_error_escaping_oserror_run_tool_and_stop(
         _stop(signal.SIGTERM, None)
     assert exc.value.code == 128 + signal.SIGTERM
     assert set(ignored) == {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        pytest.param(
+            {"platform_dirty": True},
+            "uncommitted changes",
+            id="dirty-checkout",
+        ),
+        pytest.param(
+            {"platform_git_error": True},
+            "cannot determine platform commit",
+            id="git-rev-parse-error",
+        ),
+        pytest.param(
+            {"platform_commit": "not-a-commit-sha"},
+            "unexpected platform commit",
+            id="malformed-sha",
+        ),
+        pytest.param(
+            {"platform_status_error": True},
+            "cannot check platform checkout cleanliness",
+            id="git-status-error",
+        ),
+    ],
+)
+def test_platform_commit_refuses_dirty_or_unknown_checkout(
+    tmp_path: Path, kwargs: dict[str, Any], match: str
+) -> None:
+    fake = FakeEnv(**kwargs)
+    out = tmp_path / "lock.json"
+    with pytest.raises(ReleaseCheckError, match=match):
+        check_release(
+            REPO,
+            RELEASE,
+            out,
+            runner=fake,
+            discover_fn=_fake_discover(),
+            now_fn=lambda: NOW,
+            cache_root=tmp_path / "cache",
+        )
+    assert not out.exists()
+    assert not any(cmd[0] in ("gh", "crane", "docker") for cmd, _ in fake.calls)
+
+
+def test_resolve_platform_commit_against_real_git_repo(tmp_path: Path) -> None:
+    isolated_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+
+    def _git_runner(
+        argv: Sequence[str], env: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        merged = dict(env) if env else {}
+        merged.update(isolated_env)
+        return subprocess.run(
+            list(argv),
+            env=merged,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    non_git = tmp_path / "plain"
+    non_git.mkdir()
+    with pytest.raises(ReleaseCheckError, match="cannot determine platform commit"):
+        toolkit_import._resolve_platform_commit(_git_runner, repo_root=non_git)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert _git_runner(["git", "-C", str(repo), "init", "-q"]).returncode == 0
+    tracked = repo / "file.txt"
+    tracked.write_text("v1\n", encoding="utf-8")
+    assert _git_runner(["git", "-C", str(repo), "add", "file.txt"]).returncode == 0
+    assert (
+        _git_runner(
+            ["git", "-C", str(repo), "commit", "--no-gpg-sign", "-q", "-m", "init"]
+        ).returncode
+        == 0
+    )
+    expected = _git_runner(["git", "-C", str(repo), "rev-parse", "HEAD"]).stdout.strip()
+    assert (
+        toolkit_import._resolve_platform_commit(_git_runner, repo_root=repo) == expected
+    )
+
+    # Modified tracked file is refused.
+    tracked.write_text("v2\n", encoding="utf-8")
+    with pytest.raises(ReleaseCheckError, match="uncommitted changes"):
+        toolkit_import._resolve_platform_commit(_git_runner, repo_root=repo)
+    tracked.write_text("v1\n", encoding="utf-8")
+    assert (
+        toolkit_import._resolve_platform_commit(_git_runner, repo_root=repo) == expected
+    )
+
+    # Subdirectory of a git repo is refused.
+    sub = repo / "sub"
+    sub.mkdir()
+    with pytest.raises(ReleaseCheckError, match="not a git checkout root"):
+        toolkit_import._resolve_platform_commit(_git_runner, repo_root=sub)
+
+    # Untracked file is refused (even if user config disables untracked files).
+    (repo / "stray.py").write_text("x = 1\n", encoding="utf-8")
+    with pytest.raises(ReleaseCheckError, match="uncommitted changes"):
+        toolkit_import._resolve_platform_commit(_git_runner, repo_root=repo)
+
+    # Truncated rev-parse output (not 2 lines) is refused.
+    def _one_line_runner(
+        argv: Sequence[str], env: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(argv), 0, f"{repo}\n", "")
+
+    with pytest.raises(ReleaseCheckError, match="not a git checkout root"):
+        toolkit_import._resolve_platform_commit(_one_line_runner, repo_root=repo)
+
+
+def test_mixed_case_signer_workflow_prefix_normalized_to_canonical_repository(
+    tmp_path: Path,
+) -> None:
+    mixed_repo = "Agent-Director/Toolkit-Core"
+    mixed_workflow = f"{mixed_repo}/.github/workflows/CI.yml"
+    fake = FakeEnv(
+        repository=mixed_repo,
+        full_name=mixed_repo,
+        verify_payload={
+            "image": f"{IMAGE_REPO}@{DIGEST}",
+            "status": "verified",
+            "publisher": mixed_repo,
+            "source_ref": f"refs/tags/{RELEASE}",
+            "signer_workflow": mixed_workflow,
+            "source_commit": COMMIT,
+        },
+    )
+    out = tmp_path / "lock.json"
+    result = check_release(
+        mixed_repo,
+        RELEASE,
+        out,
+        runner=fake,
+        discover_fn=_fake_discover(),
+        now_fn=lambda: NOW,
+        cache_root=tmp_path / "cache",
+    )
+    assert result.lock.source.repository == "agent-director/toolkit-core"
+    assert (
+        result.lock.integrations[0].publisher.signer_workflow
+        == "agent-director/toolkit-core/.github/workflows/CI.yml"
+    )
+
+    # Non-ASCII Kelvin sign (\u212a -> k), uppercase .GITHUB/WORKFLOWS/, or invalid
+    # workflow filename raises ReleaseCheckError (never raw ValidationError).
+    for bad_workflow in (
+        "agent-director/tool\u212ait-core/.github/workflows/ci.yml",
+        f"{mixed_repo}/.GITHUB/WORKFLOWS/ci.yml",
+        f"{REPO}/.github/workflows/sub/ci.yml",
+    ):
+        bad_fake = FakeEnv(
+            repository=REPO,
+            verify_payload={
+                "image": f"{IMAGE_REPO}@{DIGEST}",
+                "status": "verified",
+                "publisher": REPO,
+                "source_ref": f"refs/tags/{RELEASE}",
+                "signer_workflow": bad_workflow,
+                "source_commit": COMMIT,
+            },
+        )
+        with pytest.raises(ReleaseCheckError, match="signer_workflow"):
+            check_release(
+                REPO,
+                RELEASE,
+                tmp_path / "bad.json",
+                runner=bad_fake,
+                discover_fn=_fake_discover(),
+                now_fn=lambda: NOW,
+                cache_root=tmp_path / "cache_bad",
+            )
+        assert bad_fake.docker_calls() == []
+
+    # Non-ASCII Kelvin sign in attested publisher is also refused.
+    bad_pub_fake = FakeEnv(
+        repository=REPO,
+        verify_payload={
+            "image": f"{IMAGE_REPO}@{DIGEST}",
+            "status": "verified",
+            "publisher": "agent-director/tool\u212ait-core",
+            "source_ref": f"refs/tags/{RELEASE}",
+            "signer_workflow": WORKFLOW,
+            "source_commit": COMMIT,
+        },
+    )
+    with pytest.raises(ReleaseCheckError, match="attested publisher"):
+        check_release(
+            REPO,
+            RELEASE,
+            tmp_path / "bad_pub.json",
+            runner=bad_pub_fake,
+            discover_fn=_fake_discover(),
+            now_fn=lambda: NOW,
+            cache_root=tmp_path / "cache_bad_pub",
+        )
+    assert bad_pub_fake.docker_calls() == []

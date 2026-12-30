@@ -7,9 +7,10 @@ an isolated container without network, checks tool version conformance against
 other releases when ``tools.json`` is present, and writes one ``ToolkitLock`` JSON
 file with mode ``0600``.
 
-Order of checks: resolved tag -> commit on default branch -> definitions valid ->
-stdio integrations with ``image`` only -> image digest -> publisher and scan ->
-container pull, volume check and tool discovery -> version conformance -> lock.
+Order of checks: clean platform checkout commit -> resolved tag -> commit on default
+branch -> definitions valid -> stdio integrations with ``image`` only -> image digest ->
+publisher and scan -> container pull, volume check and tool discovery -> version
+conformance -> lock.
 No container runs before the publisher and scan checks pass.
 """
 
@@ -36,9 +37,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, cast
 
+from pydantic import ValidationError
+
 from contracts.definitions import IntegrationDefinition, TransportKind
 from contracts.discover import DiscoveryError, Launch, list_tools
-from contracts.text import is_visible
+from contracts.text import has_visible_text
 from contracts.tool_list import conformance_problems
 from contracts.tools import (
     MAX_LIST_BYTES,
@@ -160,8 +163,73 @@ def escape_text(text: str) -> str:
     return "".join(parts).replace("##[", "\\x23\\x23[")
 
 
-def _has_visible_text(text: str) -> bool:
-    return any(is_visible(char) and not char.isspace() for char in text)
+_GIT_OVERRIDE_ENV_KEYS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    }
+)
+
+
+def _git_clean_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_OVERRIDE_ENV_KEYS}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
+def _resolve_platform_commit(runner: Runner, repo_root: Path = ROOT) -> str:
+    """Return HEAD of the clean platform checkout running this check."""
+    git_env = _git_clean_env()
+    rev = runner(
+        ["git", "-C", str(repo_root), "rev-parse", "--show-toplevel", "HEAD"], git_env
+    )
+    if rev.returncode != 0:
+        detail = rev.stderr.strip() or rev.stdout.strip() or f"exit {rev.returncode}"
+        raise ReleaseCheckError(
+            f"cannot determine platform commit from {repo_root}: {detail}"
+        )
+    lines = rev.stdout.splitlines()
+    if len(lines) != 2 or Path(lines[0]).resolve() != repo_root.resolve():
+        raise ReleaseCheckError(
+            f"cannot determine platform commit from {repo_root}: not a git checkout root"
+        )
+    commit = lines[1].strip()
+    if not COMMIT_SHA.fullmatch(commit):
+        raise ReleaseCheckError(
+            f"unexpected platform commit {commit!r} from {repo_root}"
+        )
+    status = runner(
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+        git_env,
+    )
+    if status.returncode != 0:
+        detail = (
+            status.stderr.strip()
+            or status.stdout.strip()
+            or f"exit {status.returncode}"
+        )
+        raise ReleaseCheckError(
+            f"cannot check platform checkout cleanliness at {repo_root}: {detail}"
+        )
+    if status.stdout.strip():
+        raise ReleaseCheckError(
+            f"platform checkout at {repo_root} has uncommitted changes; "
+            "commit or clean them before writing a lock"
+        )
+    return commit
 
 
 def _version_tuple(tag: str) -> tuple[int, int, int]:
@@ -765,7 +833,8 @@ def _verify_attested_payload(
     expected_ref = f"refs/tags/{release}"
     if (
         not isinstance(publisher_repo, str)
-        or publisher_repo.casefold() != repository.casefold()
+        or not publisher_repo.isascii()
+        or publisher_repo.lower() != repository.lower()
     ):
         raise ReleaseCheckError(
             f"{image_ref}: attested publisher {publisher_repo!r} does not "
@@ -781,20 +850,27 @@ def _verify_attested_payload(
             f"{image_ref}: attested source_commit {source_commit!r} does not "
             f"match commit {commit!r}"
         )
-    if not isinstance(
-        signer_workflow, str
-    ) or not signer_workflow.casefold().startswith(
-        f"{repository.casefold()}/.github/workflows/"
+    if (
+        not isinstance(signer_workflow, str)
+        or not signer_workflow.isascii()
+        or signer_workflow[: len(repository)].lower() != repository.lower()
+        or not signer_workflow[len(repository) :].startswith("/.github/workflows/")
     ):
         raise ReleaseCheckError(
             f"{image_ref}: signer_workflow {signer_workflow!r} does not "
             f"belong to repository {repository!r}"
         )
-    return LockedPublisher(
-        status=PublisherStatus.verified,
-        signer_workflow=signer_workflow,
-        source_ref=source_ref,
-    )
+    canonical_workflow = repository + signer_workflow[len(repository) :]
+    try:
+        return LockedPublisher(
+            status=PublisherStatus.verified,
+            signer_workflow=canonical_workflow,
+            source_ref=source_ref,
+        )
+    except ValidationError as error:
+        raise ReleaseCheckError(
+            f"{image_ref}: invalid verified publisher: {error}"
+        ) from None
 
 
 def _verify_exception_payload(
@@ -812,7 +888,7 @@ def _verify_exception_payload(
             f"{image_ref}: expected status 'exception', got {payload.get('status')!r}"
         )
     reason = payload.get("reason")
-    if not isinstance(reason, str) or not _has_visible_text(reason):
+    if not isinstance(reason, str) or not has_visible_text(reason):
         raise ReleaseCheckError(
             f"{image_ref}: exception publisher has no visible reason"
         )
@@ -828,7 +904,12 @@ def _verify_exception_payload(
                 "nothing proves this image was built from that commit",
             ]
         )
-    return LockedPublisher(status=PublisherStatus.exception, reason=reason)
+    try:
+        return LockedPublisher(status=PublisherStatus.exception, reason=reason)
+    except ValidationError as error:
+        raise ReleaseCheckError(
+            f"{image_ref}: invalid exception publisher: {error}"
+        ) from None
 
 
 def _verify_image_publisher_and_scan(
@@ -1351,6 +1432,7 @@ def _build_and_write_lock(
     repository: str,
     release: str,
     commit: str,
+    platform_commit: str,
     locked_integrations: list[LockedIntegration],
     out_path: Path,
     now_fn: NowFn,
@@ -1365,6 +1447,7 @@ def _build_and_write_lock(
             commit=commit,
         ),
         platform=PLATFORM,
+        platform_commit=platform_commit,
         created_at=now_fn(),
         integrations=locked_integrations,
     )
@@ -1405,6 +1488,9 @@ def check_release(
     approved_set = _validate_check_inputs(
         repository, release, out_path, publishers_path, approved_images
     )
+
+    # 0. Record the clean platform commit whose comparison rules run this check
+    platform_commit = _resolve_platform_commit(runner)
 
     # 1. Resolve tag -> commit (never a branch)
     commit = _resolve_tag_to_commit(runner, repository, release)
@@ -1517,6 +1603,7 @@ def check_release(
         repository=canonical_repo,
         release=release,
         commit=commit,
+        platform_commit=platform_commit,
         locked_integrations=locked_integrations,
         out_path=out_path,
         now_fn=now_fn,
@@ -1532,6 +1619,7 @@ def _print_summary(result: CheckResult, out_path: Path) -> None:
         f"release: {lock.source.release}",
         f"commit: {lock.source.commit}",
         f"platform: {lock.platform}",
+        f"platform_commit: {lock.platform_commit}",
     ]
     for item in lock.integrations:
         slug = item.definition.slug

@@ -2,16 +2,6 @@
 # Renovate reads repository, version and digest with a regular expression. Keep them
 # next to each other, in this order, with only the version in quotes.
 images:
-  - repository: cgr.dev/chainguard/minio-client
-    version: "latest"
-    digest: sha256:48bb611480de8d2e7ac242720b07ce2e3f78a1f5efb7db8fec2d52084bbdcf84
-    scope: platform
-    trust:
-      exception:
-        reason: Chainguard signs this image with cosign only, and `gh attestation verify` has no attestation to check.
-        upstream: null
-        probe_tag: latest
-        review_by: 2027-06-23
   - repository: docker.io/amazon/aws-cli
     version: "2.44.1"
     digest: sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959
@@ -42,6 +32,16 @@ images:
         upstream: null
         probe_tag: latest
         review_by: 2027-06-23
+  - repository: docker.io/rustfs/rc
+    version: "v0.1.40"
+    digest: sha256:2efea3a709947d58b6d501aa62272dad09970de8225664875e7b3f733d558f43
+    scope: platform
+    trust:
+      exception:
+        reason: The publisher does not sign this image. Its Docker release workflow signs nothing; Docker Hub holds only unsigned SLSA provenance manifests on the OCI index, and neither GitHub nor Docker Hub holds a signature or signed attestation.
+        upstream: null
+        probe_tag: latest
+        review_by: 2027-06-30
   - repository: docker.io/rustfs/rustfs
     version: "1.0.7"
     digest: sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
