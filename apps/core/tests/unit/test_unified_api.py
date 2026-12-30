@@ -769,18 +769,8 @@ def test_config_update_rejects_alias_expansion_before_github(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "chunks,expected_status",
-    [
-        ([b'{"content":"sys', b'tem(foo)"}'], 400),
-        ([b"12345678", b"9"], 413),
-    ],
-)
-async def test_chat_proxy_preserves_chunk_validation(
-    monkeypatch: pytest.MonkeyPatch, chunks: list[bytes], expected_status: int
-) -> None:
-    if expected_status == 413:
-        monkeypatch.setattr("unified_api.main.MAX_BODY_SIZE", 8)
+async def test_chat_proxy_preserves_chunk_validation() -> None:
+    chunks = [b'{"content":"sys', b'tem(foo)"}']
     messages = iter(chunks)
     deliveries = 0
 
@@ -808,8 +798,39 @@ async def test_chat_proxy_preserves_chunk_validation(
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
         with pytest.raises(HTTPException) as error:
             await chat_proxy(request, "user@example.com", settings, client)
-    assert error.value.status_code == expected_status
+    assert error.value.status_code == 400
     assert deliveries == 2
+
+
+@pytest.mark.parametrize(
+    "bad_origin",
+    [
+        "*",
+        "ftp://example.com",
+        "https://example.com/path",
+        "https://example.com?q=1",
+        "https://example.com#frag",
+        "https://example.com:0",
+        "https://user@example.com",
+        "https://ex\nample.com",
+        "https://example.com\x00",
+    ],
+)
+def test_public_origin_rejects_invalid_values(bad_origin: str) -> None:
+    with pytest.raises(ValidationError):
+        Settings(litellm_url="http://models.test:4321", public_origin=bad_origin)
+    with pytest.raises(ValueError):
+        Settings.public_origin_from_environment({"PUBLIC_ORIGIN": bad_origin})
+
+
+def test_public_origin_canonicalization_and_blank_value() -> None:
+    assert Settings.public_origin_from_environment({"PUBLIC_ORIGIN": "   "}) is None
+    assert (
+        Settings.public_origin_from_environment(
+            {"PUBLIC_ORIGIN": "https://h.t.ts.net/"}
+        )
+        == "https://h.t.ts.net"
+    )
 
 
 STATE_PATH = "/api/workflows/wf_123/state"

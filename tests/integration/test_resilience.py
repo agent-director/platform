@@ -8,19 +8,25 @@ from tests.integration.conftest import IntegrationEnvironment
 
 def _api_public_origin(integration_env: IntegrationEnvironment) -> str:
     for resource in integration_env.platform_manifest:
-        if (
-            resource.get("kind") == "Deployment"
-            and resource.get("spec", {})
-            .get("selector", {})
-            .get("matchLabels", {})
-            .get("app")
-            == "unified-api"
-        ):
-            for container in resource["spec"]["template"]["spec"]["containers"]:
-                if container.get("name") == "unified-api":
-                    for entry in container.get("env", []):
-                        if entry.get("name") == "PUBLIC_ORIGIN":
-                            return str(entry["value"])
+        if resource.get("kind") != "Deployment":
+            continue
+        labels = resource.get("spec", {}).get("selector", {}).get("matchLabels", {})
+        if labels.get("app") != "unified-api":
+            continue
+        containers = resource["spec"]["template"]["spec"]["containers"]
+        api = next((c for c in containers if c.get("name") == "unified-api"), None)
+        if api is None:
+            continue
+        origin = next(
+            (
+                e.get("value")
+                for e in api.get("env", [])
+                if e.get("name") == "PUBLIC_ORIGIN"
+            ),
+            None,
+        )
+        if origin is not None:
+            return str(origin)
     pytest.fail("Deployed unified-api Deployment does not define PUBLIC_ORIGIN")
 
 

@@ -93,12 +93,15 @@ def _fallback_code(status_code: int) -> ErrorCode:
 
 def error_json_response(
     code: ErrorCode,
-    detail: str,
+    detail: str | None = None,
     *,
     headers: Mapping[str, str] | None = None,
 ) -> JSONResponse:
     """Build a JSONResponse with the contract ErrorResponse body and status."""
-    body = ErrorResponse(detail=_bounded_detail(detail, code), code=code)
+    resolved = (
+        DEFAULT_DETAILS[code] if detail is None else _bounded_detail(detail, code)
+    )
+    body = ErrorResponse(detail=resolved, code=code)
     return JSONResponse(
         status_code=ERROR_STATUS[code],
         content=body.model_dump(mode="json"),
@@ -117,36 +120,34 @@ class BodySizeLimitMiddleware:
         self.app = app
         self.max_bytes = max_bytes
 
+    def _validate_content_length(
+        self, headers: Headers
+    ) -> tuple[ErrorCode, str | None] | None:
+        content_lengths = headers.getlist("content-length")
+        if not content_lengths:
+            return None
+        parsed_lengths: set[int] = set()
+        for raw_length in content_lengths:
+            stripped = raw_length.strip()
+            if not stripped.isdigit():
+                return (ErrorCode.bad_request, "Invalid Content-Length header")
+            parsed_lengths.add(int(stripped))
+        if len(parsed_lengths) != 1:
+            return (ErrorCode.bad_request, "Invalid Content-Length header")
+        if next(iter(parsed_lengths)) > self.max_bytes:
+            return (ErrorCode.payload_too_large, None)
+        return None
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        headers = Headers(scope=scope)
-        content_lengths = headers.getlist("content-length")
-        if content_lengths:
-            parsed_lengths: set[int] = set()
-            for raw_length in content_lengths:
-                stripped = raw_length.strip()
-                if not stripped.isdigit():
-                    response = error_json_response(
-                        ErrorCode.bad_request, "Invalid Content-Length header"
-                    )
-                    await response(scope, receive, send)
-                    return
-                parsed_lengths.add(int(stripped))
-            if len(parsed_lengths) != 1:
-                response = error_json_response(
-                    ErrorCode.bad_request, "Invalid Content-Length header"
-                )
-                await response(scope, receive, send)
-                return
-            if next(iter(parsed_lengths)) > self.max_bytes:
-                response = error_json_response(
-                    ErrorCode.payload_too_large, "Payload too large"
-                )
-                await response(scope, receive, send)
-                return
+        header_error = self._validate_content_length(Headers(scope=scope))
+        if header_error is not None:
+            response = error_json_response(*header_error)
+            await response(scope, receive, send)
+            return
 
         total_bytes = 0
         limit_exceeded = False
@@ -156,8 +157,7 @@ class BodySizeLimitMiddleware:
             nonlocal total_bytes, limit_exceeded
             message = await receive()
             if message["type"] == "http.request":
-                body = message.get("body", b"")
-                total_bytes += len(body)
+                total_bytes += len(message.get("body", b""))
                 if total_bytes > self.max_bytes:
                     limit_exceeded = True
                     raise _PayloadTooLargeError
@@ -176,26 +176,29 @@ class BodySizeLimitMiddleware:
         except _PayloadTooLargeError:
             pass
         if limit_exceeded and not response_started:
-            response = error_json_response(
-                ErrorCode.payload_too_large, "Payload too large"
-            )
+            response = error_json_response(ErrorCode.payload_too_large)
             await response(scope, receive, send)
 
 
 async def _http_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
-    assert isinstance(exc, StarletteHTTPException)
+    if not isinstance(exc, StarletteHTTPException):
+        raise exc
     code = exc.code if isinstance(exc, ApiError) else _fallback_code(exc.status_code)
+    headers = exc.headers
+    if headers and exc.status_code == 405 and ERROR_STATUS[code] != 405:
+        headers = {k: v for k, v in headers.items() if k.lower() != "allow"}
     return error_json_response(
         code,
         _bounded_detail(exc.detail, code),
-        headers=exc.headers,
+        headers=headers,
     )
 
 
 async def _validation_exception_handler(
     _request: Request, exc: Exception
 ) -> JSONResponse:
-    assert isinstance(exc, RequestValidationError)
+    if not isinstance(exc, RequestValidationError):
+        raise exc
     detail = format_validation_detail(exc.errors())
     return error_json_response(
         ErrorCode.validation_failed,

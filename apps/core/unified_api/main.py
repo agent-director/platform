@@ -18,7 +18,7 @@ from cachetools.func import ttl_cache
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from starlette.types import ASGIApp
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
@@ -211,25 +211,11 @@ async def chat_proxy(
     settings: Annotated[Settings, Depends(get_settings)],
     client: Annotated[httpx.AsyncClient, Depends(get_http_client)],
 ) -> StreamingResponse:
-    content_length = request.headers.get("content-length")
-    if content_length:
-        try:
-            if int(content_length) > MAX_BODY_SIZE:
-                raise HTTPException(status_code=413, detail="Payload too large")
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=400, detail="Invalid Content-Length header"
-            ) from exc
-
     body_read = asyncio.Event()
 
     async def validated_stream() -> AsyncIterator[bytes]:
-        total_bytes = 0
         buffer = ""
         async for chunk in request.stream():
-            total_bytes += len(chunk)
-            if total_bytes > MAX_BODY_SIZE:
-                raise HTTPException(status_code=413, detail="Payload too large")
             buffer += chunk.decode("utf-8", errors="ignore")
             if MALICIOUS_REGEX.search(buffer):
                 raise HTTPException(status_code=400, detail="Malicious input detected.")
@@ -359,6 +345,11 @@ async def update_config(
             raise ValueError("Configuration must contain a valid 'model_list'")
     except yaml.YAMLError as exc:
         raise HTTPException(status_code=400, detail="Invalid YAML provided") from exc
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid YAML provided: configuration must contain only JSON-compatible values",
+        ) from exc
     except (ValueError, TypeError) as exc:
         raise HTTPException(
             status_code=400, detail=f"Invalid YAML provided: {exc!s}"

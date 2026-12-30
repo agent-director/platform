@@ -1,14 +1,19 @@
 """CSRF, Origin/Referer, CORS, streaming/WebSocket, and GET allowlist tests."""
 
+from collections.abc import Sequence
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from fastapi import WebSocket
-from fastapi.routing import APIRoute
+from fastapi import APIRouter, WebSocket
+from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
+from starlette.responses import JSONResponse
+from starlette.routing import BaseRoute, Route
+from starlette.types import Message, Scope
 from starlette.websockets import WebSocketDisconnect
 
 from contracts.conventions import CSRF_HEADER, CSRF_VALUE, ErrorCode
+from unified_api.csrf import CsrfOriginMiddleware
 from unified_api.main import create_app
 from unified_api.settings import Settings
 
@@ -190,8 +195,13 @@ def test_origin_case_and_default_port_normalization() -> None:
             assert res.status_code == 200, origin
 
 
-def test_csrf_fails_closed_when_no_origin_configured() -> None:
-    with _app_client(public_origin=None, allowed_origins=()) as client:
+def test_csrf_fails_closed_when_no_origin_configured(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with (
+        caplog.at_level("WARNING"),
+        _app_client(public_origin=None, allowed_origins=()) as client,
+    ):
         res = client.post(
             "/api/workflows",
             json=WORKFLOW_BODY,
@@ -199,12 +209,53 @@ def test_csrf_fails_closed_when_no_origin_configured() -> None:
         )
         assert res.status_code == 403
         assert res.json() == CSRF_ERROR_BODY
+    assert any("PUBLIC_ORIGIN" in rec.message for rec in caplog.records)
+
+
+def test_csrf_env_mode_fails_closed_on_invalid_origin_and_picks_up_env_changes(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LITELLM_URL", "http://localhost:4000")
+    monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
+    monkeypatch.setenv("PUBLIC_ORIGIN", PUBLIC_ORIGIN)
+    app = create_app()
+    with TestClient(app) as client:
+        ok = client.post(
+            "/api/workflows",
+            json=WORKFLOW_BODY,
+            headers={**AUTH, **CSRF_OK, "Origin": PUBLIC_ORIGIN},
+        )
+        assert ok.status_code == 200
+
+        monkeypatch.setenv("PUBLIC_ORIGIN", "*")
+        with caplog.at_level("WARNING"):
+            bad = client.post(
+                "/api/workflows",
+                json=WORKFLOW_BODY,
+                headers={**AUTH, **CSRF_OK, "Origin": PUBLIC_ORIGIN},
+            )
+        assert bad.status_code == 403
+        assert bad.json() == CSRF_ERROR_BODY
+    assert any("Invalid PUBLIC_ORIGIN" in rec.message for rec in caplog.records)
 
 
 def test_safe_methods_pass_without_csrf_and_all_unsafe_methods_enforced() -> None:
     with _app_client() as client:
         assert client.get("/health").status_code == 200
+        assert client.head("/health").status_code in (200, 405, 422)
+        assert client.options("/health").status_code in (200, 405, 422)
         assert client.get("/api/workflows/wf_1/state", headers=AUTH).status_code == 200
+
+        # Method-override headers on GET do not mutate or trigger unsafe routing.
+        override_res = client.get(
+            "/api/workflows/wf_1/state",
+            headers={
+                **AUTH,
+                "X-HTTP-Method-Override": "DELETE",
+                "X-Method-Override": "POST",
+            },
+        )
+        assert override_res.status_code == 200
 
         for method in ("POST", "PUT", "PATCH", "DELETE"):
             res = client.request(
@@ -346,6 +397,7 @@ def test_websocket_origin_enforcement() -> None:
         {"Origin": "null"},
         {"Origin": "https://evil.example"},
         {"Origin": f"{PUBLIC_ORIGIN}, https://evil.example"},
+        {"Referer": f"{PUBLIC_ORIGIN}/dashboard"},
     )
     with TestClient(app) as client:
         for bad_headers in bad_ws_headers:
@@ -360,6 +412,60 @@ def test_websocket_origin_enforcement() -> None:
             "/ws/test", headers={"Origin": PUBLIC_ORIGIN}
         ) as ws:
             assert ws.receive_text() == "ok"
+
+    # WebSocket upgrades fail closed when no origin is configured.
+    no_origin_app = create_app(
+        Settings(litellm_url="http://localhost:4000", public_origin=None)
+    )
+
+    @no_origin_app.websocket("/ws/test")
+    async def ws_echo_closed(websocket: WebSocket) -> None:
+        await websocket.accept()
+        await websocket.close()
+
+    with (
+        TestClient(no_origin_app) as closed_client,
+        pytest.raises(WebSocketDisconnect) as closed_exc,
+        closed_client.websocket_connect("/ws/test", headers={"Origin": PUBLIC_ORIGIN}),
+    ):
+        pass
+    assert closed_exc.value.code == 1008
+
+
+@pytest.mark.asyncio
+async def test_websocket_doubled_origin_headers_are_rejected() -> None:
+    called = False
+
+    async def inner_app(_scope: Scope, _receive: object, _send: object) -> None:
+        nonlocal called
+        called = True
+
+    settings = Settings(
+        litellm_url="http://localhost:4000", public_origin=PUBLIC_ORIGIN
+    )
+    middleware = CsrfOriginMiddleware(inner_app, settings=settings)
+
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        return {"type": "websocket.connect"}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    for pair in (
+        (PUBLIC_ORIGIN.encode(), PUBLIC_ORIGIN.encode()),
+        (PUBLIC_ORIGIN.encode(), b"https://evil.example"),
+    ):
+        sent.clear()
+        scope: Scope = {
+            "type": "websocket",
+            "path": "/ws/test",
+            "headers": [(b"origin", pair[0]), (b"origin", pair[1])],
+        }
+        await middleware(scope, receive, send)
+        assert not called
+        assert sent == [{"type": "websocket.close", "code": 1008}]
 
 
 def test_cors_preflight_default_empty_and_explicit_allowlist() -> None:
@@ -421,18 +527,42 @@ READ_ONLY_GET_ROUTES = frozenset(
 )
 
 
+def _collect_get_paths(routes: Sequence[BaseRoute]) -> set[str]:
+    paths: set[str] = set()
+    for ctx in iter_route_contexts(routes):
+        route = ctx.route
+        if isinstance(route, (APIRoute, Route)):
+            methods = route.methods
+            if methods is not None and "GET" in methods and ctx.path is not None:
+                paths.add(ctx.path)
+    return paths
+
+
 def test_get_routes_have_no_side_effects() -> None:
     """Every GET route must be explicitly reviewed and allowlisted as read-only."""
     app = create_app(
         Settings(litellm_url="http://localhost:4000", public_origin=PUBLIC_ORIGIN)
     )
-    get_paths = {
-        route.path
-        for route in app.routes
-        if isinstance(route, APIRoute)
-        and route.methods is not None
-        and "GET" in route.methods
-    }
-    assert get_paths <= READ_ONLY_GET_ROUTES, (
-        f"Unreviewed GET routes: {sorted(get_paths - READ_ONLY_GET_ROUTES)}"
+    get_paths = _collect_get_paths(app.routes)
+    assert get_paths, "Route traversal returned no GET routes"
+    assert get_paths == READ_ONLY_GET_ROUTES, (
+        f"GET route mismatch: unexpected={sorted(get_paths - READ_ONLY_GET_ROUTES)}, "
+        f"missing={sorted(READ_ONLY_GET_ROUTES - get_paths)}"
     )
+
+    # Negative control: adding an unreviewed GET route (via router or add_route) is caught.
+    extra_router = APIRouter()
+
+    @extra_router.get("/api/unreviewed-action")
+    async def _unreviewed() -> dict[str, bool]:
+        return {"ok": True}
+
+    app.include_router(extra_router)
+    app.add_route(
+        "/raw-unreviewed",
+        lambda _request: JSONResponse({"ok": True}),
+        methods=["GET"],
+    )
+    updated = _collect_get_paths(app.routes)
+    assert "/api/unreviewed-action" in updated - READ_ONLY_GET_ROUTES
+    assert "/raw-unreviewed" in updated - READ_ONLY_GET_ROUTES

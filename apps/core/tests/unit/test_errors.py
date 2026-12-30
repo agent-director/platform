@@ -1,9 +1,13 @@
 """Contract error envelope, status normalization, and non-leakage tests."""
 
+from collections.abc import Iterator
+
+import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from contracts.conventions import (
     CSRF_HEADER,
@@ -14,7 +18,7 @@ from contracts.conventions import (
     ErrorResponse,
 )
 from unified_api.errors import BodySizeLimitMiddleware, api_error
-from unified_api.main import create_app
+from unified_api.main import create_app, get_admin_allowlist
 from unified_api.settings import Settings
 
 PUBLIC_ORIGIN = "https://h.t.ts.net"
@@ -49,6 +53,7 @@ def test_wrong_method_normalizes_to_422_validation_failed() -> None:
     with client:
         res = client.delete("/health", headers=VALID_HEADERS)
     assert res.status_code == 422
+    assert "allow" not in res.headers
     body = ErrorResponse.model_validate(res.json())
     assert body.code == ErrorCode.validation_failed
 
@@ -192,15 +197,28 @@ def test_undecodable_latin1_body_maps_fastapi_400_to_bad_request_envelope() -> N
     assert body.code == ErrorCode.bad_request
 
 
-def test_body_size_limit_rejects_oversized_content_length_and_streamed_bodies() -> None:
+def test_body_size_limit_rejects_oversized_content_length_and_streamed_bodies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("unified_api.main.MAX_BODY_SIZE", 64)
     settings = Settings(
         litellm_url="http://localhost:4000", public_origin=PUBLIC_ORIGIN
     )
     app = create_app(settings)
-    # Add a small-limit instance on a dedicated test app to verify streamed rejection quickly.
-    app.add_middleware(BodySizeLimitMiddleware, max_bytes=64)
 
     with TestClient(app) as client:
+        # CSRF is evaluated before BodySizeLimitMiddleware in production stack order.
+        res_csrf_first = client.post(
+            "/api/workflows",
+            content=b"x" * 100,
+            headers={"Origin": PUBLIC_ORIGIN, "Content-Type": "application/json"},
+        )
+        assert res_csrf_first.status_code == 403
+        assert (
+            ErrorResponse.model_validate(res_csrf_first.json()).code
+            == ErrorCode.csrf_failed
+        )
+
         # Content-Length exceeding limit
         res_cl = client.post(
             "/api/workflows",
@@ -214,7 +232,7 @@ def test_body_size_limit_rejects_oversized_content_length_and_streamed_bodies() 
         )
 
         # Chunked/streamed body without Content-Length exceeding limit
-        def chunks():
+        def chunks() -> Iterator[bytes]:
             yield b'{"name": "'
             yield b"a" * 100
             yield b'", "args": {}}'
@@ -227,6 +245,25 @@ def test_body_size_limit_rejects_oversized_content_length_and_streamed_bodies() 
         assert res_stream.status_code == 413
         assert (
             ErrorResponse.model_validate(res_stream.json()).code
+            == ErrorCode.payload_too_large
+        )
+
+        # Chunked/streamed oversize on /v1/chat/completions
+        async def reading_upstream(request: httpx.Request) -> httpx.Response:
+            await request.aread()
+            return httpx.Response(200, text="ok")
+
+        app.state.http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(reading_upstream)
+        )
+        res_chat = client.post(
+            "/v1/chat/completions",
+            content=chunks(),
+            headers={**VALID_HEADERS, "Content-Type": "application/json"},
+        )
+        assert res_chat.status_code == 413
+        assert (
+            ErrorResponse.model_validate(res_chat.json()).code
             == ErrorCode.payload_too_large
         )
 
@@ -260,6 +297,83 @@ def test_body_size_limit_rejects_oversized_content_length_and_streamed_bodies() 
         )
 
 
+@pytest.mark.asyncio
+async def test_body_size_limit_does_not_restart_response_after_headers_sent() -> None:
+    sent: list[Message] = []
+
+    async def inner_app(_scope: Scope, receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await receive()
+
+    middleware = BodySizeLimitMiddleware(inner_app, max_bytes=4)
+    scope: Scope = {"type": "http", "method": "POST", "path": "/x", "headers": []}
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"0123456789", "more_body": False}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await middleware(scope, receive, send)
+    starts = [m for m in sent if m["type"] == "http.response.start"]
+    assert len(starts) == 1
+
+
+def test_bounded_detail_handles_non_string_empty_and_overlong_details() -> None:
+    settings = Settings(
+        litellm_url="http://localhost:4000", public_origin=PUBLIC_ORIGIN
+    )
+    app = create_app(settings)
+
+    @app.get("/_test/detail/{kind}")
+    def _detail(kind: str) -> None:
+        if kind == "non_string":
+            raise HTTPException(status_code=400, detail={"raw": "secret"})
+        if kind == "empty":
+            raise HTTPException(status_code=400, detail="   ")
+        raise api_error(ErrorCode.bad_request, "x" * (DETAIL_MAX_LENGTH + 50))
+
+    with TestClient(app) as client:
+        r_non_str = client.get("/_test/detail/non_string")
+        assert r_non_str.status_code == 400
+        assert r_non_str.json() == {"detail": "Bad request", "code": "bad_request"}
+
+        r_empty = client.get("/_test/detail/empty")
+        assert r_empty.status_code == 400
+        assert r_empty.json() == {"detail": "Bad request", "code": "bad_request"}
+
+        r_long = client.get("/_test/detail/long")
+        assert r_long.status_code == 400
+        body = ErrorResponse.model_validate(r_long.json())
+        assert len(body.detail) == DETAIL_MAX_LENGTH
+        assert body.detail.endswith("...")
+
+
+def test_unhandled_exception_in_middleware_returns_503_without_leaking() -> None:
+    settings = Settings(
+        litellm_url="http://localhost:4000", public_origin=PUBLIC_ORIGIN
+    )
+    app = create_app(settings)
+
+    class CrashingMiddleware:
+        def __init__(self, inner: ASGIApp) -> None:
+            self.inner = inner
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] == "http" and scope["path"] == "/_test/mw-crash":
+                raise RuntimeError("SECRET_MIDDLEWARE_INTERNAL_STATE")
+            await self.inner(scope, receive, send)
+
+    app.add_middleware(CrashingMiddleware)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        res = client.get("/_test/mw-crash")
+    assert res.status_code == 503
+    body = ErrorResponse.model_validate(res.json())
+    assert body.code == ErrorCode.unavailable
+    assert "SECRET_MIDDLEWARE_INTERNAL_STATE" not in res.text
+    assert "Traceback" not in res.text
+
+
 def test_unhandled_exception_returns_503_and_never_leaks_internals() -> None:
     settings = Settings(
         litellm_url="http://localhost:4000", public_origin=PUBLIC_ORIGIN
@@ -279,28 +393,43 @@ def test_unhandled_exception_returns_503_and_never_leaks_internals() -> None:
         assert leak not in res.text
 
 
-def test_invalid_yaml_syntax_does_not_echo_submitted_input() -> None:
+def test_invalid_yaml_syntax_and_non_json_types_do_not_echo_input_or_internals() -> (
+    None
+):
     sentinel = "YAML-SECRET-SENTINEL-TOKEN"
     settings = Settings(
         litellm_url="http://localhost:4000", public_origin=PUBLIC_ORIGIN
     )
     app = create_app(settings)
-    from unified_api.main import get_admin_allowlist
-
     app.dependency_overrides[get_admin_allowlist] = lambda: {
         "admins": ["admin@example.com"]
     }
+    headers = {
+        CSRF_HEADER: CSRF_VALUE,
+        "Origin": PUBLIC_ORIGIN,
+        "Tailscale-User-Login": "admin@example.com",
+    }
     with TestClient(app) as client:
-        res = client.post(
-            "/api/config",
-            json={"config_yaml": f"{sentinel}: [unclosed"},
-            headers={
-                CSRF_HEADER: CSRF_VALUE,
-                "Origin": PUBLIC_ORIGIN,
-                "Tailscale-User-Login": "admin@example.com",
-            },
-        )
-    assert res.status_code == 400
-    body = ErrorResponse.model_validate(res.json())
-    assert body.code == ErrorCode.bad_request
-    assert sentinel not in res.text
+        for payload in (
+            f"{sentinel}: [unclosed",
+            "model_list:\n  - date: 2026-01-01\n",
+            "model_list:\n  - !!binary c2VjcmV0\n",
+            f"model_list:\n  - {{123: {sentinel}}}\n",
+        ):
+            res = client.post(
+                "/api/config",
+                json={"config_yaml": payload},
+                headers=headers,
+            )
+            assert res.status_code == 400, payload
+            body = ErrorResponse.model_validate(res.json())
+            assert body.code == ErrorCode.bad_request
+            for leak in (
+                sentinel,
+                "pydantic",
+                "input_value",
+                "input_type",
+                "datetime.date",
+                "b'secret'",
+            ):
+                assert leak not in res.text, (payload, leak)

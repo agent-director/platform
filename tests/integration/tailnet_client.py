@@ -23,6 +23,7 @@ from scripts.mock_tailnet import (
     PROBE_PATH,
     Cluster,
     connect,
+    ingress_values,
     node_online,
 )
 from tests.integration.conftest import (
@@ -80,10 +81,15 @@ class Tailnet:
             NAMESPACE, f"deployment/{CLIENT}", str(port), forward_timeout
         )
         forward = manager.forwards[-1]
+        ingress = ingress_values()
+        headers = {
+            **CLIENT_HEADERS,
+            "Origin": f"https://{ingress['hostname']}.{ingress['tailnet']}",
+        }
         try:
             with httpx.Client(
                 base_url=f"http://127.0.0.1:{local_port}",
-                headers=CLIENT_HEADERS,
+                headers=headers,
                 timeout=REQUEST_TIMEOUT,
                 trust_env=False,
             ) as client:

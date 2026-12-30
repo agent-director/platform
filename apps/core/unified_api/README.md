@@ -32,7 +32,7 @@ Helm owns in-cluster names, namespace and ports and injects endpoints. Local exe
 
 - **Unsafe HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`):** `CsrfOriginMiddleware` requires a single `X-Platform-CSRF: 1` header and a single matching `Origin` header (or, if `Origin` is absent, a single `Referer` header without userinfo) whose normalized `(scheme, host, port)` triple equals `PUBLIC_ORIGIN` or a member of `ALLOWED_ORIGINS`. When neither is configured, unsafe requests fail closed. `Host` and `X-Forwarded-*` headers are never used to establish the expected origin. Failures return `403` with `{"detail": "CSRF verification failed", "code": "csrf_failed"}` without echoing request headers.
 - **Safe HTTP methods (`GET`, `HEAD`, `OPTIONS`):** pass through without CSRF headers; `test_get_routes_have_no_side_effects` guards the `GET` route allowlist.
-- **CORS:** `CORSMiddleware` defaults to an empty origin allowlist (`ALLOWED_ORIGINS=""`), `allow_credentials=False`, explicit methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), and explicit headers (`Content-Type`, `X-Platform-CSRF`).
+- **CORS:** `CORSMiddleware` defaults to an empty origin allowlist (`ALLOWED_ORIGINS=""`), `allow_credentials=False`, explicit methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), and explicit headers (`Content-Type`, `X-Platform-CSRF`). Disallowed CORS preflight requests are rejected directly by Starlette's `CORSMiddleware` (`400 text/plain`).
 
 ## Error envelope
 
