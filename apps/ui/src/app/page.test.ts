@@ -143,18 +143,36 @@ const realConsoleError = console.error;
 let container: FakeNode;
 let root: ReturnType<typeof createRoot>;
 let configReply: PromiseWithResolvers<Response>;
+let configPostReplies: Array<PromiseWithResolvers<Response>>;
+let configPostHeaders: Headers[];
 let chatReplies: Array<PromiseWithResolvers<Response>>;
 let prompts: string[];
 let chatHeaders: Headers[];
+let alerts: string[];
+const realAlert = globalThis.alert;
 
 beforeEach(async () => {
 	configReply = Promise.withResolvers();
+	configPostReplies = [];
+	configPostHeaders = [];
 	chatReplies = [];
 	prompts = [];
 	chatHeaders = [];
+	alerts = [];
 	console.error = () => {};
+	globalThis.alert = (message?: unknown) => {
+		alerts.push(String(message ?? ""));
+	};
 	globalThis.fetch = (async (url: string, init?: RequestInit) => {
-		if (url === "/api/config") return configReply.promise;
+		if (url === "/api/config") {
+			if (init?.method === "POST") {
+				configPostHeaders.push(new Headers(init.headers));
+				const reply = Promise.withResolvers<Response>();
+				configPostReplies.push(reply);
+				return reply.promise;
+			}
+			return configReply.promise;
+		}
 		assert.equal(url, "/v1/chat/completions");
 		prompts.push(JSON.parse(String(init?.body)).messages[0].content);
 		chatHeaders.push(new Headers(init?.headers));
@@ -170,6 +188,7 @@ beforeEach(async () => {
 afterEach(async () => {
 	await act(async () => root.unmount());
 	globalThis.fetch = realFetch;
+	globalThis.alert = realAlert;
 	console.error = realConsoleError;
 });
 
@@ -420,10 +439,40 @@ test("a chat request sends the headers the API requires", async () => {
 		[
 			{
 				"content-type": "application/json",
-				"x-requested-with": "XMLHttpRequest",
+				"x-platform-csrf": "1",
 			},
 		],
 	);
+});
+
+test("a config PR submission sends X-Platform-CSRF and formats error envelopes", async () => {
+	const submitButton = find(
+		(node) =>
+			node.nodeName === "BUTTON" && node.textContent === "Submit Config PR",
+	);
+	await dispatch(submitButton, "click");
+	assert.deepEqual(
+		configPostHeaders.map((headers) => Object.fromEntries(headers)),
+		[
+			{
+				"content-type": "application/json",
+				"x-platform-csrf": "1",
+			},
+		],
+	);
+	await answer(
+		configPostReplies[0],
+		new Response(
+			JSON.stringify({
+				detail: "CSRF verification failed",
+				code: "csrf_failed",
+			}),
+			{ status: 403, headers: { "Content-Type": "application/json" } },
+		),
+	);
+	assert.deepEqual(alerts, [
+		"Config PR submission failed (HTTP 403): CSRF verification failed",
+	]);
 });
 
 test("a second prompt waits until the current reply ends", async () => {

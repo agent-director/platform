@@ -95,6 +95,9 @@ class Run(PrefixedIdPrimaryKey, OwnerScoped, Timestamps, ImportProvenance, Base)
     ended_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    tainted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     @declared_attr.directive
     @classmethod

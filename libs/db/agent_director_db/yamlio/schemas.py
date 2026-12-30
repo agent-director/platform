@@ -62,9 +62,14 @@ from agent_director_db.enums import (
     GRADE_OUTCOME,
     GRADE_SEVERITY,
     GRADE_VERDICT,
+    GRANT_REVOKE_REASON,
+    GRANTABLE_ACTION_CLASS,
     LADDER_PHASE,
     LANDING_POSTURE,
     MISS_TAG,
+    OUTSIDE_ACTION_STATUS,
+    PERMISSION_REQUEST_REASON,
+    PERMISSION_REQUEST_STATUS,
     PLATFORM_ROLE,
     POLICY_LAYER,
     PROJECT_ROLE,
@@ -79,7 +84,10 @@ from agent_director_db.enums import (
     USER_IDENTITY_SURFACE,
     VERIFICATION_ORACLE,
     WORKFLOW_PROFILE,
+    ActionClass,
+    CallerKind,
     IntegrationAccess,
+    SubjectKind,
     TextEnum,
 )
 from agent_director_db.models.bindings import BINDING_ENTITIES, entity_column
@@ -122,6 +130,10 @@ from contracts.uids import (
     LogicalModelId,
     OperatorGradeId,
     OutsideAccountId,
+    OutsideActionId,
+    PermissionGrantId,
+    PermissionGrantUseId,
+    PermissionRequestId,
     PolicyId,
     PolicyRevisionId,
     ProjectId,
@@ -197,6 +209,22 @@ VerificationOracleValue = Annotated[
     str, AfterValidator(_member_of(VERIFICATION_ORACLE))
 ]
 LandingPostureValue = Annotated[str, AfterValidator(_member_of(LANDING_POSTURE))]
+GrantableActionClassValue = Annotated[
+    str, AfterValidator(_member_of(GRANTABLE_ACTION_CLASS))
+]
+GrantRevokeReasonValue = Annotated[str, AfterValidator(_member_of(GRANT_REVOKE_REASON))]
+PermissionRequestStatusValue = Annotated[
+    str, AfterValidator(_member_of(PERMISSION_REQUEST_STATUS))
+]
+PermissionRequestReasonValue = Annotated[
+    str, AfterValidator(_member_of(PERMISSION_REQUEST_REASON))
+]
+OutsideActionStatusValue = Annotated[
+    str, AfterValidator(_member_of(OUTSIDE_ACTION_STATUS))
+]
+ActionClassValue = Annotated[ActionClass, Field(strict=False)]
+CallerKindValue = Annotated[CallerKind, Field(strict=False)]
+SubjectKindValue = Annotated[SubjectKind, Field(strict=False)]
 
 
 class BundleModel(BaseModel):
@@ -689,6 +717,7 @@ class BundleRun(BundleModel):
     state_object_key: str | None
     started_at: Timestamp
     ended_at: Timestamp | None
+    tainted_at: Timestamp | None
     created_at: Timestamp
     updated_at: Timestamp
 
@@ -846,6 +875,93 @@ class BundleAuditEvent(BundleModel):
     details: JsonObject
     run_id: RunId | None
     occurred_at: Timestamp
+
+
+class BundlePermissionGrant(BundleModel):
+    id: PermissionGrantId | None = None
+    owner: str
+    project: Slug
+    binding: str
+    account: Slug
+    action_class: GrantableActionClassValue
+    tool_ref: str
+    targets: list[JsonObject]
+    allow_when_tainted: bool
+    per_subject_max: int | None
+    per_subject_kind: SubjectKindValue | None
+    per_window_max: int | None
+    window_seconds: int | None
+    total_max: int | None
+    expires_at: Timestamp | None
+    granted_by: str
+    grant_decision_id: DecisionId
+    supersedes_grant_id: PermissionGrantId | None
+    revoked_at: Timestamp | None
+    revoked_by: str | None
+    revoke_decision_id: DecisionId | None
+    revoke_reason: GrantRevokeReasonValue | None
+    created_at: Timestamp
+
+
+class BundlePermissionGrantUse(BundleModel):
+    id: PermissionGrantUseId | None = None
+    owner: str
+    project: Slug
+    grant_id: PermissionGrantId
+    run_id: RunId
+    idempotency_key: str
+    subject_key: str
+    used_at: Timestamp
+
+
+class BundlePermissionRequest(BundleModel):
+    id: PermissionRequestId | None = None
+    owner: str
+    project: Slug
+    run_id: RunId
+    binding: str
+    account: Slug
+    credential_ref: BundleCredentialRef
+    action_class: ActionClassValue
+    tool_ref: str
+    target: JsonObject
+    envelope_sha256: str
+    envelope_object_key: str
+    idempotency_key: str
+    reason: PermissionRequestReasonValue
+    suggested_grant: JsonObject | None
+    status: PermissionRequestStatusValue
+    decision_id: DecisionId | None
+    decided_by: str | None
+    decided_at: Timestamp | None
+    consumed_at: Timestamp | None
+    expires_at: Timestamp
+    created_at: Timestamp
+
+
+class BundleOutsideAction(BundleModel):
+    id: OutsideActionId | None = None
+    owner: str
+    project_id: ProjectId
+    run_id: RunId
+    step_key: str | None
+    idempotency_key: str
+    caller_kind: CallerKindValue
+    action_class: ActionClassValue
+    tool_ref: str
+    binding_id: BindingId
+    account_id: OutsideAccountId
+    credential_id: CredentialId | None
+    represented_user_id: UserId | None
+    envelope_sha256: str
+    envelope_object_key: str
+    permission_request_id: PermissionRequestId | None
+    grant_use_id: PermissionGrantUseId | None
+    status: OutsideActionStatusValue
+    started_at: Timestamp
+    finished_at: Timestamp | None
+    external_ref: str | None
+    error_code: str | None
 
 
 # --- Validation --------------------------------------------------------------------
