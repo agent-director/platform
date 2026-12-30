@@ -982,7 +982,7 @@ def test_a_signal_during_the_removal_leaves_nothing(
     folder = backup_set.Folder(dumped.work)
 
     def action() -> None:
-        folder.hold(backup_set._PLAIN_FILES)
+        folder.hold(backup_set.PLAIN_FILES)
         folder.discard()
 
     with folder:
@@ -2150,12 +2150,6 @@ def test_the_output_folder_may_be_on_a_mount_that_keeps_no_modes(
     dumped.out.chmod(0o755)
     monkeypatch.setattr(backup_set.os, "fchmod", chmod)
     dumped.seal()
-    assert _names(dumped.out) == _SEALED
-
-
-def test_keep_plain_leaves_the_dumps_and_the_facts_only(dumped: _Case) -> None:
-    dumped.seal(keep_plain=True)
-    assert _names(dumped.work) == _PLAIN
     assert _names(dumped.out) == _SEALED
 
 

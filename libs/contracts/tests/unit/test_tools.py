@@ -8,6 +8,7 @@ import copy
 import hashlib
 import json
 import math
+import tracemalloc
 from collections.abc import Callable
 from typing import Any
 
@@ -16,6 +17,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
+import contracts
 from contracts import AuthoredIntegration
 from contracts import tools as tools_module
 from contracts.tools import (
@@ -433,6 +435,50 @@ def test_the_size_of_a_stored_list_is_limited() -> None:
     assert read_tool_list("[" + " " * padding + "]") == {}
     with pytest.raises(ToolListError, match="larger than 16 MiB"):
         read_tool_list("[" + " " * (padding + 1) + "]")
+    assert read_tool_list(b"[" + b" " * padding + b"]") == {}
+    with pytest.raises(ToolListError, match="larger than 16 MiB"):
+        read_tool_list(b"[" + b" " * (padding + 1) + b"]")
+    # 4-byte UTF-8 characters whose character count is under MAX_LIST_BYTES
+    # but whose UTF-8 byte length exceeds MAX_LIST_BYTES must also be refused.
+    over_utf8 = '["' + "\U0001f600" * (MAX_LIST_BYTES // 4) + '"]'
+    assert len(over_utf8) < MAX_LIST_BYTES
+    assert len(over_utf8.encode("utf-8")) > MAX_LIST_BYTES
+    with pytest.raises(ToolListError, match="larger than 16 MiB"):
+        read_tool_list(over_utf8)
+    # Non-ASCII str at exact MAX_LIST_BYTES vs MAX_LIST_BYTES + 1 bytes.
+    exact_non_ascii = "[" + " " * (MAX_LIST_BYTES - 4) + "\u00a0]"
+    assert len(exact_non_ascii.encode("utf-8")) == MAX_LIST_BYTES
+    with pytest.raises(ToolListError, match="not valid JSON"):
+        read_tool_list(exact_non_ascii)
+    with pytest.raises(ToolListError, match="larger than 16 MiB"):
+        read_tool_list(exact_non_ascii + " ")
+    with pytest.raises(ToolListError, match="not valid JSON"):
+        read_tool_list('"\ud800"')
+
+
+def test_check_shape_rejects_huge_flat_container_without_memory_blowup() -> None:
+    huge = [0] * 400_000
+    tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        with pytest.raises(ValueError, match="larger than"):
+            tools_module._check_shape({"a": huge})
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # Pushing 400k (child, level) tuples onto stack would allocate >20 MiB.
+    assert peak - before < 2 * 1024 * 1024
+
+
+def test_canonical_json_and_parse_json_are_not_top_level_contracts_exports() -> None:
+    assert "canonical_json" not in contracts.__all__
+    assert "parse_json" not in contracts.__all__
+    assert not hasattr(contracts, "canonical_json")
+    assert not hasattr(contracts, "parse_json")
+    assert "canonical_jcs" in contracts.__all__
+    assert "parse_jcs_json" in contracts.__all__
+    assert tools_module.canonical_json({"b": 1.0, "a": 2}) == '{"a":2,"b":1}'
+    assert tools_module.parse_json('{"a": 1}') == {"a": 1}
 
 
 def test_a_stored_list_shows_hidden_characters_as_escapes() -> None:
@@ -1096,6 +1142,7 @@ def test_ordinary_text_holds_no_hidden_character() -> None:
 
 
 COMMIT = "a" * 40
+PLATFORM_COMMIT = "d" * 40
 DIGEST = "sha256:" + "b" * 64
 IMAGE = "ghcr.io/example/fs-mcp"
 
@@ -1137,6 +1184,7 @@ def _lock(*integrations: dict[str, Any], **overrides: Any) -> dict[str, Any]:
         "schema_version": 1,
         "source": {"repository": "example/fs", "release": "v1.2.3", "commit": COMMIT},
         "platform": "linux/amd64",
+        "platform_commit": PLATFORM_COMMIT,
         "created_at": "2026-12-28T10:05:00Z",
         "integrations": list(integrations) or [_locked()],
         **overrides,
@@ -1196,9 +1244,20 @@ def test_a_malformed_source_is_refused(field: str, value: str) -> None:
 
 
 def test_a_commit_may_have_64_digits() -> None:
-    lock = _lock()
+    lock = _lock(platform_commit="d" * 64)
     lock["source"]["commit"] = "a" * 64
-    assert ToolkitLock.model_validate(lock)
+    validated = ToolkitLock.model_validate(lock)
+    assert validated.platform_commit == "d" * 64
+
+
+def test_a_lock_requires_a_valid_platform_commit() -> None:
+    without_commit = _lock()
+    del without_commit["platform_commit"]
+    with pytest.raises(ValidationError, match="platform_commit"):
+        ToolkitLock.model_validate(without_commit)
+    for bad in ("a" * 39, "A" * 40, "a" * 41, "a" * 63, "a" * 65, ""):
+        with pytest.raises(ValidationError, match="platform_commit"):
+            ToolkitLock.model_validate(_lock(platform_commit=bad))
 
 
 _OTHER_IMAGE = {"repository": "ghcr.io/example/other", "digest": DIGEST}
@@ -1210,6 +1269,33 @@ _OTHER_IMAGE = {"repository": "ghcr.io/example/other", "digest": DIGEST}
         ({"publisher": _publisher(reason="x")}, "reason"),
         ({"publisher": {"status": "exception"}}, "reason"),
         ({"publisher": {**UNSIGNED, "reason": " "}}, "reason"),
+        ({"publisher": {**UNSIGNED, "reason": "\u200b"}}, "visible"),
+        ({"publisher": {**UNSIGNED, "reason": "\u2800\ufeff\u202e"}}, "visible"),
+        ({"publisher": {**UNSIGNED, "reason": "\u00a0\t\n"}}, "visible"),
+        (
+            {
+                "publisher": _publisher(
+                    signer_workflow="attacker/evil/.github/workflows/ci.yml"
+                )
+            },
+            "source.repository",
+        ),
+        (
+            {
+                "publisher": _publisher(
+                    signer_workflow="example/fs-evil/.github/workflows/ci.yml"
+                )
+            },
+            "source.repository",
+        ),
+        (
+            {
+                "publisher": _publisher(
+                    signer_workflow="Example/fs/.github/workflows/ci.yml"
+                )
+            },
+            "source.repository",
+        ),
         ({"publisher": {**UNSIGNED, "source_ref": "refs/tags/v1.2.3"}}, "exception"),
         (
             {
@@ -1282,6 +1368,20 @@ def test_a_lock_limits_the_number_of_tools() -> None:
         ({"platform": "linux/arm64"}, "platform"),
         ({"integrations": []}, "integrations"),
         ({"integrations": [_locked(), _locked()]}, "same slug"),
+        (
+            {
+                "integrations": [
+                    _locked(slug="first"),
+                    _locked(
+                        slug="second",
+                        publisher=_publisher(
+                            signer_workflow="attacker/evil/.github/workflows/ci.yml"
+                        ),
+                    ),
+                ]
+            },
+            "source.repository",
+        ),
         ({"created_at": "yesterday"}, "created_at"),
         ({"created_at": "2026-12-28T10:00:00"}, "created_at"),
         ({"extra": 1}, "extra"),
@@ -1305,6 +1405,10 @@ def test_the_same_content_ignores_times_publisher_order_and_file_wrapper() -> No
         tools=[second, first], scanned_at="2027-01-01T00:00:00Z", publisher=UNSIGNED
     )
     assert same_content(base, later)
+    other_platform_lock = ToolkitLock.model_validate(
+        _lock(_locked(tools=[first, second]), platform_commit="e" * 40)
+    )
+    assert same_content(base, other_platform_lock.contents()["fs"])
     authored = AuthoredIntegration.model_validate(
         {"schema_version": 1, **_locked()["definition"]}
     )

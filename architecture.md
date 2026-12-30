@@ -40,6 +40,8 @@ Images are built once and promoted by digest. [ADR 009](docs/adr/009-release-and
 
 **Vulnerabilities.** The pull request gate blocks library HIGH and CRITICAL findings and OS CRITICAL findings. Promote applies the same thresholds to a fresh scan of each release digest. `image-security-scan.yml` runs daily on the head of `main` and on the newest release, uploads SARIF to code scanning, and keeps one `release-vulnerability` issue for fixable findings in the release.
 
+**Image admission.** Every pod in the platform's namespaces is evaluated by a native Kubernetes `ValidatingAdmissionPolicy` installed by `charts/image-policy` ([ADR 010](docs/adr/010-image-admission.md), [chart README](charts/image-policy/README.md)). No webhook or admission controller runs in the cluster: the approved list is rendered inline into the policy object from the verified first-party digests (`tools/scripts/image_policy.py approve`, see [Approving images for a cluster](CONTRIBUTING.md#approving-images-for-a-cluster)) and the checked-in third-party inventory (`charts/image-policy/files/third-party-images.yaml`). The Postgres operator is restricted to its own watched namespace via `charts/postgres-operator-rbac` so it cannot start unapproved pods elsewhere. Admission covers pods in the listed namespaces only; it does not cover sandbox images pulled directly by Agent Substrate's `atelet`, `oc debug node`, static pods, or pods already running before the policy was installed.
+
 Some of these paths cannot run until the workflows are on `main`: the attested push build, App federation, the App-signed commit, tag creation through the ruleset, a merge-queue batch of two commits, and the SARIF upload. Each fails closed.
 
 ## Backing-service lifecycle
