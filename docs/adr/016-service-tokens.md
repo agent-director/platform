@@ -41,7 +41,7 @@ Once a minute (every 5 seconds before startup, after an HTTP 201, or after any f
 1. It requests a token for itself with the unlisted audience `<address>/rule-check`. Only HTTP 403 naming both the expected policy and binding counts as active. HTTP 201 (rule missing or warn-only) drops the body unread, marks `/ready` and `/started` 503, and records that `temporal.access.generation` must be changed. Transient API outages keep the last known state (persisted beside `jwks.json`) so an API server outage never takes a running Temporal frontend down.
 2. It fetches `/openid/v1/jwks` with its own token and replaces `jwks.json` atomically only when the response contains at least one usable RSA or P-256 key with a `kid`. Having the guard fetch the keys keeps `/openid/v1/jwks` private to authenticated ServiceAccounts, prevents an error page from emptying Temporal's key list, and bounds request timeouts.
 
-Because Kubernetes NetworkPolicies filter post-DNAT endpoint addresses rather than the `kubernetes` Service ClusterIP, the frontend pod gets its own egress policy (`<fullname>-temporal-guard-netpol`) targeting `networkPolicy.kubeApiServer.cidrs` on TCP port 6443.
+Because Kubernetes NetworkPolicies filter post-DNAT endpoint addresses rather than the `kubernetes` Service ClusterIP, the frontend pod gets its own egress policy (`<fullname>-temporal-guard-netpol`) targeting `networkPolicy.kubeApiServer.cidrs` on `networkPolicy.kubeApiServer.port` (default TCP 6443).
 
 ## Rejected options
 - **Temporal downloads the keys itself:** would require public key discovery, would replace a good key list with an empty one on an error page, and has no request timeout.

@@ -412,10 +412,15 @@ def guard_netpol_spec(document: Manifest) -> dict[str, object]:
     spec: dict[str, Any] = copy.deepcopy(document["spec"])
     for rule in spec.get("egress") or []:
         peers = rule.get("to")
+        ports = rule.get("ports")
         if (
             isinstance(peers, list)
             and peers
-            and rule.get("ports") == [{"protocol": "TCP", "port": 6443}]
+            and isinstance(ports, list)
+            and len(ports) == 1
+            and isinstance(ports[0], dict)
+            and ports[0].get("protocol") == "TCP"
+            and isinstance(ports[0].get("port"), int)
             and all(
                 isinstance(peer, dict) and set(peer) == {"ipBlock"} for peer in peers
             )

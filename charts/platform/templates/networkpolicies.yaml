@@ -342,7 +342,7 @@ spec:
   egress: []
 {{- end }}
 ---
-# Allows the frontend pod's token-guard sidecar to reach the Kubernetes API server endpoints on port 6443.
+# Allows the frontend pod's token-guard sidecar to reach the Kubernetes API server endpoints.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

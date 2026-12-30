@@ -2118,12 +2118,13 @@ def test_probe_server_accepts_ipv6_connections_when_bound_dual_stack(
     guard = TokenGuard(cfg)
     guard.start_http_server()
     try:
-        conn = http.client.HTTPConnection("::1", guard.server_port, timeout=5)
-        try:
-            conn.request("GET", "/alive")
-            resp = conn.getresponse()
-            assert resp.status == 200
-        finally:
-            conn.close()
+        for host in ("::1", "127.0.0.1"):
+            conn = http.client.HTTPConnection(host, guard.server_port, timeout=5)
+            try:
+                conn.request("GET", "/alive")
+                resp = conn.getresponse()
+                assert resp.status == 200, host
+            finally:
+                conn.close()
     finally:
         guard.stop_http_server()

@@ -640,15 +640,19 @@ sys.stdout.write(f"{encoded}\t{chosen_port}\n")
 ' <<< "$raw" || fail 'Could not determine networkPolicy.kubeApiServer.cidrs from Service kubernetes in namespace default.'
 }
 
-deploy_values_has_kube_api_cidrs() {
+deploy_values_has_kube_api_field() {
     [[ -n "${DEPLOY_VALUES:-}" && -f "$DEPLOY_VALUES" ]] || return 1
     run uv run --locked --no-sync python -c '
 import sys, yaml
 with open(sys.argv[1], encoding="utf-8") as handle:
     data = yaml.safe_load(handle) or {}
-cidrs = ((data.get("networkPolicy") or {}).get("kubeApiServer") or {}).get("cidrs")
-sys.exit(0 if isinstance(cidrs, list) and len(cidrs) > 0 else 1)
-' "$DEPLOY_VALUES"
+section = (data.get("networkPolicy") or {}).get("kubeApiServer") or {}
+field = sys.argv[2]
+val = section.get(field)
+if field == "cidrs":
+    sys.exit(0 if isinstance(val, list) and len(val) > 0 else 1)
+sys.exit(0 if val is not None else 1)
+' "$DEPLOY_VALUES" "$1"
 }
 
 build_platform_options() {
@@ -673,11 +677,12 @@ build_platform_options() {
         [[ "$recipient" =~ ^age1[0-9a-z]{58}$ ]] || fail 'Could not derive the kind backup recipient.'
         platform_args+=(--set-json "dbMigrator.backupEncryption.recipients=[\"$recipient\"]")
     fi
-    if [[ "$PROFILE" == full ]] && ! deploy_values_has_kube_api_cidrs; then
-        local kube_api_cidrs kube_api_port
-        IFS=$'\t' read -r kube_api_cidrs kube_api_port < <(kube_api_server_endpoints)
+    if [[ "$PROFILE" == full ]] && ! deploy_values_has_kube_api_field cidrs; then
+        local kube_api_endpoints kube_api_cidrs kube_api_port
+        kube_api_endpoints=$(kube_api_server_endpoints)
+        IFS=$'\t' read -r kube_api_cidrs kube_api_port <<< "$kube_api_endpoints"
         platform_args+=(--set-json "networkPolicy.kubeApiServer.cidrs=$kube_api_cidrs")
-        if [[ "$kube_api_port" != 6443 ]]; then
+        if [[ "$kube_api_port" != 6443 ]] && ! deploy_values_has_kube_api_field port; then
             platform_args+=(--set "networkPolicy.kubeApiServer.port=$kube_api_port")
         fi
     fi
@@ -826,25 +831,23 @@ print_mock_usage() {
 
 check_token_rule_before() {
     [[ "$PROFILE" == full ]] || return 0
-    local manifest installed_rule check_status=0 output
+    local manifest installed_rule check_status=0 output manifest_status=0 err_text
     mkdir -p "$ROOT/.cache/deploy"
     TOKEN_RULE_ERR_FILE=$(umask 077; mktemp "$ROOT/.cache/deploy/token-rule-err.XXXXXXXX")
-    if ! manifest=$(helm_context get manifest "$RELEASE_NAME" --namespace "$NAMESPACE" 2>"$TOKEN_RULE_ERR_FILE"); then
-        if grep -qi 'release: not found' "$TOKEN_RULE_ERR_FILE"; then
-            rm -f "$TOKEN_RULE_ERR_FILE"
-            TOKEN_RULE_ERR_FILE=
+    manifest=$(helm_context get manifest "$RELEASE_NAME" --namespace "$NAMESPACE" 2>"$TOKEN_RULE_ERR_FILE") || manifest_status=$?
+    err_text=$(<"$TOKEN_RULE_ERR_FILE")
+    rm -f "$TOKEN_RULE_ERR_FILE"
+    TOKEN_RULE_ERR_FILE=
+    if [[ "$manifest_status" -ne 0 ]]; then
+        if grep -qi 'release: not found' <<< "$err_text"; then
             printf 'NOTE: First deploy with the token rule: after this deploy succeeds, change temporal.access.generation in a second deploy.\n' >&2
             return 0
         fi
-        cat "$TOKEN_RULE_ERR_FILE" >&2
-        rm -f "$TOKEN_RULE_ERR_FILE"
-        TOKEN_RULE_ERR_FILE=
+        if [[ -n "$err_text" ]]; then printf '%s\n' "$err_text" >&2; fi
         TOKEN_RULE_BROKEN_BEFORE=true
         printf 'cannot read: installed release %s before upgrade\n' "$RELEASE_NAME" >&2
         return 0
     fi
-    rm -f "$TOKEN_RULE_ERR_FILE"
-    TOKEN_RULE_ERR_FILE=
     installed_rule=$(run uv run --locked --no-sync python -c '
 import sys, yaml
 for doc in yaml.safe_load_all(sys.stdin):
@@ -889,8 +892,10 @@ check_token_rule_after_failure() {
 check_token_rule_after() {
     [[ "$PROFILE" == full ]] || return 0
     local rule_name check_status=0 output
-    rule_name=$(run jq -er '.tokenRuleName' <<< "$CONTRACT")
-    [[ -n "$rule_name" ]] || fail 'Rendered full-profile platform manifest holds no token rule.'
+    if ! rule_name=$(run jq -er '.tokenRuleName' <<< "$CONTRACT") || [[ -z "$rule_name" ]]; then
+        print_vikunja_backup || true
+        fail 'Rendered full-profile platform manifest holds no token rule.'
+    fi
     output=$(bash "$ROOT/tools/scripts/check-token-rule.sh" "$KUBE_CONTEXT" "$RELEASE_NAME" "$NAMESPACE" "$rule_name" 2>&1) || check_status=$?
     if [[ "$check_status" -eq 0 ]]; then
         return 0

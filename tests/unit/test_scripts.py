@@ -4446,13 +4446,9 @@ def _seed_installed_token_rule(
         )
 
 
-def _last_stderr_line_text(stderr: str) -> str:
+def _last_stderr_line(stderr: str) -> str:
     lines = [line for line in stderr.splitlines() if line.strip()]
     return lines[-1] if lines else ""
-
-
-def _last_stderr_line(result: subprocess.CompletedProcess[str]) -> str:
-    return _last_stderr_line_text(result.stderr)
 
 
 def _seed_healthy_token_rule(
@@ -4674,7 +4670,7 @@ def test_deploy_token_rule_broken_before_exits_nonzero_with_last_line(
         harness.env["FAIL_STAGE"] = fail_stage
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode == 1, case
-    assert _last_stderr_line(result) == REMEMBERED_TOKEN_RULE_LINE
+    assert _last_stderr_line(result.stderr) == REMEMBERED_TOKEN_RULE_LINE
     assert "The status of the image policy follows" not in result.stderr
 
 
@@ -4687,7 +4683,7 @@ def test_deploy_token_rule_broken_before_clears_image_policy_note(
     assert result.returncode == 1
     assert "run the deploy again to settle it" not in result.stderr
     assert "The status of the image policy follows" not in result.stderr
-    assert _last_stderr_line(result) == REMEMBERED_TOKEN_RULE_LINE
+    assert _last_stderr_line(result.stderr) == REMEMBERED_TOKEN_RULE_LINE
 
 
 def test_deploy_token_rule_broken_before_and_later_step_fails(
@@ -4697,7 +4693,7 @@ def test_deploy_token_rule_broken_before_and_later_step_fails(
     harness.env["FAIL_STAGE"] = "substrate"
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode != 0
-    assert _last_stderr_line(result) == REMEMBERED_TOKEN_RULE_LINE
+    assert _last_stderr_line(result.stderr) == REMEMBERED_TOKEN_RULE_LINE
 
 
 def test_deploy_token_rule_different_after_stops_with_repair(
@@ -4753,7 +4749,7 @@ def test_deploy_token_rule_signal_during_upgrade_and_catchup_prints_last_line(
         harness, pid_file, {"FAKE_PLATFORM_PID_FILE": str(pid_file)}
     )
     assert rc1 == 143
-    assert _last_stderr_line_text(stderr1) == REMEMBERED_TOKEN_RULE_LINE
+    assert _last_stderr_line(stderr1) == REMEMBERED_TOKEN_RULE_LINE
 
     sub_pid_file = harness.root / "substrate.pid"
     rc2, stderr2 = _run_deploy_and_sigterm(
@@ -4766,4 +4762,4 @@ def test_deploy_token_rule_signal_during_upgrade_and_catchup_prints_last_line(
         },
     )
     assert rc2 == 143
-    assert _last_stderr_line_text(stderr2) == REMEMBERED_TOKEN_RULE_LINE
+    assert _last_stderr_line(stderr2) == REMEMBERED_TOKEN_RULE_LINE

@@ -32,7 +32,7 @@
 {{- end }}
 {{- if .Values.temporal.enabled }}
 {{- if empty .Values.networkPolicy.kubeApiServer.cidrs }}
-{{- fail "networkPolicy.kubeApiServer.cidrs must list at least one CIDR for the Kubernetes API server (port 6443) when temporal.enabled is true; find the endpoint addresses with: kubectl get endpointslice -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}'" }}
+{{- fail "networkPolicy.kubeApiServer.cidrs must list at least one CIDR for the Kubernetes API server (networkPolicy.kubeApiServer.port, default 6443) when temporal.enabled is true; find the endpoint addresses with: kubectl get endpointslice -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}'" }}
 {{- end }}
 {{- /* Only the frontend pod's own listeners count: every other role runs in its own pod and may use the same number. */}}
 {{- $frontend := include "platform.temporalRoles" . | fromJsonArray | first }}

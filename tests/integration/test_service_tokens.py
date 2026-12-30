@@ -417,6 +417,10 @@ def _guard_image(integration_env: IntegrationEnvironment) -> str:
     return str(guard["image"])
 
 
+def _apply_obj(contract: ClusterContract, obj: dict[str, Any]) -> None:
+    contract.kubectl("apply", "-f", "-", stdin=json.dumps(obj))
+
+
 def _pod_json(contract: ClusterContract, namespace: str, name: str) -> dict[str, Any]:
     return json.loads(
         contract.kubectl("get", "pod", name, "-n", namespace, "-o", "json").stdout
@@ -727,9 +731,6 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
     sa = "guard-sa"
     audience = f"guard-test-{suffix}.{ns}.svc/rule-check"
 
-    def apply_obj(obj: dict[str, Any]) -> None:
-        contract.kubectl("apply", "-f", "-", stdin=json.dumps(obj))
-
     policy_obj = {
         "apiVersion": "admissionregistration.k8s.io/v1",
         "kind": "ValidatingAdmissionPolicy",
@@ -774,7 +775,8 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
     try:
         contract.kubectl("create", "namespace", ns)
         contract.kubectl("create", "serviceaccount", sa, "-n", ns)
-        apply_obj(
+        _apply_obj(
+            contract,
             {
                 "apiVersion": "rbac.authorization.k8s.io/v1",
                 "kind": "Role",
@@ -787,9 +789,10 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
                         "verbs": ["create"],
                     }
                 ],
-            }
+            },
         )
-        apply_obj(
+        _apply_obj(
+            contract,
             {
                 "apiVersion": "rbac.authorization.k8s.io/v1",
                 "kind": "RoleBinding",
@@ -800,9 +803,10 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
                     "name": sa,
                 },
                 "subjects": [{"kind": "ServiceAccount", "name": sa, "namespace": ns}],
-            }
+            },
         )
-        apply_obj(
+        _apply_obj(
+            contract,
             {
                 "apiVersion": "v1",
                 "kind": "Service",
@@ -811,12 +815,13 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
                     "selector": {"app": "guard-pod"},
                     "ports": [{"name": "rpc", "port": 7233, "targetPort": 7233}],
                 },
-            }
+            },
         )
 
         # 1. Policy exists WITHOUT binding -> main container must not start, Service has no ready endpoints.
-        apply_obj(policy_obj)
-        apply_obj(
+        _apply_obj(contract, policy_obj)
+        _apply_obj(
+            contract,
             _guard_test_pod_manifest(
                 namespace=ns,
                 name="guard-pod",
@@ -824,7 +829,7 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
                 service_account=sa,
                 policy_name=policy_name,
                 audience=audience,
-            )
+            ),
         )
         _wait_for(
             lambda: "Restoring the rule" in _pod_logs(contract, ns, "guard-pod"),
@@ -840,7 +845,7 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
         ), f"frontend-stub started without binding: {main_statuses}"
 
         # 2. Add binding -> main container starts and Service gains ready endpoint.
-        apply_obj(binding_obj)
+        _apply_obj(contract, binding_obj)
         _wait_for(
             lambda: (
                 pod_ready(_pod_json(contract, ns, "guard-pod"))
@@ -860,7 +865,7 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
             timeout=150,
             message="guard pod stayed ready after binding was deleted",
         )
-        apply_obj(binding_obj)
+        _apply_obj(contract, binding_obj)
         _wait_for(
             lambda: (
                 pod_ready(_pod_json(contract, ns, "guard-pod"))
@@ -956,15 +961,13 @@ def test_token_guard_blocks_startup_on_unreachable_api_or_missing_ca(
     policy_name = f"guard-block-policy-{suffix}"
     audience = f"guard-block-{suffix}.{ns}.svc/rule-check"
 
-    def apply_obj(obj: dict[str, Any]) -> None:
-        contract.kubectl("apply", "-f", "-", stdin=json.dumps(obj))
-
     try:
         contract.kubectl("create", "namespace", ns)
         contract.kubectl("create", "serviceaccount", sa, "-n", ns)
 
         # Wrong API server address -> pod waits on /started and logs networkPolicy.kubeApiServer.cidrs.
-        apply_obj(
+        _apply_obj(
+            contract,
             _guard_test_pod_manifest(
                 namespace=ns,
                 name="guard-bad-api",
@@ -973,10 +976,11 @@ def test_token_guard_blocks_startup_on_unreachable_api_or_missing_ca(
                 policy_name=policy_name,
                 audience=audience,
                 api_server="https://127.0.0.1:1",
-            )
+            ),
         )
         # Missing CA bundle -> pod waits on /started and logs cannot read CA file.
-        apply_obj(
+        _apply_obj(
+            contract,
             _guard_test_pod_manifest(
                 namespace=ns,
                 name="guard-missing-ca",
@@ -985,7 +989,7 @@ def test_token_guard_blocks_startup_on_unreachable_api_or_missing_ca(
                 policy_name=policy_name,
                 audience=audience,
                 ca_file="/nonexistent/ca.crt",
-            )
+            ),
         )
         _wait_for(
             lambda: (
