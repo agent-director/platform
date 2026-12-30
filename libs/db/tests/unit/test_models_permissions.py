@@ -526,8 +526,13 @@ def test_tainted_at_is_monotonic_and_inherited_by_worker_child_runs(
     assert inherited == taint_time
 
     # Deleting a tainted run (to shed taint via DELETE + re-INSERT) fails (P0001),
-    # even if platform_app sets the transaction-local purge GUC.
+    # for both platform_app (even with purge GUC set) and a fresh owner session
+    # without agent_director.purge.
     err = error_of_sql(w.app_env, "DELETE FROM public.runs WHERE id = %s", (child_id,))
+    assert err is not None and err.sqlstate == "P0001"
+    err = error_of_sql(
+        w.owner_env, "DELETE FROM public.runs WHERE id = %s", (child_id,)
+    )
     assert err is not None and err.sqlstate == "P0001"
     with (
         pytest.raises(psycopg.Error) as exc,
@@ -536,6 +541,27 @@ def test_tainted_at_is_monotonic_and_inherited_by_worker_child_runs(
         run_sql(conn, "SET LOCAL agent_director.purge = 'on'")
         run_sql(conn, "DELETE FROM public.runs WHERE id = %s", (child_id,))
     assert exc.value.sqlstate == "P0001"
+
+    # Provenance columns on runs are immutable, so platform_app cannot insert an
+    # untainted child with origin='import' and flip it to origin='native'.
+    imp_child = make_id("run")
+    with connect(w.app_env) as conn:
+        run_sql(
+            conn,
+            "INSERT INTO public.runs (id, owner_id, project_id, parent_run_id,"
+            " temporal_workflow_id, temporal_run_id, status, origin,"
+            " import_batch_id, imported_at)"
+            " VALUES (%s, %s, %s, %s, 'wf-imp', 'tr-imp', 'running', 'import',"
+            " %s, now())",
+            (imp_child, w.owner_id, w.project_id, w.open_run_id, make_id("import")),
+        )
+    err = error_of_sql(
+        w.app_env,
+        "UPDATE public.runs SET origin = 'native', import_batch_id = NULL,"
+        " imported_at = NULL WHERE id = %s",
+        (imp_child,),
+    )
+    assert err is not None and err.sqlstate == "P0001"
 
 
 # --- Decision attribution triggers ----------------------------------------------------

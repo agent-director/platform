@@ -3500,6 +3500,9 @@ def _runs_audit() -> None:
             "workflow_version",
             "workflow_profile",
             "started_at",
+            "origin",
+            "import_batch_id",
+            "imported_at",
         ],
     )
     # A fork names a stored run, and the parent pointer is immutable, so the

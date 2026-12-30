@@ -2485,15 +2485,15 @@ def create_run_taint_triggers(op: Any) -> None:
         op,
         "agent_director_runs_tainted_no_delete",
         "",
-        """  IF OLD.tainted_at IS NOT NULL
-     AND NOT (
-       current_setting('agent_director.purge', true) = 'on'
+        f"""  IF OLD.tainted_at IS NOT NULL THEN
+    IF current_setting('{PURGE_GUC}', true) = 'on'
        AND pg_has_role(
          current_user,
          (SELECT c.relowner FROM pg_catalog.pg_class AS c WHERE c.oid = TG_RELID),
          'MEMBER'
-       )
-     ) THEN
+       ) THEN
+      RETURN OLD;
+    END IF;
     RAISE EXCEPTION 'tainted runs cannot be deleted outside a purge'
       USING ERRCODE = 'P0001';
   END IF;
