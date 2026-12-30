@@ -2074,25 +2074,36 @@ def operator_values_images(charts_dir: Path) -> set[str]:
         raise ImagePolicyError(f"{path.name} is not a YAML mapping")
     data = cast(dict[str, Any], loaded)
     dummy: Manifest = {"kind": "PostgresOperatorValues"}
-    found: set[str] = set()
     image = data.get("image")
-    if isinstance(image, dict):
-        img = cast(dict[str, Any], image)
-        registry = img.get("registry")
-        repository = img.get("repository")
-        tag = img.get("tag")
-        if (
-            isinstance(registry, str)
-            and isinstance(repository, str)
-            and isinstance(tag, str)
-        ):
-            found.add(policy_reference(f"{registry}/{repository}:{tag}", dummy))
+    if not isinstance(image, dict):
+        raise ImagePolicyError(f"{path.name} is missing an image mapping")
+    img = cast(dict[str, Any], image)
+    registry = img.get("registry")
+    repository = img.get("repository")
+    tag = img.get("tag")
+    if not (
+        isinstance(registry, str)
+        and registry
+        and isinstance(repository, str)
+        and repository
+        and isinstance(tag, str)
+        and tag
+    ):
+        raise ImagePolicyError(
+            f"{path.name} image must set non-empty string registry, repository, and tag"
+        )
     config = data.get("configGeneral")
-    if isinstance(config, dict):
-        docker_image = cast(dict[str, Any], config).get("docker_image")
-        if isinstance(docker_image, str):
-            found.add(policy_reference(docker_image, dummy))
-    return found
+    if not isinstance(config, dict):
+        raise ImagePolicyError(f"{path.name} is missing a configGeneral mapping")
+    docker_image = cast(dict[str, Any], config).get("docker_image")
+    if not isinstance(docker_image, str) or not docker_image:
+        raise ImagePolicyError(
+            f"{path.name} configGeneral.docker_image must be a non-empty string"
+        )
+    return {
+        policy_reference(f"{registry}/{repository}:{tag}", dummy),
+        policy_reference(docker_image, dummy),
+    }
 
 
 def render_chart(
@@ -2286,6 +2297,10 @@ def warn_cluster_status(
 
 
 def _validate_output_dir(out: Path) -> None:
+    if out.name in ("", ".", "..") or ".." in out.parts:
+        raise ImagePolicyError(
+            f"{out} is not a valid output directory path; pass a concrete directory name"
+        )
     if out.is_symlink():
         raise ImagePolicyError(f"{out} is a symlink; pass a new or empty directory")
     if out.exists():
@@ -2386,6 +2401,10 @@ def _publish_output_bundle(
     platform_values_file: Path,
     substrate_values_file: Path,
 ) -> None:
+    if out.name in ("", ".", "..") or ".." in out.parts:
+        raise ImagePolicyError(
+            f"{out} is not a valid output directory path; pass a concrete directory name"
+        )
     if out.is_symlink():
         raise ImagePolicyError(f"{out} is a symlink; pass a new or empty directory")
     out.parent.mkdir(parents=True, exist_ok=True)

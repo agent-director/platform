@@ -57,6 +57,7 @@
         "{workspaceRoot}/CONTRIBUTING.md",
         "{workspaceRoot}/architecture.md",
         "{workspaceRoot}/images/**/*",
+        "{workspaceRoot}/upgrades/**/*",
         "{workspaceRoot}/.github/workflows/**/*",
         "{workspaceRoot}/.schemas/**/*",
         "{workspaceRoot}/tools/contracts-codegen/**/*",

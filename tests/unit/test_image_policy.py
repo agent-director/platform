@@ -4814,6 +4814,8 @@ def test_approve_refuses_changed_digest_missing_image_added_override_and_bad_thi
             "  registry: ghcr.io\n"
             "  repository: zalando/postgres-operator\n"
             f"  tag: 'v2.0.3@sha256:{'a' * 64}'\n"
+            "configGeneral:\n"
+            f"  docker_image: ghcr.io/zalando/spilo-18:4.0@sha256:{'b' * 64}\n"
         ),
     )
     out7 = tmp_path / "out7"
@@ -4948,6 +4950,17 @@ def test_approve_checks_logins_and_non_empty_out_before_verification(
             sleep=lambda _: None,
             progress=lambda _: None,
         )
+    for bad_out in (Path("."), tmp_path / "a" / "b" / ".."):
+        with pytest.raises(ImagePolicyError, match="valid output directory"):
+            image_policy.approve(
+                version="0.2.0",
+                out=bad_out,
+                platform_values=[op_values],
+                root=env.repo,
+                runner=env,
+                sleep=lambda _: None,
+                progress=lambda _: None,
+            )
     assert env.calls == []
 
     # gh not logged in -> refused before crane or verification.
@@ -5076,6 +5089,25 @@ def test_approve_with_context_warns_on_report_mode_and_overdue_emergency(
         progress=clean_notes.append,
     )
     assert clean_notes == []
+
+    # Unreachable cluster during `approve --context` fails closed and writes nothing.
+    failing_world = world()
+    failing_world.hooks.append(lambda call: done(1, stderr="connection refused"))
+    env.cluster_world = failing_world
+    fail_out = tmp_path / "fail_cluster_out"
+    with pytest.raises(ImagePolicyError, match="connection refused"):
+        image_policy.approve(
+            version="0.2.0",
+            out=fail_out,
+            cluster=Cluster(CONTEXT, runner=env),
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            today=lambda: date(2026, 12, 30),
+            progress=lambda _: None,
+        )
+    assert not fail_out.exists()
 
 
 def test_approve_cli_rejects_invalid_combinations_and_off_main_commit(
@@ -5310,20 +5342,29 @@ def test_approve_verify_rendered_policy_refuses_weak_or_drifted_policy() -> None
             all_workload_images=expected,
         )
 
-    # Kind-only annotation enabled refused.
-    pair_tags = make_pair()
-    pair_tags["policy"]["metadata"]["annotations"] = {
-        "agent-director.io/image-policy-allows-tags": "true",
-        "agent-director.io/image-policy-includes-test-images": "false",
-    }
-    with pytest.raises(ImagePolicyError, match="kind-only switches"):
-        image_policy._verify_rendered_policy(
-            pair_tags["policy"],
-            pair_tags["binding"],
-            RELEASE,
-            expected_approved=expected,
-            all_workload_images=expected,
-        )
+    # Kind-only annotations enabled or missing refused.
+    bad_annotations: tuple[dict[str, str], ...] = (
+        {
+            "agent-director.io/image-policy-allows-tags": "true",
+            "agent-director.io/image-policy-includes-test-images": "false",
+        },
+        {
+            "agent-director.io/image-policy-allows-tags": "false",
+            "agent-director.io/image-policy-includes-test-images": "true",
+        },
+        {},
+    )
+    for annotations in bad_annotations:
+        pair_tags = make_pair()
+        pair_tags["policy"]["metadata"]["annotations"] = annotations
+        with pytest.raises(ImagePolicyError, match="kind-only switches"):
+            image_policy._verify_rendered_policy(
+                pair_tags["policy"],
+                pair_tags["binding"],
+                RELEASE,
+                expected_approved=expected,
+                all_workload_images=expected,
+            )
 
     # Non-digest tag reference in approved list refused.
     pair_tag_ref = make_pair(images_=[*IMAGES, "ghcr.io/agent-director/api:latest"])
@@ -5355,6 +5396,17 @@ def test_approve_verify_rendered_policy_refuses_weak_or_drifted_policy() -> None
             all_workload_images={IMAGES[0]},
         )
 
+    # Omitted verified image in rendered policy refused.
+    missing_verified = f"ghcr.io/agent-director/extra@sha256:{'e' * 64}"
+    with pytest.raises(ImagePolicyError, match="omitted verified images"):
+        image_policy._verify_rendered_policy(
+            pair_extra["policy"],
+            pair_extra["binding"],
+            RELEASE,
+            expected_approved=expected | {missing_verified},
+            all_workload_images=expected,
+        )
+
 
 def test_approve_operator_values_images_and_helper_edge_cases(tmp_path: Path) -> None:
     # Missing file returns empty set.
@@ -5376,12 +5428,37 @@ def test_approve_operator_values_images_and_helper_edge_cases(tmp_path: Path) ->
         f"ghcr.io/zalando/spilo-18@sha256:{'b' * 64}",
     }
 
-    # Invalid YAML and non-mapping root fail closed.
+    # Invalid YAML, non-mapping root, and partial/malformed fields fail closed.
     op_file.write_text("image: [unclosed\n", encoding="utf-8")
     with pytest.raises(ImagePolicyError, match="not valid YAML"):
         image_policy.operator_values_images(tmp_path)
     op_file.write_text("- not-a-mapping\n", encoding="utf-8")
     with pytest.raises(ImagePolicyError, match="not a YAML mapping"):
+        image_policy.operator_values_images(tmp_path)
+    op_file.write_text("configGeneral:\n  docker_image: x\n", encoding="utf-8")
+    with pytest.raises(ImagePolicyError, match="missing an image mapping"):
+        image_policy.operator_values_images(tmp_path)
+    op_file.write_text(
+        "image:\n  registry: ghcr.io\n  repository: zalando/op\n  tag: 2.0\n"
+        "configGeneral:\n  docker_image: x\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ImagePolicyError, match="non-empty string"):
+        image_policy.operator_values_images(tmp_path)
+    op_file.write_text(
+        "image:\n  registry: ghcr.io\n  repository: zalando/op\n"
+        f"  tag: 'v2.0.3@sha256:{'a' * 64}'\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ImagePolicyError, match="missing a configGeneral mapping"):
+        image_policy.operator_values_images(tmp_path)
+    op_file.write_text(
+        "image:\n  registry: ghcr.io\n  repository: zalando/op\n"
+        f"  tag: 'v2.0.3@sha256:{'a' * 64}'\n"
+        "configGeneral:\n  docker_image: ''\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ImagePolicyError, match="docker_image"):
         image_policy.operator_values_images(tmp_path)
 
     # first_party_overrides invalid YAML / non-mapping.
