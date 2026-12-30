@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from starlette.types import Message, Scope
 from typing_extensions import override
 
+from contracts.conventions import ErrorResponse
 from unified_api.main import (
     app,
     chat_proxy,
@@ -130,9 +131,74 @@ def test_internal_service_requires_token(
     assert client.get("/api/workflows/wf_123/state", headers=headers).status_code == 200
 
 
-def test_verify_admin_success(client: TestClient, mock_admin_allowlist: None) -> None:
+def test_verify_admin_success(
+    client: TestClient, mock_admin_allowlist: None, tmp_path: Path
+) -> None:
+    (tmp_path / "models.yaml").write_text("model_list: []\n")
     response = client.get("/api/config", headers=ADMIN_HEADERS)
     assert response.status_code == 200
+    assert response.json() == {"model_list": []}
+
+
+@pytest.mark.parametrize("source", ["", "# no settings\n", "{}"])
+def test_get_config_accepts_an_empty_file(
+    client: TestClient, mock_admin_allowlist: None, tmp_path: Path, source: str
+) -> None:
+    (tmp_path / "models.yaml").write_text(source)
+    response = client.get("/api/config", headers=ADMIN_HEADERS)
+    assert response.status_code == 200
+    assert response.json() == {}
+
+
+@pytest.mark.parametrize(
+    "source,detail",
+    [
+        (None, "LiteLLM configuration not found"),
+        (b"secret-value: [unclosed", "Malformed LiteLLM configuration"),
+        (b"secret-value: 2026-01-01", "Malformed LiteLLM configuration"),
+        (b"secret-value: &a [*a]", "Malformed LiteLLM configuration"),
+        (b"secret-value: \xff", "Malformed LiteLLM configuration"),
+    ],
+    ids=["missing", "syntax", "non-json", "recursive", "encoding"],
+)
+def test_get_config_reports_a_missing_or_malformed_file(
+    client: TestClient,
+    mock_admin_allowlist: None,
+    tmp_path: Path,
+    source: bytes | None,
+    detail: str,
+) -> None:
+    if source is not None:
+        (tmp_path / "models.yaml").write_bytes(source)
+    response = client.get("/api/config", headers=ADMIN_HEADERS)
+    assert response.status_code == 503
+    assert response.json() == {"detail": detail, "code": "unavailable"}
+
+
+def test_get_config_invalidates_warm_cache_when_file_breaks_or_vanishes(
+    client: TestClient, mock_admin_allowlist: None, tmp_path: Path
+) -> None:
+    config_file = tmp_path / "models.yaml"
+    config_file.write_text("model_list: []\n")
+    warm = client.get("/api/config", headers=ADMIN_HEADERS)
+    assert warm.status_code == 200
+    assert warm.json() == {"model_list": []}
+
+    config_file.write_bytes(b"secret-value: [unclosed")
+    corrupt = client.get("/api/config", headers=ADMIN_HEADERS)
+    assert corrupt.status_code == 503
+    assert corrupt.json() == {
+        "detail": "Malformed LiteLLM configuration",
+        "code": "unavailable",
+    }
+
+    config_file.unlink()
+    missing = client.get("/api/config", headers=ADMIN_HEADERS)
+    assert missing.status_code == 503
+    assert missing.json() == {
+        "detail": "LiteLLM configuration not found",
+        "code": "unavailable",
+    }
 
 
 def test_verify_admin_forbidden(client: TestClient, mock_admin_allowlist: None) -> None:
@@ -294,6 +360,47 @@ def test_chat_proxy_relays_compressed_responses_readably(client: TestClient) -> 
         )
     assert response.headers["content-encoding"] == "gzip"
     assert response.content == body
+
+
+@pytest.mark.parametrize(
+    "upstream_status,status,code",
+    [
+        (400, 400, "bad_request"),
+        (401, 401, "unauthenticated"),
+        (408, 422, "validation_failed"),
+        (429, 429, "rate_limited"),
+        (500, 503, "unavailable"),
+        (503, 503, "unavailable"),
+        (529, 503, "unavailable"),
+    ],
+)
+def test_chat_proxy_returns_upstream_errors_as_envelopes(
+    client: TestClient, upstream_status: int, status: int, code: str
+) -> None:
+    upstream = httpx.Response(
+        upstream_status,
+        headers={
+            "content-encoding": "gzip",
+            "content-type": "text/event-stream",
+            "retry-after": "7",
+            "x-upstream-detail": "secret-upstream-value",
+        },
+        stream=httpx.ByteStream(gzip.compress(b"secret-upstream-value")),
+    )
+    with patch("httpx.AsyncClient.send", new_callable=AsyncMock) as mock_send:
+        mock_send.return_value = upstream
+        response = client.post(
+            "/v1/chat/completions", content=b"{}", headers=USER_HEADERS
+        )
+    assert response.status_code == status
+    assert response.headers["content-type"] == "application/json"
+    assert response.headers["retry-after"] == "7"
+    assert "content-encoding" not in response.headers
+    assert "x-upstream-detail" not in response.headers
+    body = ErrorResponse.model_validate(response.json())
+    assert body.code == code
+    assert "secret-upstream-value" not in response.text
+    assert upstream.is_closed
 
 
 def test_chat_proxy_waits_longer_than_every_litellm_attempt(client: TestClient) -> None:
@@ -696,6 +803,26 @@ def test_cors_uses_canonical_validated_origin(
         )
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "https://ui.example"
+
+
+@pytest.mark.parametrize(
+    "configured,browser",
+    [
+        (
+            "https://[2001:0DB8:0000:0000:0000:0000:0000:0001]:443",
+            "https://[2001:db8::1]",
+        ),
+        ("http://[::ffff:127.0.0.1]:3000", "http://[::ffff:7f00:1]:3000"),
+    ],
+)
+def test_cors_canonicalizes_ipv6_origins(configured: str, browser: str) -> None:
+    settings = Settings(
+        litellm_url="http://models.test:4321", allowed_origins=(configured,)
+    )
+    assert settings.allowed_origins == (browser,)
+    with TestClient(create_app(settings)) as client:
+        response = client.get("/health", headers={"Origin": browser})
+    assert response.headers["access-control-allow-origin"] == browser
 
 
 def alias_document(levels: int) -> str:

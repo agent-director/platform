@@ -198,6 +198,31 @@ def test_origin_case_and_default_port_normalization() -> None:
             assert res.status_code == 200, origin
 
 
+@pytest.mark.parametrize(
+    "configured", ["https://[2001:db8::1]", "https://[2001:0DB8:0:0:0:0:0:1]:443"]
+)
+def test_ipv6_origin_spellings_are_equal(configured: str) -> None:
+    with _app_client(public_origin=configured) as client:
+        for host, status in (
+            ("[2001:db8::1]", 200),
+            ("[2001:0db8:0000:0000:0000:0000:0000:0001]:443", 200),
+            ("[2001:DB8:0::1]", 200),
+            ("[2001:db8::2]", 403),
+            ("[2001:db8::1]:8443", 403),
+            ("[v1.a:b]", 403),
+        ):
+            for headers in (
+                {"Origin": f"https://{host}"},
+                {"Referer": f"https://{host}/dashboard"},
+            ):
+                res = client.post(
+                    "/api/workflows",
+                    json=WORKFLOW_BODY,
+                    headers={**AUTH, **CSRF_OK, **headers},
+                )
+                assert res.status_code == status, headers
+
+
 def test_csrf_fails_closed_when_no_origin_configured(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -503,6 +528,18 @@ def test_cors_preflight_default_empty_and_explicit_allowlist() -> None:
         assert allowed.status_code == 200
         assert allowed.headers["access-control-allow-origin"] == "http://localhost:3000"
         assert "access-control-allow-credentials" not in allowed.headers
+
+        credentials = client.options(
+            "/v1/chat/completions",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": (
+                    "authorization, content-type, x-litellm-api-key, x-platform-csrf"
+                ),
+            },
+        )
+        assert credentials.status_code == 200
 
         disallowed_header = client.options(
             "/api/workflows",

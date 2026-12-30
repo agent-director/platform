@@ -351,8 +351,11 @@ def test_bounded_detail_handles_non_string_empty_and_overlong_details() -> None:
 
 
 def test_unhandled_exception_in_middleware_returns_503_without_leaking() -> None:
+    allowed = "http://localhost:3000"
     settings = Settings(
-        litellm_url="http://localhost:4000", public_origin=PUBLIC_ORIGIN
+        litellm_url="http://localhost:4000",
+        public_origin=PUBLIC_ORIGIN,
+        allowed_origins=(allowed,),
     )
     app = create_app(settings)
 
@@ -367,7 +370,13 @@ def test_unhandled_exception_in_middleware_returns_503_without_leaking() -> None
 
     app.add_middleware(CrashingMiddleware)
     with TestClient(app, raise_server_exceptions=False) as client:
-        res = client.get("/_test/mw-crash")
+        res = client.get("/_test/mw-crash", headers={"Origin": allowed})
+        foreign = client.get(
+            "/_test/mw-crash", headers={"Origin": "https://evil.example"}
+        )
+    assert res.headers["access-control-allow-origin"] == allowed
+    assert foreign.status_code == 503
+    assert "access-control-allow-origin" not in foreign.headers
     assert res.status_code == 503
     body = ErrorResponse.model_validate(res.json())
     assert body.code == ErrorCode.unavailable
@@ -392,6 +401,32 @@ def test_unhandled_exception_returns_503_and_never_leaks_internals() -> None:
     assert body.code == ErrorCode.unavailable
     for leak in ("Traceback", "RuntimeError", "SELECT", "/etc/secret", "password"):
         assert leak not in res.text
+
+
+def test_unhandled_exception_keeps_cors_headers_and_is_logged_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    allowed = "http://localhost:3000"
+    app = create_app(
+        Settings(litellm_url="http://localhost:4000", allowed_origins=(allowed,))
+    )
+
+    @app.get("/_test/crash")
+    def _crash() -> None:
+        raise RuntimeError("SECRET_INTERNAL_STATE")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        res = client.get("/_test/crash", headers={"Origin": allowed})
+        foreign = client.get("/_test/crash", headers={"Origin": "https://evil.example"})
+    assert res.headers["access-control-allow-origin"] == allowed
+    assert "access-control-allow-origin" not in foreign.headers
+    for response in (res, foreign):
+        assert response.status_code == 503
+        body = ErrorResponse.model_validate(response.json())
+        assert body.code == ErrorCode.unavailable
+        assert "SECRET_INTERNAL_STATE" not in response.text
+    logged = [r for r in caplog.records if r.name == "unified_api.errors"]
+    assert len(logged) == 2  # One for each request.
 
 
 def test_invalid_yaml_syntax_and_non_json_types_do_not_echo_input_or_internals() -> (
