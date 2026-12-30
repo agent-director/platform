@@ -73,7 +73,7 @@ lint:
 	$(RUN) prek run --all-files
 
 # Commit gates Nx does not own (whitespace/EOF/syntax, actions-lock, betterleaks, actionlint, hadolint).
-lint-residual:
+lint-residual: scan-secrets
 	$(RUN) prek run --all-files $(addprefix --skip ,$(NX_OWNED_HOOKS))
 
 format:
@@ -229,6 +229,18 @@ scan-secrets:
 
 scan-secrets-staged:
 	git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ | $(RUN) betterleaks stdin --git-diff --redact --config .betterleaks.toml
+	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
+	git diff --cached --no-renames --numstat -z --diff-filter=AM > "$$tmp/numstat.z"; \
+	count=0; \
+	while IFS=$$'\t' read -r -d '' added deleted path; do \
+	  [[ "$$added" == "-" && "$$deleted" == "-" ]] || continue; \
+	  mkdir -p "$$tmp/staged/$$(dirname -- "$$path")"; \
+	  git cat-file blob ":0:$$path" > "$$tmp/staged/$$path"; \
+	  count=$$((count + 1)); \
+	done < "$$tmp/numstat.z"; \
+	if [[ "$$count" -gt 0 ]]; then \
+	  $(RUN) betterleaks fs "$$tmp/staged" --redact --config .betterleaks.toml; \
+	fi
 
 TRIVY_IMAGE_FLAGS ?=
 

@@ -470,7 +470,19 @@ capture canary scratch "$CANARY" "$DUMMY/.cache/bin/betterleaks" git . --no-bann
 has_regex "$CAPTURE_LOG" 'leaks found: 1([^0-9]|$)' || die "betterleaks should report the canary token and nothing else; see $CAPTURE_LOG"
 has_regex "$E2E/canary-report.json" '"path": "tests/nexus/histories/canary\.json"' \
     || die "betterleaks reported something other than the canary file; see $E2E/canary-report.json"
-note "betterleaks reports a token planted in a recorded history (staged and committed) and not the history itself"
+# A staged binary archive holding the canary must also be caught by scan-secrets-staged.
+CANARY_ARCHIVE="$E2E/canary-archive"
+mkdir -p "$CANARY_ARCHIVE"
+scratch "$CANARY_ARCHIVE" git init -q
+tar -czf "$CANARY_ARCHIVE/bundle.tar.gz" -C "$CANARY/tests/nexus/histories" canary.json
+scratch "$CANARY_ARCHIVE" git add bundle.tar.gz
+ln -s "$DUMMY/.cache" "$CANARY_ARCHIVE/.cache"
+capture canary-staged-archive scratch "$CANARY_ARCHIVE" make -f "$DUMMY/Makefile" scan-secrets-staged
+[ "$CAPTURE_RC" -ne 0 ] || die "make scan-secrets-staged did not fail on a staged archive holding a canary; see $CAPTURE_LOG"
+has_regex "$CAPTURE_LOG" 'leaks found: 1([^0-9]|$)' \
+    || die "make scan-secrets-staged should report the canary inside the staged archive; see $CAPTURE_LOG"
+rm -f "$CANARY_ARCHIVE/.cache"
+note "betterleaks reports a token planted in a recorded history (staged, archived, and committed) and not the history itself"
 
 # publish refuses dev before it builds anything: this run has no docker image to scan.
 capture publish-dev dummy_make publish VERSION=dev

@@ -143,6 +143,19 @@ scan-secrets-staged: require-tools
 	set -euo pipefail; \
 	git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ \
 		| .cache/bin/betterleaks stdin --git-diff --no-banner --redact
+	@set -euo pipefail; \
+	tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
+	git diff --cached --no-renames --numstat -z --diff-filter=AM > "$$tmp/numstat.z"; \
+	count=0; \
+	while IFS=$$'\t' read -r -d '' added deleted path; do \
+		[[ "$$added" == "-" && "$$deleted" == "-" ]] || continue; \
+		mkdir -p "$$tmp/staged/$$(dirname -- "$$path")"; \
+		git cat-file blob ":0:$$path" > "$$tmp/staged/$$path"; \
+		count=$$((count + 1)); \
+	done < "$$tmp/numstat.z"; \
+	if [[ "$$count" -gt 0 ]]; then \
+		.cache/bin/betterleaks fs "$$tmp/staged" --no-banner --redact; \
+	fi
 
 # The authoritative check is the platform validator, run from the platform commit
 # this repository was rendered from. The JSON Schema check that follows is a partial
