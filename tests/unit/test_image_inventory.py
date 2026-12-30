@@ -1707,6 +1707,102 @@ def test_review_counts_fixable_findings_as_information(
         assert "--skip-java-db-update" in scan
 
 
+COMMIT = "1" * 40
+OTHER_COMMIT = "2" * 40
+
+
+def test_verify_publisher_source_commit_accepts_matching_attestation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tools = FakeTools(attestation(sourceRepositoryDigest=COMMIT))
+    assert (
+        run_verify(
+            tmp_path, tools, None, f"{SIGNED}@{DIGEST}", "--source-commit", COMMIT
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    assert json.loads(out) == {
+        "image": f"{SIGNED}@{DIGEST}",
+        "status": "verified",
+        "publisher": "example/signed",
+        "source_ref": "refs/heads/main",
+        "signer_workflow": "example/signed/.github/workflows/release.yml",
+        "source_commit": COMMIT,
+    }
+
+
+@pytest.mark.parametrize(
+    "results",
+    [
+        pytest.param(
+            [attestation(sourceRepositoryDigest=OTHER_COMMIT)], id="wrong-commit"
+        ),
+        pytest.param([attestation()], id="missing-commit"),
+        pytest.param(
+            [
+                attestation(
+                    sourceRepositoryDigest=COMMIT, githubWorkflowTrigger="schedule"
+                ),
+                attestation(sourceRepositoryDigest=OTHER_COMMIT),
+            ],
+            id="split-across-two-results",
+        ),
+    ],
+)
+def test_verify_publisher_source_commit_refuses_mismatch_or_split(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    results: list[dict[str, Any]],
+) -> None:
+    tools = FakeTools(*results)
+    assert (
+        run_verify(
+            tmp_path, tools, None, f"{SIGNED}@{DIGEST}", "--source-commit", COMMIT
+        )
+        == 1
+    )
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "source commit" in err or "trigger" in err
+
+
+def test_verify_publisher_source_commit_refuses_bad_sha(tmp_path: Path) -> None:
+    tools = FakeTools(attestation(sourceRepositoryDigest=COMMIT))
+    assert (
+        run_verify(
+            tmp_path, tools, None, f"{SIGNED}@{DIGEST}", "--source-commit", "not-a-sha"
+        )
+        == 1
+    )
+    assert tools.calls == []
+
+
+def test_verify_publisher_source_commit_with_exception_proves_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tools = FakeTools()
+    assert (
+        run_verify(
+            tmp_path,
+            tools,
+            publishers(exception()),
+            f"{SIGNED}@{DIGEST}",
+            "--source-commit",
+            COMMIT,
+        )
+        == 3
+    )
+    out = capsys.readouterr().out
+    assert json.loads(out) == {
+        "image": f"{SIGNED}@{DIGEST}",
+        "status": "exception",
+        "reason": "The publisher does not sign this image.",
+    }
+    assert tools.calls == []
+
+
 @pytest.mark.parametrize(
     "tools",
     [

@@ -529,6 +529,19 @@ Accept only 0. Any other code, such as 2 for a wrong argument, is a refusal too.
 
 A private repository on the GitHub Free plan cannot create attestations, so its images need an `exception`.
 
+### Checking a toolkit release
+`tools/scripts/toolkit_import.py` checks a tagged toolkit release on a workstation and writes a `ToolkitLock` JSON file with mode `0600`. It verifies that the tag points to a commit on the repository's default branch, validates `definitions/` (accepting stdio integrations with `transport.image` only), resolves each image digest, verifies the publisher attestation against that commit and runs the Trivy scan gate for `linux/amd64`, pulls and inspects the image (refusing images that declare `VOLUME`), lists its tools in an isolated container without network, checks tool version conformance against other releases when `tools.json` is present, and writes the lock file together with its SHA-256.
+
+```sh
+mise exec -- uv run --locked tools/scripts/toolkit_import.py \
+    agent-director/toolkit-core v0.1.0 --out toolkit-core.lock.json
+```
+
+- **Approved public publishers** live in [`tools/scripts/toolkit-publishers.yaml`](tools/scripts/toolkit-publishers.yaml) using the same `publishers:` format as `verify-publisher`. To add a public toolkit, add an entry naming its exact image repository and `verified` trust block.
+- **Private toolkits** do not belong in `tools/scripts/toolkit-publishers.yaml`. Keep their publishers file outside this repository and pass it with `--publishers FILE`.
+- **Unsigned images (`--approve-image DIGEST`):** when a publisher entry uses `exception`, `toolkit_import.py` prints the repository, commit, image, digest, reason, and a warning that nothing proves the image was built from that commit, then stops. Re-run with `--approve-image sha256:<digest>` only after you have verified that exact digest yourself.
+- **Recommended tag ruleset:** for a tag push, GitHub Actions runs the workflow file of the tagged commit, so someone who can push a tag without merging could tag an unreviewed commit and still obtain a valid attestation. `toolkit_import.py` therefore checks that the commit is on the repository's default branch; as a second layer, configure a GitHub tag ruleset on toolkit repositories restricting who can create or move `v*` tags.
+
 ### Reviewing image exceptions
 `Image Exceptions` runs every week and keeps one open issue with the label `image-exceptions`. It closes the issue when nothing is left. An expired `review_by` date never fails a pull request; only this issue shows it. The issue also gives the number of fixable CRITICAL and HIGH vulnerabilities of each pinned image, for information. To print the same report, run `mise exec -- uv run --locked tools/scripts/image_inventory.py review-exceptions`. Each line means:
 
