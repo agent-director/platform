@@ -1757,7 +1757,9 @@ def test_integration_local_source_runs_the_same_commands_as_build_images_false(
         harness.env["FAIL_STAGE"] = "pytest"
         if image_source is not None:
             harness.env["IMAGE_SOURCE"] = image_source
-        assert harness.run("test-integration.sh", "owned-unit").returncode != 0
+        result = harness.run("test-integration.sh", "owned-unit")
+        # The fake pytest's own status: a run that stops earlier has no full list.
+        assert result.returncode == 50, result.stderr
         # The root, the random suffix of mktemp names and the throwaway backup
         # recipient differ per run, and commands in pipelines are logged in either order.
         return sorted(
@@ -1775,6 +1777,32 @@ def test_integration_local_source_runs_the_same_commands_as_build_images_false(
     assert commands("local") == legacy
     assert any(c.startswith("docker image inspect") for c in legacy)
     assert any(c.startswith("kind load docker-image") for c in legacy)
+
+
+def test_integration_run_owned_survives_a_timeout_inside_the_handshake(
+    harness: ScriptHarness,
+) -> None:
+    """A read that times out drops the bytes it already took from the FIFO."""
+    harness.stub_deploy()
+    harness.env["FAIL_STAGE"] = "pytest"
+    # Split the child's handshake write across a 1.5s gap so bash's `read -t 1`
+    # times out mid-line and drops the first byte it already read from the FIFO.
+    fake_perl = harness.root / "bin/perl"
+    fake_perl.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "args = list(sys.argv[1:])\n"
+        "if len(args) >= 2 and args[0] == '-e':\n"
+        "    args[1] = args[1].replace(\n"
+        "        'print $fh \"$$\\n$$\\n\"',\n"
+        '        \'syswrite($fh, substr("$$", 0, 1)); select(undef, undef, undef, 1.5); syswrite($fh, substr("$$", 1) . "\\n$$\\n")\',\n'
+        "    )\n"
+        "os.execv('/usr/bin/perl', ['/usr/bin/perl', *args])\n",
+        encoding="utf-8",
+    )
+    fake_perl.chmod(0o755)
+    result = harness.run("test-integration.sh", "owned-unit")
+    assert result.returncode == 50, result.stderr
 
 
 def test_integration_help_lists_the_image_environment() -> None:

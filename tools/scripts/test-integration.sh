@@ -185,6 +185,13 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# A read that times out inside a line loses what it took (bash 3.2) or leaves only the rest for the next read, so
+# the child sends its line twice and the second one replaces a damaged first one.
+read_ready() {
+    IFS= read -r -t 1 ready_pgid <&3 || return 1
+    [[ "$ready_pgid" == "$OWNED_PID" ]] || IFS= read -r -t 1 ready_pgid <&3 || true
+}
+
 # Isolate each child synchronously from the child side so only one process calls
 # setpgrp, group ownership is confirmed before the command runs, and surviving
 # grandchildren are stopped while the leader still pins the process group ID.
@@ -201,7 +208,7 @@ run_owned() {
         setpgrp(0, 0) or die "setpgrp failed: $!\n";
         getpgrp(0) == $$ or die "pgrp mismatch\n";
         open(my $fh, ">&=", 9) or die "ready fd failed: $!\n";
-        print $fh "$$\n" or die "ready write failed: $!\n";
+        print $fh "$$\n$$\n" or die "ready write failed: $!\n";
         close($fh) or die "ready close failed: $!\n";
         $SIG{INT} = "DEFAULT";
         $SIG{QUIT} = "DEFAULT";
@@ -283,9 +290,9 @@ run_owned() {
     ' -- "$@" 3<&- 9>"$ready_fifo" &
     OWNED_PID=$!
     for ((attempt=0; attempt<30; attempt++)); do
-        if IFS= read -r -t 1 ready_pgid <&3; then break; fi
+        if read_ready; then break; fi
         if ! job_active "$OWNED_PID" || ! target_alive pid "$OWNED_PID"; then
-            IFS= read -r -t 1 ready_pgid <&3 || true
+            read_ready || true
             break
         fi
     done
