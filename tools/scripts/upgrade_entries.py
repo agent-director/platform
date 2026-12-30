@@ -44,7 +44,7 @@ CHANGE_KINDS = ("column", "table", "secret", "volume", "workflow")
 MAX_TEXT = 500
 # A title that means to mark a breaking change and misses the conventional pattern, such as
 # `Feat!: x`, `feat-x!: y` or `feat!(api): x`. A quote starts the title of a revert.
-MISPLACED_MARK = re.compile(r"[^:\"]*(?:!\s*:|:!)|[A-Za-z]+\s*!\s*\([^()]*\)\s*:")
+MISPLACED_MARK = re.compile(r"[^:\"]*(?:!\s*:|:!)|[A-Za-z0-9_-]+\s*!\s*\([^()]*\)\s*:")
 HEADING = "## Breaking changes and upgrade steps"
 
 
@@ -254,53 +254,61 @@ def render(entries: Sequence[Entry]) -> str:
 # --- Rules for a change -----------------------------------------------------
 
 
-def current_releases(root: Path, base: str) -> list[tuple[str, dict[str, EntryFiles]]]:
+VersionTags = Sequence[tuple[tuple[int, int, int], str]]
+ReleaseSnapshot = tuple[str, dict[str, EntryFiles]]
+FilesKey = frozenset[tuple[str, tuple[str, str]]]
+
+
+def _files_key(files: EntryFiles) -> FilesKey:
+    return frozenset(files.items())
+
+
+def _release_commit_label(subject: str, newest: tuple[int, int, int]) -> str | None:
+    match = release.RELEASE_COMMIT.fullmatch(subject)
+    if (
+        match
+        and release.SEMVER.fullmatch(match[1])
+        and release.parse_version(match[1]) > newest
+    ):
+        return f"the release commit of {match[1]}"
+    return None
+
+
+def current_releases(
+    root: Path, base: str, *, tags: VersionTags | None = None
+) -> list[ReleaseSnapshot]:
     """The entries of the newest release and of the one in preparation, if they exist.
 
     A release in preparation is the newest release commit on ``base`` whose version is
     above every tag. Its content is fixed, although its tag follows hours later. A version
     that was skipped looks the same until the next one is tagged.
     """
-    found: list[tuple[str, dict[str, EntryFiles]]] = []
-    tags = release.version_tags(root)
-    newest, tag = tags[-1] if tags else ((0, 0, 0), None)
+    found: list[ReleaseSnapshot] = []
+    version_tags = release.version_tags(root) if tags is None else tags
+    newest, tag = version_tags[-1] if version_tags else ((0, 0, 0), None)
     if tag is not None:
         found.append((tag, entries_at(root, f"refs/tags/{tag}")))
     for commit in release.changes(root, tag, base):
-        match = release.RELEASE_COMMIT.fullmatch(commit.subject)
-        if (
-            match
-            and release.SEMVER.fullmatch(match[1])
-            and release.parse_version(match[1]) > newest
-        ):
-            label = f"the release commit of {match[1]}"
+        if label := _release_commit_label(commit.subject, newest):
             found.append((label, entries_at(root, commit.sha)))
             break
     return found
 
 
-def older_releases(root: Path) -> list[tuple[str, dict[str, EntryFiles]]]:
+def older_releases(
+    root: Path, *, tags: VersionTags | None = None
+) -> list[ReleaseSnapshot]:
     """The entries of every release before the newest one."""
-    return [
-        (tag, entries_at(root, f"refs/tags/{tag}"))
-        for _, tag in release.version_tags(root)[:-1]
-    ]
+    version_tags = release.version_tags(root) if tags is None else tags
+    return [(tag, entries_at(root, f"refs/tags/{tag}")) for _, tag in version_tags[:-1]]
 
 
-def check_against_releases(root: Path, base: str, source: release.Source) -> None:
-    """Fail when a change breaks the entries that an upgrade from a release relies on.
-
-    Only what the change itself does counts, so an entry that is already on the base
-    never blocks an unrelated change. Before the first release commit everything is
-    allowed, because nobody upgrades from an earlier state.
-    """
-    current = current_releases(root, base)
-    if not current:
-        return
-    before, now = entries_at(root, base), entry_files(source)
-    # Only a tag proves which version was released. Without one, any prepared version may
-    # still be the first, also one that lacks the entry.
-    released = current[0][1] if release.version_tags(root) else {}
+def _check_deleted_entries(
+    before: Mapping[str, EntryFiles],
+    now: Mapping[str, EntryFiles],
+    released: Mapping[str, EntryFiles],
+    current: Sequence[ReleaseSnapshot],
+) -> None:
     for name in sorted(before.keys() - released.keys() - now.keys()):
         # A release commit fixes the text of the entries it contains.
         fixed = any(name in entries for _, entries in current)
@@ -310,34 +318,84 @@ def check_against_releases(root: Path, base: str, source: release.Source) -> Non
             "contains it; keep it until then. If its change was reverted, "
             f"{advice} to say so"
         )
-    older = older_releases(root)
+
+
+def _index_releases(
+    releases: Sequence[ReleaseSnapshot],
+) -> tuple[dict[str, str], dict[FilesKey, tuple[str, str]]]:
+    by_name: dict[str, str] = {}
+    by_content: dict[FilesKey, tuple[str, str]] = {}
+    for label, entries in releases:
+        for old_name, old_files in entries.items():
+            by_name.setdefault(old_name, label)
+            by_content.setdefault(_files_key(old_files), (label, old_name))
+    return by_name, by_content
+
+
+def _check_entry_against_releases(
+    entry: Entry,
+    files: EntryFiles,
+    by_name: Mapping[str, str],
+    by_content: Mapping[FilesKey, tuple[str, str]],
+    current_label: str,
+) -> None:
+    # The notes and the pending list go by name, so new text under a name that is
+    # already released would reach nobody, and old text under a new name would be
+    # announced again.
+    if label := by_name.get(entry.name):
+        raise release.ReleaseError(
+            f"{entry.path}: {label} already contains an entry of this name; "
+            "leave that one as it is and write a new one"
+        )
+    if match := by_content.get(_files_key(files)):
+        label, old_name = match
+        raise release.ReleaseError(
+            f"{entry.path}: repeats {DIRECTORY}/{release.one_line(old_name)}, "
+            f"which {label} already contains"
+        )
+    if entry.data == "not-carried":
+        raise release.ReleaseError(
+            f'{entry.path}: data = "not-carried" is allowed only before the first '
+            f"release, and there is {current_label}"
+        )
+
+
+def check_against_releases(
+    root: Path,
+    base: str,
+    source: release.Source,
+    *,
+    tags: VersionTags | None = None,
+    current: Sequence[ReleaseSnapshot] | None = None,
+    older: Sequence[ReleaseSnapshot] | None = None,
+) -> None:
+    """Fail when a change breaks the entries that an upgrade from a release relies on.
+
+    Only what the change itself does counts, so an entry that is already on the base
+    never blocks an unrelated change. Before the first release commit everything is
+    allowed, because nobody upgrades from an earlier state.
+    """
+    version_tags = release.version_tags(root) if tags is None else tags
+    active = (
+        current_releases(root, base, tags=version_tags) if current is None else current
+    )
+    if not active:
+        return
+    before, now = entries_at(root, base), entry_files(source)
+    # Only a tag proves which version was released. Without one, any prepared version may
+    # still be the first, also one that lacks the entry.
+    released = active[0][1] if version_tags else {}
+    _check_deleted_entries(before, now, released, active)
+    history = older_releases(root, tags=version_tags) if older is None else older
+    by_name, by_content = _index_releases([*active, *history])
     # A revert may bring an entry back, but only one that the last release still has. The
     # notes after that release would announce any other one again.
-    unchanged = [before, current[-1][1]]
+    unchanged = (before, active[-1][1])
     for name, files in sorted(now.items()):
         if any(files == known.get(name) for known in unchanged):
             continue
         entry = read_entry(source, name, files)
-        for label, entries in [*current, *older]:
-            # The notes and the pending list go by name, so new text under a name that is
-            # already released would reach nobody, and old text under a new name would be
-            # announced again.
-            if name in entries:
-                raise release.ReleaseError(
-                    f"{entry.path}: {label} already contains an entry of this name; "
-                    "leave that one as it is and write a new one"
-                )
-            for old_name, old_files in entries.items():
-                if files == old_files:
-                    raise release.ReleaseError(
-                        f"{entry.path}: repeats {DIRECTORY}/{release.one_line(old_name)}, "
-                        f"which {label} already contains"
-                    )
-        if entry.data == "not-carried":
-            raise release.ReleaseError(
-                f'{entry.path}: data = "not-carried" is allowed only before the first '
-                f"release, and there is {current[-1][0]}"
-            )
+        _check_entry_against_releases(entry, files, by_name, by_content, active[-1][0])
 
 
 def breaking_mark(subject: str, body: str) -> str | None:
@@ -358,19 +416,34 @@ def breaking_mark(subject: str, body: str) -> str | None:
     return None
 
 
-def adds_entry(root: Path, base: str, source: release.Source) -> bool:
+def adds_entry(
+    root: Path,
+    base: str,
+    source: release.Source,
+    *,
+    tags: VersionTags | None = None,
+    current: Sequence[ReleaseSnapshot] | None = None,
+    older: Sequence[ReleaseSnapshot] | None = None,
+) -> bool:
     """Whether ``source`` has a new entry.
 
     One that is renamed, copied or brought back from a release is not new.
     """
-    released = [*current_releases(root, base), *older_releases(root)]
-    known = [entries_at(root, base), *(entries for _, entries in released)]
-    old = [files for entries in known for files in entries.values()]
-    now = entry_files(source)
-    return any(
-        now[entry.name] not in old
-        for entry in pending(release.GitCommit(root, base), source)
+    version_tags = release.version_tags(root) if tags is None else tags
+    active = (
+        current_releases(root, base, tags=version_tags) if current is None else current
     )
+    history = older_releases(root, tags=version_tags) if older is None else older
+    base_entries = entries_at(root, base)
+    known = [base_entries, *(entries for _, entries in (*active, *history))]
+    old = {_files_key(files) for entries in known for files in entries.values()}
+    now = entry_files(source)
+    for name, files in sorted(now.items()):
+        if name not in base_entries:
+            read_entry(source, name, files)
+            if _files_key(files) not in old:
+                return True
+    return False
 
 
 def read_pull_request(path: Path) -> tuple[str, str]:
@@ -405,22 +478,36 @@ def require_for_commits(root: Path, base: str) -> None:
     chain = release.first_parent(root, "HEAD")
     if base not in chain:
         raise release.ReleaseError(f"{base} is not on the first-parent history of HEAD")
+    parent_of = {chain[index]: chain[index + 1] for index in range(len(chain) - 1)}
+    tags = release.version_tags(root)
+    newest = tags[-1][0] if tags else (0, 0, 0)
+    older = older_releases(root, tags=tags)
+    current = current_releases(root, base, tags=tags)
     for commit in reversed(release.changes(root, None, f"{base}..HEAD")):
-        parent = chain[chain.index(commit.sha) + 1]
+        parent = parent_of[commit.sha]
         tree = release.GitCommit(root, commit.sha)
         try:
-            check_against_releases(root, parent, tree)
+            check_against_releases(
+                root, parent, tree, tags=tags, current=current, older=older
+            )
             mark = breaking_mark(commit.subject, commit.body)
-            if mark and not adds_entry(root, parent, tree):
+            if mark and not adds_entry(
+                root, parent, tree, tags=tags, current=current, older=older
+            ):
                 raise release.ReleaseError(
                     f"{mark} marks a breaking change, but the commit adds no entry under "
                     f"{DIRECTORY}/ (see {README})"
                 )
-        except release.ReleaseError as error:
+        except ValueError as error:
             raise release.ReleaseError(
                 f"{commit.sha} {shown(commit.subject)}: {error}; correct that pull "
                 "request, then queue it again"
             ) from error
+        if label := _release_commit_label(commit.subject, newest):
+            current = [
+                *(current[:1] if tags else []),
+                (label, entries_at(root, commit.sha)),
+            ]
 
 
 # --- Commands ---------------------------------------------------------------

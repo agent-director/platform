@@ -21,7 +21,7 @@ import sys
 import tempfile
 import tomllib
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -633,9 +633,42 @@ DETAILS_BLOCK = re.compile(
     rf"{BLOCK_INDENT}<details[^>]*>\s*(?:<summary\b.*)?", re.IGNORECASE
 )
 DETAILS_END = re.compile(r"</details\s*>", re.IGNORECASE)
+DETAILS_NEXT = re.compile(r"\s*<details\b", re.IGNORECASE)
 TRAILER = re.compile(r"[A-Za-z][A-Za-z-]*(?:: | #)")
 # A Markdown heading or a horizontal rule, which ends a paragraph without a blank line.
-PARAGRAPH_BREAK = re.compile(r" {0,3}(?:#{1,6}(?:\s.*)?|(?:-\s*){3,}|(?:[*]\s*){3,})")
+PARAGRAPH_BREAK = re.compile(
+    r" {0,3}(?:#{1,6}(?:\s.*)?|(?:-\s*){3,}|(?:[*]\s*){3,}|(?:_\s*){3,})"
+)
+
+
+def _strip_inline_code(line: str) -> str:
+    """Remove single-line Markdown inline code spans so tags inside them are ignored."""
+    if "`" not in line:
+        return line
+    runs = [(match.start(), match.end()) for match in re.finditer(r"`+", line)]
+    by_width: dict[int, list[int]] = {}
+    for idx in range(len(runs) - 1, -1, -1):
+        start, end = runs[idx]
+        by_width.setdefault(end - start, []).append(idx)
+    out: list[str] = []
+    pos = idx = 0
+    while idx < len(runs):
+        start, end = runs[idx]
+        group = by_width[end - start]
+        while group and group[-1] <= idx:
+            group.pop()
+        if not group:
+            idx += 1
+            continue
+        close = group.pop()
+        out.append(line[pos:start])
+        # Emit a non-whitespace placeholder so a leading code span cannot shift a
+        # following `<details>` tag to column 0.
+        out.append("x")
+        pos = runs[close][1]
+        idx = close + 1
+    out.append(line[pos:])
+    return "".join(out)
 
 
 def code_blocks(lines: Sequence[str]) -> dict[int, int]:
@@ -662,23 +695,36 @@ def quoted_blocks(lines: Sequence[str]) -> dict[int, int]:
     of times, so that a description cannot keep the check busy.
     """
     blocks = code_blocks(lines)
-    opened: list[int] = []
+    opened: list[tuple[int, str]] = []
     index = 0
     while index < len(lines):
         # The tags in a code block inside of a <details> block are text.
         if index in blocks:
             index = blocks[index] + 1
             continue
-        if DETAILS_START.match(lines[index]):
-            opened.append(index)
-        for _ in DETAILS_END.findall(lines[index]):
+        plain = _strip_inline_code(lines[index])
+        if DETAILS_START.match(plain):
+            opened.append((index, plain))
+        for match in DETAILS_END.finditer(plain):
             if opened:
-                blocks[opened.pop()] = index
+                start, _ = opened.pop()
+                blocks[start] = max(blocks.get(start, -1), index)
+                if DETAILS_NEXT.match(plain, match.end()):
+                    opened.append((index, plain[match.end() :]))
         index += 1
-    for start in opened:
-        if DETAILS_BLOCK.fullmatch(lines[start]):
+    for start, text in opened:
+        if DETAILS_BLOCK.fullmatch(text):
             blocks[start] = len(lines) - 1
-    return blocks
+    merged: dict[int, int] = {}
+    cur_start = cur_end = -1
+    for start, end in sorted(blocks.items()):
+        if start <= cur_end:
+            cur_end = max(cur_end, end)
+            merged[cur_start] = cur_end
+        else:
+            cur_start, cur_end = start, end
+            merged[cur_start] = cur_end
+    return merged
 
 
 def has_breaking_footer(body: str) -> bool:
@@ -1106,6 +1152,31 @@ def substrate_version(source: Source) -> str:
     return found[0]
 
 
+def _image_from_labels(
+    source: GitCommit,
+    definition: Mapping[str, Any],
+    digest: str,
+    labels: Mapping[str, str],
+) -> Image:
+    name = definition["name"]
+    status = labels.get(STATUS_LABEL)
+    if status is not None and status != "placeholder":
+        raise ReleaseError(f"{name}: unknown status label {one_line(repr(status))}")
+    upstream: str | None = None
+    if definition["path"] == SUBSTRATE_DOCKERFILE:
+        declared = substrate_version(source)
+        label = labels.get(UPSTREAM_LABEL)
+        if label != declared:
+            raise ReleaseError(
+                f"{name}: upstream-version label is {one_line(repr(label))}, "
+                f"the Dockerfile declares {declared}"
+            )
+        upstream = declared.removeprefix("v")
+        if UPSTREAM_VERSION.fullmatch(upstream) is None:
+            raise ReleaseError(f"{name}: invalid upstream version {upstream!r}")
+    return Image(name, digest, status is not None, upstream)
+
+
 def image_plan(
     root: Path, sha: str, runner: Runner, tag: str | None = None
 ) -> list[Image]:
@@ -1127,22 +1198,7 @@ def image_plan(
                 f"{name}: revision label is {one_line(repr(labels.get(REVISION_LABEL)))}, "
                 f"expected {sha}"
             )
-        status = labels.get(STATUS_LABEL)
-        if status is not None and status != "placeholder":
-            raise ReleaseError(f"{name}: unknown status label {one_line(repr(status))}")
-        upstream: str | None = None
-        if definition["path"] == SUBSTRATE_DOCKERFILE:
-            declared = substrate_version(source)
-            label = labels.get(UPSTREAM_LABEL)
-            if label != declared:
-                raise ReleaseError(
-                    f"{name}: upstream-version label is {one_line(repr(label))}, "
-                    f"the Dockerfile declares {declared}"
-                )
-            upstream = declared.removeprefix("v")
-            if UPSTREAM_VERSION.fullmatch(upstream) is None:
-                raise ReleaseError(f"{name}: invalid upstream version {upstream!r}")
-        plan.append(Image(name, digest, status is not None, upstream))
+        plan.append(_image_from_labels(source, definition, digest, labels))
     return plan
 
 
@@ -1516,8 +1572,10 @@ class UpgradeBase:
     skipped: list[dict[str, Any]]
 
 
-def image_state(runner: Runner, name: str, tag: str, sha: str) -> ImageState:
-    """Whether the registry has ``name:<tag>`` built from ``sha``.
+def _inspect_image(
+    runner: Runner, name: str, tag: str, sha: str
+) -> tuple[ImageState, str | None, dict[str, str] | None]:
+    """Read ``name:<tag>`` from the registry and check its revision label against ``sha``.
 
     Only the registry's own "not found" and "denied" codes are states. Any other failure,
     such as a timeout, a rate limit or a server error, raises, because it says nothing
@@ -1530,24 +1588,39 @@ def image_state(runner: Runner, name: str, tag: str, sha: str) -> ImageState:
         errors = CRANE_ERROR.findall(result.stderr)
         answer = errors[-1] if errors else ""
         if CRANE_NOT_FOUND.search(answer):
-            return "not found"
+            return "not found", None, None
         if CRANE_DENIED.search(answer):
-            return "denied"
+            return "denied", None, None
         raise ReleaseError(f"{name}:{tag}: {one_line(result.stderr.strip())}")
     digest = result.stdout.removesuffix("\n")
     if DIGEST.fullmatch(digest) is None:
         raise ReleaseError(f"{name}:{tag}: malformed digest {one_line(digest[:100])}")
     labels = image_labels(runner, name, digest)
-    return "found" if labels.get(REVISION_LABEL) == sha else "wrong revision"
+    if labels.get(REVISION_LABEL) != sha:
+        return "wrong revision", None, None
+    return "found", digest, labels
 
 
-def unusable_images(
+def _resolve_upgrade_images(
     root: Path, sha: str, runner: Runner, tag: str | None = None
-) -> dict[str, ImageState]:
-    """The images that ``sha`` defines and the registry cannot supply, with the reason."""
-    names = [image["name"] for image in images_at(GitCommit(root, sha))]
-    states = {name: image_state(runner, name, tag or sha, sha) for name in names}
-    return {name: state for name, state in states.items() if state != "found"}
+) -> tuple[list[Image], dict[str, ImageState]]:
+    """Fetch every image of ``sha`` once, returning either its plan or unusable states."""
+    source = GitCommit(root, sha)
+    fetched: list[tuple[Mapping[str, Any], str, dict[str, str]]] = []
+    unusable: dict[str, ImageState] = {}
+    for definition in images_at(source):
+        name = definition["name"]
+        state, digest, labels = _inspect_image(runner, name, tag or sha, sha)
+        if state != "found" or digest is None or labels is None:
+            unusable[name] = state
+        else:
+            fetched.append((definition, digest, labels))
+    if unusable:
+        return [], unusable
+    return [
+        _image_from_labels(source, definition, digest, labels)
+        for definition, digest, labels in fetched
+    ], {}
 
 
 def describe_unusable(images: dict[str, ImageState]) -> str:
@@ -1589,18 +1662,17 @@ def upgrade_base(root: Path, base: str, head: str, runner: Runner) -> UpgradeBas
     if releases:
         tag = releases[-1][1]
         version, commit = tag.removeprefix("v"), commit_of(root, f"refs/tags/{tag}")
-        if unusable := unusable_images(root, commit, runner, tag=version):
+        plan, unusable = _resolve_upgrade_images(root, commit, runner, tag=version)
+        if unusable:
             raise ReleaseError(
                 f"the images of v{version} are not usable: {describe_unusable(unusable)}"
             )
-        return UpgradeBase(
-            commit, version, image_plan(root, commit, runner, tag=version), []
-        )
+        return UpgradeBase(commit, version, plan, [])
     skipped: list[dict[str, Any]] = []
     for sha in first_parent(root, base)[: MAX_BASE_STEPS + 1]:
-        unusable = unusable_images(root, sha, runner)
+        plan, unusable = _resolve_upgrade_images(root, sha, runner)
         if not unusable:
-            return UpgradeBase(sha, None, image_plan(root, sha, runner), skipped)
+            return UpgradeBase(sha, None, plan, skipped)
         print(f"skipped {sha}: {describe_unusable(unusable)}")
         skipped.append({"commit": sha, "images": unusable})
     raise ReleaseError(
@@ -3000,6 +3072,11 @@ def command_retag(args: argparse.Namespace, root: Path, runner: Runner) -> int:
     return 0
 
 
+class UpgradeEntriesModule(Protocol):
+    def pending(self, base: Source, source: Source) -> Sequence[Any]: ...
+    def render(self, entries: Sequence[Any]) -> str: ...
+
+
 def upgrade_steps_since(root: Path, previous: str | None, commit: str) -> str:
     """The section on breaking changes that ``commit`` adds to the ``previous`` tag.
 
@@ -3010,7 +3087,9 @@ def upgrade_steps_since(root: Path, previous: str | None, commit: str) -> str:
     # Loaded here because upgrade_entries imports this module. Under pytest only `tools`
     # is on the path, and when this file runs as a script only `tools/scripts` is.
     package = f"{__package__}." if __package__ else ""
-    entries: Any = importlib.import_module(f"{package}upgrade_entries")
+    entries = cast(
+        UpgradeEntriesModule, importlib.import_module(f"{package}upgrade_entries")
+    )
     base = GitCommit(root, commit_of(root, f"refs/tags/{previous}"))
     return entries.render(entries.pending(base, GitCommit(root, commit)))
 

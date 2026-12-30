@@ -4087,6 +4087,7 @@ def test_upgrade_base_is_the_base_when_all_its_images_are_published(
         name: image_digest(f"{name}@{base}") for name in PLAN_NAMES
     }
     assert {call[1] for call in registry.calls} == {"digest", "config"}
+    assert len(registry.calls) == 2 * len(PLAN_NAMES)
 
 
 @pytest.mark.parametrize(

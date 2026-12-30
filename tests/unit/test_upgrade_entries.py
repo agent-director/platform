@@ -213,6 +213,16 @@ def test_check_refuses_every_file_that_is_not_part_of_the_format(
     (repo / entry).symlink_to("../elsewhere")
     refused("holds only README.md")
 
+    (repo / "upgrades/README.md").chmod(0o755)
+    refused("holds only README.md")
+    git(repo, "checkout", "--", "upgrades/README.md")
+
+    write(repo, "elsewhere.md", "# readme\n")
+    (repo / "upgrades/README.md").unlink()
+    (repo / "upgrades/README.md").symlink_to("../elsewhere.md")
+    refused("holds only README.md")
+    git(repo, "checkout", "--", "upgrades/README.md")
+
 
 def test_both_sources_list_the_same_files(repo: Path) -> None:
     add_entry(repo, "2027-01-01-x")
@@ -573,6 +583,8 @@ FENCE = "```"
         ("<details>\n<details>\nx\n</details></details>\n", True),
         ("Text\n\n***\n", True),
         ("Text\n\n---\n", True),
+        ("Text\n___\n", True),
+        ("Text\n_ _ _\n", True),
         # Blocks that are closed, or that only look like one, hide nothing after them.
         (f"- {FENCE}bash\n  make x\n  {FENCE}\n\n", True),
         (f"1. {FENCE}\n   make x\n   {FENCE}\n\n", True),
@@ -581,6 +593,9 @@ FENCE = "```"
         (f"{FENCE}\nnever closed\n\n", True),
         ("<details> is the tag in question.\n\n", True),
         ("<details><summary>x</summary>y</details>\n", True),
+        ("<details>\nMentions `<details>`\n</details>\n\n", True),
+        ("`example` <details>\n\n", True),
+        ("Fixed parsing of </details><details>\n\n", True),
         # The middle of a paragraph.
         ("Text about the line\n", False),
         ("> A quote that GitHub wrapped\n", False),
@@ -613,6 +628,11 @@ def test_a_footer_starts_a_paragraph_outside_of_blocks(
         f"{FENCE}`\n{FENCE}\n\nBREAKING CHANGE: x\n{FENCE}`\n",
         f"~~~\n{FENCE}\n\nBREAKING CHANGE: x\n~~~\n",
         "<details>\n<details>\n</details>\n\nBREAKING CHANGE: x\n</details>\n",
+        "<details>\nFixed `</details>` handling.\n\nBREAKING CHANGE: x\n</details>\n",
+        "<details>\nFixed `` `</details>` `` handling.\n\nBREAKING CHANGE: x\n</details>\n",
+        "<details>\nUnmatched `` before `</details>`\n\nBREAKING CHANGE: x\n</details>\n",
+        "<details><summary>A</summary>\nminor\n</details><details><summary>B</summary>\n\nBREAKING CHANGE: x\n</details>\n",
+        "<details><summary>A</summary>ok</details> <details>\n\nBREAKING CHANGE: x\n</details>\n",
     ],
 )
 def test_a_quoted_or_malformed_footer_does_not_count(body: str) -> None:
@@ -763,7 +783,17 @@ def test_require_does_not_accept_an_entry_brought_back_from_a_release(
     assert run("check", "--base", base)[0] == checked
 
 
-@pytest.mark.parametrize("answer", ["", "[]", "{}", '{"title": "", "body": null}'])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "",
+        "[]",
+        "{}",
+        '{"title": "", "body": null}',
+        '{"title": 123, "body": null}',
+        '{"title": "fix: x", "body": []}',
+    ],
+)
 def test_require_refuses_an_answer_that_is_not_a_pull_request(
     repo: Path, run: Run, answer: str
 ) -> None:
@@ -776,8 +806,8 @@ def test_require_refuses_an_answer_that_is_not_a_pull_request(
     "title",
     [
         *("Feat!: x", "feat!(api): x", "feat(api) !: x", "feat(api)!:x"),
-        *("feat-x!: y", "[api] feat!: x", "feat(a(b))!: x"),
-        *("feat(api!): x", "feat(api):! x", "feat:! x"),
+        *("feat-x!: y", "feat-x!(api): y", "v2!(api): y", "[api] feat!: x"),
+        *("feat(a(b))!: x", "feat(api!): x", "feat(api):! x", "feat:! x"),
     ],
 )
 def test_require_refuses_a_breaking_mark_in_the_wrong_form(
@@ -927,7 +957,7 @@ class CiStep:
         )
         assert git(self.clone, "tag") == ""
         if title is None:
-            self.tool("gh", "exit 1\n")
+            self.tool("gh", 'echo "gh: api unavailable" >&2\nexit 1\n')
         else:
             (self.bin / "answer").write_text(json.dumps({"title": title, "body": body}))
             self.tool(
@@ -976,6 +1006,24 @@ def merge_commit(repo: Path, subject: str, entry: str | None = None) -> None:
     git(repo, "merge", "-q", "--no-ff", "-m", "Merge change into main", "change")
 
 
+def test_a_malformed_entry_in_a_queue_names_the_commit_at_fault(
+    repo: Path, run: Run
+) -> None:
+    base = head(repo)
+    write(repo, "upgrades/2027-01-01-bad/entry.toml", "title = [unclosed\n")
+    bad = commit_all(repo, "feat!: adds bad toml")
+    code, _, err = run("require", "--base", base)
+    assert (
+        code == 1 and bad in err and "adds bad toml" in err and "queue it again" in err
+    )
+
+
+def test_leading_inline_code_before_details_does_not_hide_a_footer() -> None:
+    assert release.has_breaking_footer(
+        "`example` <details>\n\nBREAKING CHANGE: x\n\n</details>\n"
+    )
+
+
 @pytest.mark.parametrize("tagged", [False, True])
 @pytest.mark.parametrize("entry", [None, "2027-01-01-x"])
 def test_the_ci_step_checks_a_pull_request_by_its_current_title(
@@ -997,7 +1045,9 @@ def test_the_ci_step_checks_a_pull_request_by_its_current_title(
 
 def test_the_ci_step_fails_when_the_title_cannot_be_read(ci: CiStep) -> None:
     merge_commit(ci.origin, "wip")
-    assert ci.run("pull_request").returncode != 0
+    done = ci.run("pull_request")
+    assert done.returncode == 1
+    assert "gh: api unavailable" in done.stderr
 
 
 def test_the_ci_step_sees_the_releases_a_shallow_checkout_lacks(ci: CiStep) -> None:
