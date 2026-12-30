@@ -415,6 +415,7 @@ class RunObjects(S3StorageDriverClient):
         else:
             key, mac, sealed = self._prepare_put(valid_run_id, valid_name, data)
 
+        ref = ObjectRef(key=key, mac=mac, size=len(data))
         await self._run_with_retry(
             self._client.put_object,
             Bucket=self._bucket,
@@ -423,7 +424,7 @@ class RunObjects(S3StorageDriverClient):
             deadline=deadline,
             waiting=waiting,
         )
-        return ObjectRef(key=key, mac=mac, size=len(data))
+        return ref
 
     async def get(
         self,
