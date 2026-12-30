@@ -40,9 +40,9 @@ jobs:
           persist-credentials: false
 
       - name: Set up mise
-        uses: jdx/mise-action@v5.6.1
+        uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.8
+          version: 2026.12.10
           cache: false
 
       # Writes ~/.docker/config.json, which crane and Trivy read.
@@ -129,9 +129,9 @@ jobs:
           persist-credentials: false
 
       - name: Set up mise
-        uses: jdx/mise-action@v5.6.1
+        uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.8
+          version: 2026.12.10
           cache: false
 
       - name: Log in to GHCR
@@ -209,9 +209,9 @@ jobs:
           persist-credentials: false
 
       - name: Set up mise
-        uses: jdx/mise-action@v5.6.1
+        uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.8
+          version: 2026.12.10
           cache: false
 
       # Merged into one directory: with a single artifact the action unpacks it into the
