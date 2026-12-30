@@ -954,6 +954,9 @@ def test_request_lifecycle_and_outside_actions_enforcement(
             w.app_env, w, idempotency_key="closed-run", run_id=w.closed_run_id
         )
     assert exc.value.sqlstate == "P0001"
+    with pytest.raises(psycopg.Error) as exc:
+        _create_request(w.app_env, w, idempotency_key="non-pending", status="expired")
+    assert exc.value.sqlstate == "P0001"
 
     req_id = _create_request(w.app_env, w, idempotency_key="lifecycle-1")
     # Extending expires_at fails (P0001).
@@ -1388,7 +1391,51 @@ def test_grant_use_parity_and_missing_references_raise_23503(
                 "status": "dispatched",
             },
         )
-    # Missing referenced permission_request_id / grant_use_id raises 23503.
+    err = error_of_sql(
+        w.app_env,
+        "INSERT INTO public.outside_actions (id, owner_id, project_id, run_id,"
+        " idempotency_key, caller_kind, action_class, tool_ref, binding_id,"
+        " account_id, credential_id, envelope_sha256, envelope_object_key,"
+        " grant_use_id, status)"
+        " VALUES (%s, %s, %s, %s, 'guse-idem-1', 'workflow_step', 'ci_rerun',"
+        " 'github/guse-parity@1', %s, %s, %s, %s, %s, %s, 'dispatched')",
+        (
+            make_id("outact"),
+            w.owner_id,
+            w.project_id,
+            w.open_run_id,
+            w.bot_binding_id,
+            w.bot_account_id,
+            w.credential_id,
+            "c" * 64,
+            f"envelopes/{w.project_id}/guse-1b.bin",
+            guse_id,
+        ),
+    )
+    assert err is not None and err.sqlstate == "23505"
+    # Missing referenced permission_request_id and grant_use_id both raise 23503.
+    err = error_of_sql(
+        w.app_env,
+        "INSERT INTO public.outside_actions (id, owner_id, project_id, run_id,"
+        " idempotency_key, caller_kind, action_class, tool_ref, binding_id,"
+        " account_id, credential_id, envelope_sha256, envelope_object_key,"
+        " permission_request_id, status)"
+        " VALUES (%s, %s, %s, %s, 'missing-req', 'agent', 'tracker_write',"
+        " 'github/comment@1', %s, %s, %s, %s, %s, %s, 'dispatched')",
+        (
+            make_id("outact"),
+            w.owner_id,
+            w.project_id,
+            w.open_run_id,
+            w.bot_binding_id,
+            w.bot_account_id,
+            w.credential_id,
+            "e" * 64,
+            f"envelopes/{w.project_id}/missing-req.bin",
+            make_id("permreq"),
+        ),
+    )
+    assert err is not None and err.sqlstate == "23503"
     err = error_of_sql(
         w.app_env,
         "INSERT INTO public.outside_actions (id, owner_id, project_id, run_id,"
@@ -1492,3 +1539,148 @@ def test_concurrent_parent_taint_is_inherited_by_worker_child(
         scalar(w.app_env, f"SELECT tainted_at FROM public.runs WHERE id = '{child_id}'")
         == taint_time
     )
+
+
+def test_concurrent_binding_rotation_blocks_request_consume(
+    perm_world: PermWorld,
+) -> None:
+    w = perm_world
+    req_id = _create_request(w.app_env, w, idempotency_key="race-consume-1")
+    did = _decision(
+        w.app_env,
+        w,
+        subject_type="permission_requests",
+        subject_id=req_id,
+        outcome="approved",
+    )
+    with connect(w.app_env) as conn:
+        run_sql(
+            conn,
+            "UPDATE public.permission_requests SET status = 'approved', decision_id = %s,"
+            " decided_by_user_id = %s, decided_at = now() WHERE id = %s",
+            (did, w.owner_id, req_id),
+        )
+    # Lock binding FOR SHARE first (matching binding-rotation lock order) before consuming.
+    err = race(
+        w.app_env,
+        lambda c: run_sql(
+            c,
+            "UPDATE public.project_integration_bindings SET credential_id = %s"
+            " WHERE id = %s",
+            (w.alt_credential_id, w.bot_binding_id),
+        ),
+        lambda c: (
+            run_sql(
+                c,
+                "SELECT 1 FROM public.project_integration_bindings"
+                " WHERE id = %s FOR SHARE",
+                (w.bot_binding_id,),
+            ),
+            run_sql(
+                c,
+                "UPDATE public.permission_requests SET status = 'consumed',"
+                " consumed_at = now() WHERE id = %s",
+                (req_id,),
+            ),
+        ),
+    )
+    assert err is not None and err.sqlstate == "P0001"
+
+
+def test_expired_grants_and_requests_and_attribution_mismatches(
+    perm_world: PermWorld,
+) -> None:
+    w = perm_world
+    now = datetime.now(UTC)
+    # Expired grant is hidden from active_permission_grants, rejected by grant_uses,
+    # and can be revoked by platform_app with revoke_reason = 'expired'.
+    exp_gid = _create_grant(
+        w.app_env,
+        w,
+        tool_ref="github/expired-grant@1",
+        created_at=now - timedelta(hours=2),
+        expires_at=now - timedelta(hours=1),
+    )
+    assert (
+        scalar(
+            w.app_env,
+            f"SELECT count(*) FROM public.active_permission_grants WHERE id = '{exp_gid}'",
+        )
+        == 0
+    )
+    err = error_of_sql(
+        w.app_env,
+        "INSERT INTO public.permission_grant_uses (id, owner_id, project_id, grant_id,"
+        " run_id, idempotency_key, subject_key) VALUES (%s, %s, %s, %s, %s, 'exp-u', 'k')",
+        (make_id("guse"), w.owner_id, w.project_id, exp_gid, w.open_run_id),
+    )
+    assert err is not None and err.sqlstate == "P0001"
+    with connect(w.app_env) as conn:
+        run_sql(
+            conn,
+            "UPDATE public.permission_grants SET revoked_at = now(),"
+            " revoke_reason = 'expired' WHERE id = %s",
+            (exp_gid,),
+        )
+
+    # Expired pending permission_requests cannot be approved (P0001).
+    exp_req = _create_request(
+        w.app_env,
+        w,
+        idempotency_key="exp-req-1",
+        created_at=now - timedelta(hours=2),
+        expires_at=now - timedelta(hours=1),
+    )
+    exp_did = _decision(
+        w.app_env,
+        w,
+        subject_type="permission_requests",
+        subject_id=exp_req,
+        outcome="approved",
+    )
+    err = error_of_sql(
+        w.app_env,
+        "UPDATE public.permission_requests SET status = 'approved', decision_id = %s,"
+        " decided_by_user_id = %s, decided_at = now() WHERE id = %s",
+        (exp_did, w.owner_id, exp_req),
+    )
+    assert err is not None and err.sqlstate == "P0001"
+
+    # Grant decision with wrong actor_user_id or mismatched binding account_id fails.
+    gid = make_id("grant")
+    other_user_did = _decision(
+        w.app_env,
+        w,
+        subject_type="permission_grants",
+        subject_id=gid,
+        actor_user_id=w.other_user_id,
+    )
+    with pytest.raises(psycopg.Error) as exc, connect(w.app_env) as conn:
+        _ins(
+            conn,
+            "permission_grants",
+            {
+                "id": gid,
+                "owner_id": w.owner_id,
+                "project_id": w.project_id,
+                "binding_id": w.bot_binding_id,
+                "account_id": w.bot_account_id,
+                "action_class": "ci_rerun",
+                "tool_ref": "github/wrong-actor@1",
+                "targets": [TARGET],
+                "granted_by_user_id": w.owner_id,
+                "grant_decision_id": other_user_did,
+            },
+        )
+    assert exc.value.sqlstate == "P0001"
+
+    # Binding account_id mismatch on grant insert fails (P0001).
+    with pytest.raises(psycopg.Error) as exc:
+        _create_grant(
+            w.app_env,
+            w,
+            binding_id=w.bot_binding_id,
+            account_id=w.person_account_id,
+            tool_ref="github/mismatch-acct@1",
+        )
+    assert exc.value.sqlstate == "P0001"

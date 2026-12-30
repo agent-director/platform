@@ -2681,7 +2681,14 @@ def create_permission_grant_use_trigger(op: Any) -> None:
 
 
 def create_permission_request_triggers(op: Any) -> None:
-    """Enforce native pending insert checks and monotonic status transitions on requests."""
+    """Enforce native pending insert checks and monotonic status transitions on requests.
+
+    Callers transitioning ``approved -> consumed`` must lock the referenced
+    ``project_integration_bindings`` row ``FOR SHARE`` before updating
+    ``permission_requests`` so lock acquisition matches binding-rotation order
+    (``project_integration_bindings`` -> ``permission_grants`` -> ``permission_requests``)
+    and avoids AB-BA deadlocks.
+    """
     insert_fn = _create_trigger_function(
         op,
         "agent_director_permission_requests_insert_check",
@@ -2748,6 +2755,10 @@ def create_permission_request_triggers(op: Any) -> None:
   END IF;
   IF OLD.status = 'pending'
      AND NEW.status IN ('approved', 'denied', 'expired', 'cancelled') THEN
+    IF NEW.status = 'approved' AND OLD.expires_at <= now() THEN
+      RAISE EXCEPTION 'expired permission_requests cannot be approved'
+        USING ERRCODE = 'P0001';
+    END IF;
     IF NEW.status IN ('approved', 'denied') THEN
       SELECT a.kind, a.represents_user_id
         INTO a_kind, a_represents
