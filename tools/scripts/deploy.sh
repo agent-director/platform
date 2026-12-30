@@ -62,11 +62,13 @@ IMAGE_POLICY_STARTED=false
 IMAGE_POLICY_NOTE=
 # True when the pre-upgrade token rule check found the live rule missing, changed, or unreadable.
 TOKEN_RULE_BROKEN_BEFORE=false
+TOKEN_RULE_ERR_FILE=
 remove_private_files() {
     if [[ -n "$PRIVATE_VALUES_FILE" ]]; then rm -f "$PRIVATE_VALUES_FILE"; fi
     if [[ -n "$SUBSTRATE_VALUES_FILE" ]]; then rm -f "$SUBSTRATE_VALUES_FILE"; fi
     if [[ -n "$KIND_VERIFY_CONFIG" ]]; then rm -f "$KIND_VERIFY_CONFIG"; fi
     if [[ -n "$IMAGE_POLICY_DIRECTORY" ]]; then rm -rf "$IMAGE_POLICY_DIRECTORY"; fi
+    if [[ -n "$TOKEN_RULE_ERR_FILE" ]]; then rm -f "$TOKEN_RULE_ERR_FILE"; fi
 }
 print_token_rule_broken_before() {
     if [[ "$TOKEN_RULE_BROKEN_BEFORE" == true ]]; then
@@ -740,6 +742,7 @@ token_rule_name = next(
         d["metadata"]["name"]
         for d in by_kind("ValidatingAdmissionPolicy")
         if "agent-director.io/temporal-audience-prefix" in (d["metadata"].get("annotations") or {})
+        or "agent-director.io/temporal-permissions-pattern" in (d["metadata"].get("annotations") or {})
     ),
     "",
 )
@@ -802,22 +805,25 @@ print_mock_usage() {
 
 check_token_rule_before() {
     [[ "$PROFILE" == full ]] || return 0
-    local manifest err_file installed_rule check_status=0 output
+    local manifest installed_rule check_status=0 output
     mkdir -p "$ROOT/.cache/deploy"
-    err_file=$(umask 077; mktemp "$ROOT/.cache/deploy/token-rule-err.XXXXXXXX")
-    if ! manifest=$(helm_context get manifest "$RELEASE_NAME" --namespace "$NAMESPACE" 2>"$err_file"); then
-        if grep -qi 'release: not found' "$err_file"; then
-            rm -f "$err_file"
+    TOKEN_RULE_ERR_FILE=$(umask 077; mktemp "$ROOT/.cache/deploy/token-rule-err.XXXXXXXX")
+    if ! manifest=$(helm_context get manifest "$RELEASE_NAME" --namespace "$NAMESPACE" 2>"$TOKEN_RULE_ERR_FILE"); then
+        if grep -qi 'release: not found' "$TOKEN_RULE_ERR_FILE"; then
+            rm -f "$TOKEN_RULE_ERR_FILE"
+            TOKEN_RULE_ERR_FILE=
             printf 'NOTE: First deploy with the token rule: after this deploy succeeds, change temporal.access.generation in a second deploy.\n' >&2
             return 0
         fi
-        cat "$err_file" >&2
-        rm -f "$err_file"
+        cat "$TOKEN_RULE_ERR_FILE" >&2
+        rm -f "$TOKEN_RULE_ERR_FILE"
+        TOKEN_RULE_ERR_FILE=
         TOKEN_RULE_BROKEN_BEFORE=true
         printf 'cannot read: installed release %s before upgrade\n' "$RELEASE_NAME" >&2
         return 0
     fi
-    rm -f "$err_file"
+    rm -f "$TOKEN_RULE_ERR_FILE"
+    TOKEN_RULE_ERR_FILE=
     installed_rule=$(run uv run --locked --no-sync python -c '
 import sys, yaml
 for doc in yaml.safe_load_all(sys.stdin):

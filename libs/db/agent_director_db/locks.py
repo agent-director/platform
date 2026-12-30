@@ -3,9 +3,11 @@
 The runner holds a session-level ``pg_try_advisory_lock`` on the connection that
 runs its DDL, so the lock spans every transaction it opens and ends with the
 session. The importer holds a transaction-level ``pg_try_advisory_xact_lock``
-inside its apply transaction. Both use one key. Every session that takes the
-lock asks the server to probe its client, so the lock of a node that is gone ends
-with the probes (``SERVER_KEEPALIVES``).
+inside its apply transaction. An export and ``director-db backup dump`` hold it in
+shared mode, which excludes both. All use one key. Every session that takes the lock
+through this module asks the server to probe its client, so the lock of a node that is
+gone ends with the probes (``SERVER_KEEPALIVES``). The purge functions take the lock in
+SQL and set no probes.
 
 The module also holds the retryable errors and ``transient_error``, which says
 whether a database error is one of them. It imports neither Alembic nor any
@@ -38,8 +40,9 @@ SERVER_KEEPALIVES: Final = {
 
 A node that loses power or its network sends nothing, and the operating system's
 default lets the server keep the session, and the lock, for about two hours. With
-these the server ends it after about 80 seconds. A Unix-socket connection ignores
-them."""
+these the server ends it after about 80 seconds, unless it was sending data: then
+the operating system decides, usually after about 15 minutes. A Unix-socket connection
+ignores them."""
 
 _LOCK_STATES: Final = frozenset({"55P03", "40P01"})
 _TRANSIENT_CLASSES: Final = frozenset({"08", "40", "53", "57", "58"})
@@ -48,11 +51,17 @@ _logger = logging.getLogger("agent_director_db.locks")
 
 
 class LockTimeout(Exception):
-    """The migration lock stayed held by another session for the whole wait."""
+    """Something else kept the work from starting, and a retry can help.
+
+    An advisory lock stayed held for the whole wait (the migration lock, or that of
+    ``vikunja provision``), or another session kept changing the tables that a
+    backup reads. A folder that another backup command uses is refused at once.
+    Subclasses cover other waits, such as that for the database itself.
+    """
 
 
 class LockConflict(LockTimeout):
-    """A row lock timed out or a deadlock was detected; the work was rolled back.
+    """A row or table lock timed out or a deadlock was detected; the work was rolled back.
 
     It is retryable and maps to the same exit code as the lock timeout.
     """

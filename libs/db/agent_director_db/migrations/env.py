@@ -11,7 +11,12 @@ from sqlalchemy import Connection
 import agent_director_db.models  # noqa: F401  (registers every model on Base.metadata)
 from agent_director_db import runtime_grants
 from agent_director_db.base import Base
-from agent_director_db.migrate import create_migration_engine, reassert_baseline_grants
+from agent_director_db.migrate import (
+    applied_revisions,
+    create_migration_engine,
+    reassert_baseline_grants,
+)
+from agent_director_db.migrations import helpers
 
 config = context.config
 target_metadata = Base.metadata
@@ -25,26 +30,40 @@ def _include_object(
     return not (type_ == "table" and name == "alembic_version")
 
 
-def _check_the_last_revision(
+def _check_applied_revision(
     ctx: MigrationContext,
     step: MigrationInfo,
     heads: Collection[Any],
     run_args: Mapping[str, Any],
 ) -> None:
-    """Refuse the revision that reaches the head when a runtime role holds more or
-    less than the baseline gives it.
+    """Refuse any applied revision when a runtime role holds more or less than
+    the rules for its applied revisions give it.
 
     Alembic calls this after it wrote the version and inside the transaction of
-    the revision, so a refusal rolls the revision back with its DDL and the
-    stored revision stays where it was. Every revision before it stays applied.
+    the revision, so a refusal rolls that revision back with its DDL and the
+    stored revision stays where it was. Intermediate revisions are checked
+    against the revisions applied so far; the head revision is checked against
+    every entry (``revisions=None``).
     """
-    if set(heads) != set(context.script.get_heads()):
-        return
     connection = ctx.connection
     if connection is None:
         return
     reassert_baseline_grants(connection)
-    runtime_grants.verify_runtime_role_grants(connection)
+    if set(heads) == set(context.script.get_heads()):
+        runtime_grants.verify_runtime_role_grants(connection)
+        return
+    if len(heads) != 1:
+        listed = ", ".join(sorted(str(head) for head in heads))
+        raise RuntimeError(
+            f"unexpected multiple heads ({listed}) while applying a revision"
+        )
+    current = str(next(iter(heads)))
+    applied = applied_revisions(context.script, current)
+    if any(role.revision not in applied for role in helpers.RUNTIME_ROLES):
+        # A later revision introduces a new runtime role; older DDL helpers
+        # still name every role in RUNTIME_ROLES, so defer verification to head.
+        return
+    runtime_grants.verify_runtime_role_grants(connection, applied)
 
 
 def _run(connection: Connection) -> None:
@@ -63,7 +82,7 @@ def _run(connection: Connection) -> None:
         transaction_per_migration=True,
         version_table_schema="public",
         include_object=_include_object,
-        on_version_apply=_check_the_last_revision,
+        on_version_apply=_check_applied_revision,
     )
     with context.begin_transaction():
         context.run_migrations()

@@ -4428,26 +4428,92 @@ def _seed_installed_token_rule(
         )
 
 
-def _last_stderr_line(result: subprocess.CompletedProcess[str]) -> str:
-    lines = [line for line in result.stderr.splitlines() if line.strip()]
+def _last_stderr_line_text(stderr: str) -> str:
+    lines = [line for line in stderr.splitlines() if line.strip()]
     return lines[-1] if lines else ""
 
 
+def _last_stderr_line(result: subprocess.CompletedProcess[str]) -> str:
+    return _last_stderr_line_text(result.stderr)
+
+
+def _seed_healthy_token_rule(
+    harness: ScriptHarness,
+    *,
+    rule_name: str = "release-unit-temporal-tokens-0123456789",
+) -> None:
+    _seed_installed_token_rule(
+        harness,
+        rule_name=rule_name,
+        live_policy_spec={"failurePolicy": "Fail"},
+        live_binding_spec={
+            "policyName": rule_name,
+            "validationActions": ["Deny", "Audit"],
+        },
+    )
+
+
+def _run_deploy_and_sigterm(
+    harness: ScriptHarness, pid_file: Path, extra_env: dict[str, str]
+) -> tuple[int, str]:
+    proc = subprocess.Popen(
+        ["bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"],
+        cwd=harness.root,
+        env={**harness.env, **extra_env},
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while (
+            not pid_file.exists()
+            and proc.poll() is None
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+        if not pid_file.exists():
+            os.killpg(proc.pid, signal.SIGKILL)
+            _, stderr = proc.communicate(timeout=10)
+            raise AssertionError(
+                f"{pid_file.name} never appeared (rc={proc.returncode}): {stderr}"
+            )
+        os.killpg(proc.pid, signal.SIGTERM)
+        _, stderr = proc.communicate(timeout=20)
+        assert proc.returncode is not None
+        return proc.returncode, stderr
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+
+
 @pytest.mark.parametrize(
-    ("addresses", "expected_cidrs"),
+    ("slices", "expected_cidrs"),
     [
-        (["172.18.0.2"], ["172.18.0.2/32"]),
-        (["172.18.0.2", "172.18.0.3"], ["172.18.0.2/32", "172.18.0.3/32"]),
-        (["fd00:10:96::1"], ["fd00:10:96::1/128"]),
+        ([{"endpoints": [{"addresses": ["172.18.0.2"]}]}], ["172.18.0.2/32"]),
+        (
+            [{"endpoints": [{"addresses": ["172.18.0.2", "172.18.0.3"]}]}],
+            ["172.18.0.2/32", "172.18.0.3/32"],
+        ),
+        (
+            [
+                {"endpoints": [{"addresses": ["172.18.0.2"]}]},
+                {"endpoints": [{"addresses": ["172.18.0.2", "172.18.0.3"]}]},
+            ],
+            ["172.18.0.2/32", "172.18.0.3/32"],
+        ),
+        ([{"endpoints": [{"addresses": ["fd00:10:96::1"]}]}], ["fd00:10:96::1/128"]),
     ],
-    ids=["one-ipv4", "two-ipv4", "ipv6"],
+    ids=["one-ipv4", "two-ipv4", "dedup-across-slices", "ipv6"],
 )
 def test_deploy_kube_api_server_cidrs_discovery(
-    harness: ScriptHarness, addresses: list[str], expected_cidrs: list[str]
+    harness: ScriptHarness,
+    slices: list[dict[str, Any]],
+    expected_cidrs: list[str],
 ) -> None:
-    harness.env["FAKE_KUBE_API_ENDPOINTSLICES"] = json.dumps(
-        {"items": [{"endpoints": [{"addresses": addresses}]}]}
-    )
+    harness.env["FAKE_KUBE_API_ENDPOINTSLICES"] = json.dumps({"items": slices})
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode == 0, result.stderr
     expected_arg = f"networkPolicy.kubeApiServer.cidrs={json.dumps(expected_cidrs)}"
@@ -4460,13 +4526,37 @@ def test_deploy_kube_api_server_cidrs_discovery(
     assert expected_arg in platform_upgrades[0]
 
 
-def test_deploy_kube_api_server_cidrs_fails_when_empty(
+@pytest.mark.parametrize(
+    ("env_updates", "expected_error"),
+    [
+        (
+            {"FAKE_KUBE_API_ENDPOINTSLICES": json.dumps({"items": []})},
+            "networkPolicy.kubeApiServer.cidrs",
+        ),
+        (
+            {
+                "FAKE_KUBE_API_ENDPOINTSLICES": json.dumps(
+                    {"items": [{"endpoints": [{"addresses": ["not-an-ip"]}]}]}
+                )
+            },
+            "networkPolicy.kubeApiServer.cidrs",
+        ),
+        (
+            {"FAIL_STAGE": "endpointslice"},
+            "EndpointSlices of Service kubernetes",
+        ),
+    ],
+    ids=["empty-slices", "malformed-ip", "kubectl-get-failure"],
+)
+def test_deploy_kube_api_server_cidrs_failure_cases(
     harness: ScriptHarness,
+    env_updates: dict[str, str],
+    expected_error: str,
 ) -> None:
-    harness.env["FAKE_KUBE_API_ENDPOINTSLICES"] = json.dumps({"items": []})
+    harness.env.update(env_updates)
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode != 0
-    assert "networkPolicy.kubeApiServer.cidrs" in result.stderr
+    assert expected_error in result.stderr
 
 
 def test_deploy_token_rule_no_release_and_no_rule_in_release(
@@ -4483,14 +4573,7 @@ def test_deploy_token_rule_no_release_and_no_rule_in_release(
 
 
 def test_deploy_token_rule_same_before_and_after(harness: ScriptHarness) -> None:
-    _seed_installed_token_rule(
-        harness,
-        live_policy_spec={"failurePolicy": "Fail"},
-        live_binding_spec={
-            "policyName": "release-unit-temporal-tokens-0123456789",
-            "validationActions": ["Deny", "Audit"],
-        },
-    )
+    _seed_healthy_token_rule(harness)
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode == 0, result.stderr
     assert REMEMBERED_TOKEN_RULE_LINE not in result.stderr
@@ -4499,16 +4582,7 @@ def test_deploy_token_rule_same_before_and_after(harness: ScriptHarness) -> None
 def test_deploy_token_rule_changed_name_override_is_not_different(
     harness: ScriptHarness,
 ) -> None:
-    old_name = "custom-temporal-tokens-aaaaaaaaaa"
-    _seed_installed_token_rule(
-        harness,
-        rule_name=old_name,
-        live_policy_spec={"failurePolicy": "Fail"},
-        live_binding_spec={
-            "policyName": old_name,
-            "validationActions": ["Deny", "Audit"],
-        },
-    )
+    _seed_healthy_token_rule(harness, rule_name="custom-temporal-tokens-aaaaaaaaaa")
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode == 0, result.stderr
     assert REMEMBERED_TOKEN_RULE_LINE not in result.stderr
@@ -4566,14 +4640,7 @@ def test_deploy_token_rule_broken_before_and_later_step_fails(
 def test_deploy_token_rule_different_after_stops_with_repair(
     harness: ScriptHarness,
 ) -> None:
-    _seed_installed_token_rule(
-        harness,
-        live_policy_spec={"failurePolicy": "Fail"},
-        live_binding_spec={
-            "policyName": "release-unit-temporal-tokens-0123456789",
-            "validationActions": ["Deny", "Audit"],
-        },
-    )
+    _seed_healthy_token_rule(harness)
     harness.env["FAKE_TOKEN_RULE_AFTER"] = "different"
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode != 0
@@ -4584,14 +4651,7 @@ def test_deploy_token_rule_different_after_stops_with_repair(
 def test_deploy_token_rule_cannot_read_after_does_not_ask_for_new_generation(
     harness: ScriptHarness,
 ) -> None:
-    _seed_installed_token_rule(
-        harness,
-        live_policy_spec={"failurePolicy": "Fail"},
-        live_binding_spec={
-            "policyName": "release-unit-temporal-tokens-0123456789",
-            "validationActions": ["Deny", "Audit"],
-        },
-    )
+    _seed_healthy_token_rule(harness)
     harness.env["FAKE_TOKEN_RULE_AFTER"] = "cannot-read"
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode != 0
@@ -4599,17 +4659,10 @@ def test_deploy_token_rule_cannot_read_after_does_not_ask_for_new_generation(
     assert REMEMBERED_TOKEN_RULE_LINE not in result.stderr
 
 
-def test_deploy_token_rule_failed_upgrade_distinguishes_intact_from_different(
+def test_deploy_token_rule_failed_upgrade_distinguishes_intact_different_and_unknown(
     harness: ScriptHarness,
 ) -> None:
-    _seed_installed_token_rule(
-        harness,
-        live_policy_spec={"failurePolicy": "Fail"},
-        live_binding_spec={
-            "policyName": "release-unit-temporal-tokens-0123456789",
-            "validationActions": ["Deny", "Audit"],
-        },
-    )
+    _seed_healthy_token_rule(harness)
     harness.env["FAIL_STAGE"] = "platform"
     intact = harness.run("deploy.sh", "deploy")
     assert intact.returncode != 0
@@ -4621,59 +4674,33 @@ def test_deploy_token_rule_failed_upgrade_distinguishes_intact_from_different(
     assert broken.returncode != 0
     assert "delete both" in broken.stderr.lower()
 
+    harness.env["FAKE_TOKEN_RULE_AFTER"] = "cannot-read"
+    unknown = harness.run("deploy.sh", "deploy")
+    assert unknown.returncode != 0
+    assert "not known; run tools/scripts/check-token-rule.sh again" in unknown.stderr
+
 
 def test_deploy_token_rule_signal_during_upgrade_and_catchup_prints_last_line(
     harness: ScriptHarness,
 ) -> None:
-    # Signal during platform upgrade.
     _seed_installed_token_rule(harness, live_policy_spec=None, live_binding_spec=None)
-    pid_file = harness.root / "platform.pid"
-    env = {**harness.env, "FAKE_PLATFORM_PID_FILE": str(pid_file)}
-    proc = subprocess.Popen(
-        ["bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"],
-        cwd=harness.root,
-        env=env,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
-    deadline = time.monotonic() + 20
-    while not pid_file.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert pid_file.exists()
-    os.killpg(proc.pid, signal.SIGTERM)
-    _, stderr = proc.communicate(timeout=20)
-    assert proc.returncode == 143
-    assert [line for line in stderr.splitlines() if line.strip()][-1] == (
-        REMEMBERED_TOKEN_RULE_LINE
-    )
 
-    # Signal during substrate catch-up inside EXIT trap.
-    pid_file.unlink()
+    pid_file = harness.root / "platform.pid"
+    rc1, stderr1 = _run_deploy_and_sigterm(
+        harness, pid_file, {"FAKE_PLATFORM_PID_FILE": str(pid_file)}
+    )
+    assert rc1 == 143
+    assert _last_stderr_line_text(stderr1) == REMEMBERED_TOKEN_RULE_LINE
+
     sub_pid_file = harness.root / "substrate.pid"
-    env = {
-        **harness.env,
-        "FAIL_STAGE": "platform",
-        "FAKE_RUSTFS_TLS": "true",
-        "FAKE_SUBSTRATE_PID_FILE": str(sub_pid_file),
-    }
-    proc2 = subprocess.Popen(
-        ["bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"],
-        cwd=harness.root,
-        env=env,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
+    rc2, stderr2 = _run_deploy_and_sigterm(
+        harness,
+        sub_pid_file,
+        {
+            "FAIL_STAGE": "platform",
+            "FAKE_RUSTFS_TLS": "true",
+            "FAKE_SUBSTRATE_PID_FILE": str(sub_pid_file),
+        },
     )
-    deadline = time.monotonic() + 20
-    while not sub_pid_file.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert sub_pid_file.exists()
-    os.killpg(proc2.pid, signal.SIGTERM)
-    _, stderr2 = proc2.communicate(timeout=20)
-    assert proc2.returncode == 143
-    assert [line for line in stderr2.splitlines() if line.strip()][-1] == (
-        REMEMBERED_TOKEN_RULE_LINE
-    )
+    assert rc2 == 143
+    assert _last_stderr_line_text(stderr2) == REMEMBERED_TOKEN_RULE_LINE

@@ -37,6 +37,7 @@ from tests.integration.conftest import (
     long_tool,
     migrator_pod_spec,
     parse_resources,
+    pod_ready,
     required_value,
     role_endpoint,
     run_one_off_pod,
@@ -692,13 +693,6 @@ def test_substrate_ateapi_connection_budget_and_startup_timing(
         )
 
 
-def _pod_ready(pod: Resource) -> bool:
-    return any(
-        condition.get("type") == "Ready" and condition.get("status") == "True"
-        for condition in pod.get("status", {}).get("conditions", [])
-    )
-
-
 def _ready_pod(integration_env: IntegrationEnvironment, selector_key: str) -> Resource:
     contract = integration_env.contract
     pods = json.loads(
@@ -713,7 +707,7 @@ def _ready_pod(integration_env: IntegrationEnvironment, selector_key: str) -> Re
             "json",
         ).stdout
     )["items"]
-    ready = [pod for pod in pods if _pod_ready(pod)]
+    ready = [pod for pod in pods if pod_ready(pod)]
     assert ready, f"No Ready pod for {selector_key}"
     return ready[0]
 

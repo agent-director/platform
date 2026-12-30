@@ -2042,3 +2042,6 @@ def test_jwks_fetch_accepts_jwk_set_media_type(
         jwks_requests = [r for r in api.requests if r["path"] == "/openid/v1/jwks"]
         assert len(jwks_requests) == 1
         assert "application/jwk-set+json" in (jwks_requests[0]["accept"] or "")
+        token_requests = [r for r in api.requests if r["path"].endswith("/token")]
+        assert len(token_requests) == 1
+        assert token_requests[0]["accept"] == "application/json"

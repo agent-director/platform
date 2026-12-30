@@ -411,8 +411,14 @@ def guard_netpol_spec(document: Manifest) -> dict[str, object]:
     """Compare temporal-guard-netpol without cluster-specific API server CIDRs."""
     spec: dict[str, Any] = copy.deepcopy(document["spec"])
     for rule in spec.get("egress") or []:
-        if "to" in rule and all(
-            isinstance(peer, dict) and set(peer) == {"ipBlock"} for peer in rule["to"]
+        peers = rule.get("to")
+        if (
+            isinstance(peers, list)
+            and peers
+            and rule.get("ports") == [{"protocol": "TCP", "port": 6443}]
+            and all(
+                isinstance(peer, dict) and set(peer) == {"ipBlock"} for peer in peers
+            )
         ):
             rule["to"] = [{"ipBlock": {"cidr": "API_SERVER_CIDR"}}]
     return spec

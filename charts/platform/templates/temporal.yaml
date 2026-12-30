@@ -153,7 +153,7 @@ spec:
             - name: kube-api-access
               mountPath: {{ include "platform.temporalGuardTokenPath" $ }}
               readOnly: true
-            - name: scratch
+            - name: guard-tmp
               mountPath: /tmp
       {{- end }}
       containers:
@@ -253,6 +253,9 @@ spec:
         - name: token-keys
           emptyDir:
             sizeLimit: 1Mi
+        - name: guard-tmp
+          emptyDir:
+            sizeLimit: 16Mi
         - name: kube-api-access
           projected:
             defaultMode: 0440

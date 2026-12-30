@@ -6,7 +6,7 @@ import re
 import secrets
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -22,6 +22,7 @@ from tests.integration.conftest import (
     Resource,
     helm_upgrade,
     migrator_pod_spec,
+    pod_ready,
     required_value,
     run_one_off_pod,
     run_tool,
@@ -47,9 +48,12 @@ class Answer:
     claims: dict[str, Any] = field(default_factory=dict)
 
 
+def _b64url_decode(segment: str) -> bytes:
+    return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+
+
 def token_claims(token: str) -> dict[str, Any]:
-    part = token.split(".")[1]
-    return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    return json.loads(_b64url_decode(token.split(".")[1]))
 
 
 @dataclass(frozen=True)
@@ -375,10 +379,6 @@ def test_the_check_cannot_compare_a_rule_that_the_release_does_not_hold(
     assert "holds no ValidatingAdmissionPolicy named no-such-rule" in result.stdout
 
 
-def _b64url_decode(segment: str) -> bytes:
-    return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
-
-
 def _verify_jwt_with_jwks(token: str, jwks: dict[str, Any]) -> None:
     header_b64, payload_b64, sig_b64 = token.split(".")
     header = json.loads(_b64url_decode(header_b64))
@@ -423,11 +423,26 @@ def _pod_json(contract: ClusterContract, namespace: str, name: str) -> dict[str,
     )
 
 
-def _pod_is_ready(pod: dict[str, Any]) -> bool:
-    return any(
-        cond.get("type") == "Ready" and cond.get("status") == "True"
-        for cond in (pod.get("status") or {}).get("conditions") or []
+def _pod_logs(
+    contract: ClusterContract, namespace: str, name: str, container: str = "token-guard"
+) -> str:
+    result = contract.kubectl(
+        "logs", name, "-n", namespace, "-c", container, check=False
     )
+    return result.stdout + result.stderr
+
+
+def _guard_restarted_and_ready(
+    contract: ClusterContract, namespace: str, name: str
+) -> bool:
+    pod = _pod_json(contract, namespace, name)
+    restarted = any(
+        st["name"] == "token-guard"
+        and st.get("restartCount", 0) >= 1
+        and st.get("ready") is True
+        for st in (pod.get("status") or {}).get("initContainerStatuses") or []
+    )
+    return restarted and pod_ready(pod)
 
 
 def _service_has_ready_endpoints(
@@ -452,7 +467,7 @@ def _service_has_ready_endpoints(
     )
 
 
-def _wait_for(predicate: Any, timeout: float, message: str) -> None:
+def _wait_for(predicate: Callable[[], bool], timeout: float, message: str) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -480,33 +495,10 @@ def test_frontend_guard_is_ready_and_fetched_keys_verify_real_token(
         ).stdout
     )["items"]
     assert pods, "No frontend pod found"
-    pod = pods[0]
-    assert _pod_is_ready(pod)
     assert _service_has_ready_endpoints(contract, contract.namespace, frontend_svc)
-    (guard_status,) = (
-        status
-        for status in pod["status"]["initContainerStatuses"]
-        if status["name"] == "token-guard"
-    )
-    assert guard_status["ready"] is True
-    assert guard_status["started"] is True
 
-    jwks_raw = contract.kubectl(
-        "exec",
-        "-n",
-        contract.namespace,
-        pod["metadata"]["name"],
-        "-c",
-        "token-guard",
-        "--",
-        "python",
-        "-c",
-        "import pathlib; print(pathlib.Path('/run/temporal-token-keys/jwks.json').read_text())",
-    ).stdout
-    jwks = json.loads(jwks_raw)
-    assert jwks.get("keys")
-
-    # Fetch a real operator token (signed by the cluster's signing key) and verify against the guard's JWKS.
+    # Fetch a real operator token (signed by the cluster's signing key) once and verify
+    # against the JWKS file seen by every frontend pod.
     token_result = contract.kubectl(
         "create",
         "token",
@@ -516,12 +508,46 @@ def test_frontend_guard_is_ready_and_fetched_keys_verify_real_token(
         f"--audience={rule.audience('admin')}",
         "--duration=3600s",
     )
-    try:
-        _verify_jwt_with_jwks(token_result.stdout.strip(), jwks)
-    except Exception as exc:  # noqa: BLE001 -- never echo the raw token in traceback
-        raise AssertionError(
-            f"JWKS signature check failed: {type(exc).__name__}"
-        ) from None
+    raw_token = token_result.stdout.strip()
+
+    for pod in pods:
+        pod_name = pod["metadata"]["name"]
+        assert pod_ready(pod), pod_name
+        (guard_status,) = (
+            status
+            for status in pod["status"]["initContainerStatuses"]
+            if status["name"] == "token-guard"
+        )
+        assert guard_status["ready"] is True
+        assert guard_status["started"] is True
+
+        # Verify temporal-frontend mounts /run/temporal-token-keys read-only and has no API token.
+        (server_spec,) = pod["spec"]["containers"]
+        server_mounts = {m["mountPath"]: m for m in server_spec["volumeMounts"]}
+        assert server_mounts["/run/temporal-token-keys"].get("readOnly") is True
+        assert "/var/run/secrets/kubernetes.io/serviceaccount" not in server_mounts
+
+        jwks_raw = contract.kubectl(
+            "exec",
+            "-n",
+            contract.namespace,
+            pod_name,
+            "-c",
+            "temporal-frontend",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token && "
+            "cat /run/temporal-token-keys/jwks.json",
+        ).stdout
+        jwks = json.loads(jwks_raw)
+        assert jwks.get("keys")
+        try:
+            _verify_jwt_with_jwks(raw_token, jwks)
+        except Exception as exc:  # noqa: BLE001 -- never echo the raw token in traceback
+            raise AssertionError(
+                f"JWKS signature check failed on {pod_name}: {type(exc).__name__}"
+            ) from None
 
 
 def _guard_test_pod_manifest(
@@ -619,7 +645,7 @@ def _guard_test_pod_manifest(
                             "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
                             "readOnly": True,
                         },
-                        {"name": "scratch", "mountPath": "/tmp"},
+                        {"name": "guard-tmp", "mountPath": "/tmp"},
                     ],
                 }
             ],
@@ -651,6 +677,7 @@ def _guard_test_pod_manifest(
             ],
             "volumes": [
                 {"name": "token-keys", "emptyDir": {"sizeLimit": "1Mi"}},
+                {"name": "guard-tmp", "emptyDir": {"sizeLimit": "16Mi"}},
                 {"name": "scratch", "emptyDir": {"sizeLimit": "16Mi"}},
                 {
                     "name": "kube-api-access",
@@ -789,20 +816,12 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
             )
         )
         _wait_for(
-            lambda: (
-                "Restoring the rule"
-                in contract.kubectl(
-                    "logs", "guard-pod", "-n", ns, "-c", "token-guard", check=False
-                ).stdout
-                + contract.kubectl(
-                    "logs", "guard-pod", "-n", ns, "-c", "token-guard", check=False
-                ).stderr
-            ),
+            lambda: "Restoring the rule" in _pod_logs(contract, ns, "guard-pod"),
             timeout=90,
             message="guard did not log Restoring the rule without binding",
         )
         pod = _pod_json(contract, ns, "guard-pod")
-        assert not _pod_is_ready(pod)
+        assert not pod_ready(pod)
         assert not _service_has_ready_endpoints(contract, ns, "guard-pod")
         main_statuses = (pod.get("status") or {}).get("containerStatuses") or []
         assert not any(
@@ -813,7 +832,7 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
         apply_obj(binding_obj)
         _wait_for(
             lambda: (
-                _pod_is_ready(_pod_json(contract, ns, "guard-pod"))
+                pod_ready(_pod_json(contract, ns, "guard-pod"))
                 and _service_has_ready_endpoints(contract, ns, "guard-pod")
             ),
             timeout=90,
@@ -824,7 +843,7 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
         contract.kubectl("delete", "validatingadmissionpolicybinding", policy_name)
         _wait_for(
             lambda: (
-                not _pod_is_ready(_pod_json(contract, ns, "guard-pod"))
+                not pod_ready(_pod_json(contract, ns, "guard-pod"))
                 and not _service_has_ready_endpoints(contract, ns, "guard-pod")
             ),
             timeout=150,
@@ -833,7 +852,7 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
         apply_obj(binding_obj)
         _wait_for(
             lambda: (
-                _pod_is_ready(_pod_json(contract, ns, "guard-pod"))
+                pod_ready(_pod_json(contract, ns, "guard-pod"))
                 and _service_has_ready_endpoints(contract, ns, "guard-pod")
             ),
             timeout=90,
@@ -851,7 +870,7 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
         )
         _wait_for(
             lambda: (
-                not _pod_is_ready(_pod_json(contract, ns, "guard-pod"))
+                not pod_ready(_pod_json(contract, ns, "guard-pod"))
                 and not _service_has_ready_endpoints(contract, ns, "guard-pod")
             ),
             timeout=150,
@@ -866,7 +885,7 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
             json.dumps({"spec": {"validationActions": ["Deny", "Audit"]}}),
         )
         _wait_for(
-            lambda: _pod_is_ready(_pod_json(contract, ns, "guard-pod")),
+            lambda: pod_ready(_pod_json(contract, ns, "guard-pod")),
             timeout=90,
             message="guard pod did not recover after Deny was restored",
         )
@@ -886,101 +905,13 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
             check=False,
         )
         _wait_for(
-            lambda: (
-                any(
-                    st["name"] == "token-guard"
-                    and st.get("restartCount", 0) >= 1
-                    and st.get("ready") is True
-                    for st in (
-                        _pod_json(contract, ns, "guard-pod").get("status") or {}
-                    ).get("initContainerStatuses")
-                    or []
-                )
-                and _pod_is_ready(_pod_json(contract, ns, "guard-pod"))
-            ),
+            lambda: _guard_restarted_and_ready(contract, ns, "guard-pod"),
             timeout=90,
             message="guard did not restart and recover after SIGTERM",
         )
         pod_after_kill = _pod_json(contract, ns, "guard-pod")
         (main_after_kill,) = pod_after_kill["status"]["containerStatuses"]
         assert main_after_kill["restartCount"] == 0
-
-        # 6. Wrong API server address -> pod waits on /started and logs networkPolicy.kubeApiServer.cidrs.
-        apply_obj(
-            _guard_test_pod_manifest(
-                namespace=ns,
-                name="guard-bad-api",
-                image=image,
-                service_account=sa,
-                policy_name=policy_name,
-                audience=audience,
-                api_server="https://127.0.0.1:1",
-            )
-        )
-        _wait_for(
-            lambda: (
-                "networkPolicy.kubeApiServer.cidrs"
-                in contract.kubectl(
-                    "logs", "guard-bad-api", "-n", ns, "-c", "token-guard", check=False
-                ).stdout
-                + contract.kubectl(
-                    "logs", "guard-bad-api", "-n", ns, "-c", "token-guard", check=False
-                ).stderr
-            ),
-            timeout=90,
-            message="guard did not log networkPolicy.kubeApiServer.cidrs on unreachable API server",
-        )
-        bad_api_pod = _pod_json(contract, ns, "guard-bad-api")
-        assert not _pod_is_ready(bad_api_pod)
-        assert not any(
-            (st.get("state") or {}).get("running")
-            for st in (bad_api_pod.get("status") or {}).get("containerStatuses") or []
-        )
-
-        # 7. Missing CA / unable to fetch keys -> pod waits on /started and never becomes ready.
-        apply_obj(
-            _guard_test_pod_manifest(
-                namespace=ns,
-                name="guard-no-keys",
-                image=image,
-                service_account=sa,
-                policy_name=policy_name,
-                audience=audience,
-                ca_file="/nonexistent/ca.crt",
-            )
-        )
-        _wait_for(
-            lambda: bool(
-                (
-                    contract.kubectl(
-                        "logs",
-                        "guard-no-keys",
-                        "-n",
-                        ns,
-                        "-c",
-                        "token-guard",
-                        check=False,
-                    ).stdout
-                    + contract.kubectl(
-                        "logs",
-                        "guard-no-keys",
-                        "-n",
-                        ns,
-                        "-c",
-                        "token-guard",
-                        check=False,
-                    ).stderr
-                ).strip()
-            ),
-            timeout=90,
-            message="guard-no-keys produced no error log",
-        )
-        no_keys_pod = _pod_json(contract, ns, "guard-no-keys")
-        assert not _pod_is_ready(no_keys_pod)
-        assert not any(
-            (st.get("state") or {}).get("running")
-            for st in (no_keys_pod.get("status") or {}).get("containerStatuses") or []
-        )
     finally:
         contract.kubectl(
             "delete",
@@ -996,4 +927,73 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
             "--ignore-not-found",
             check=False,
         )
+        contract.kubectl("delete", "namespace", ns, "--wait=false", check=False)
+
+
+@pytest.mark.timeout(240)
+def test_token_guard_blocks_startup_on_unreachable_api_or_missing_ca(
+    integration_env: IntegrationEnvironment, rule: TokenRule
+) -> None:
+    contract = rule.contract
+    image = _guard_image(integration_env)
+    suffix = secrets.token_hex(4)
+    ns = f"guard-block-{suffix}"
+    sa = "guard-sa"
+    policy_name = f"guard-block-policy-{suffix}"
+    audience = f"guard-block-{suffix}.{ns}.svc/rule-check"
+
+    def apply_obj(obj: dict[str, Any]) -> None:
+        contract.kubectl("apply", "-f", "-", stdin=json.dumps(obj))
+
+    try:
+        contract.kubectl("create", "namespace", ns)
+        contract.kubectl("create", "serviceaccount", sa, "-n", ns)
+
+        # Wrong API server address -> pod waits on /started and logs networkPolicy.kubeApiServer.cidrs.
+        apply_obj(
+            _guard_test_pod_manifest(
+                namespace=ns,
+                name="guard-bad-api",
+                image=image,
+                service_account=sa,
+                policy_name=policy_name,
+                audience=audience,
+                api_server="https://127.0.0.1:1",
+            )
+        )
+        # Missing CA bundle -> pod waits on /started and logs cannot read CA file.
+        apply_obj(
+            _guard_test_pod_manifest(
+                namespace=ns,
+                name="guard-missing-ca",
+                image=image,
+                service_account=sa,
+                policy_name=policy_name,
+                audience=audience,
+                ca_file="/nonexistent/ca.crt",
+            )
+        )
+        _wait_for(
+            lambda: (
+                "networkPolicy.kubeApiServer.cidrs"
+                in _pod_logs(contract, ns, "guard-bad-api")
+            ),
+            timeout=90,
+            message="guard did not log networkPolicy.kubeApiServer.cidrs on unreachable API server",
+        )
+        _wait_for(
+            lambda: (
+                "cannot read CA file" in _pod_logs(contract, ns, "guard-missing-ca")
+            ),
+            timeout=90,
+            message="guard-missing-ca did not log cannot read CA file",
+        )
+        for pod_name in ("guard-bad-api", "guard-missing-ca"):
+            pod = _pod_json(contract, ns, pod_name)
+            assert not pod_ready(pod), pod_name
+            assert not any(
+                (st.get("state") or {}).get("running")
+                for st in (pod.get("status") or {}).get("containerStatuses") or []
+            ), pod_name
+    finally:
         contract.kubectl("delete", "namespace", ns, "--wait=false", check=False)

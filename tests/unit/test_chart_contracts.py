@@ -66,17 +66,18 @@ def helm_template(
     # The platform chart refuses to render without a backup recipient and (in full profile) kubeApiServer.cidrs;
     # test-recipient-values.yaml supplies both for lint/render checks. without_recipients omits only the recipient.
     recipients = chart / RECIPIENT_VALUES
-    if recipients.is_file() and not options.get("without_recipients"):
-        command.extend(["--values", str(recipients)])
-    elif recipients.is_file() and not options.get("without_kube_api_server"):
-        command.extend(
-            [
-                "--set-json",
-                f"networkPolicy.kubeApiServer.cidrs={json.dumps([TEST_KUBE_API_CIDR])}",
-            ]
-        )
-    if recipients.is_file() and options.get("without_kube_api_server"):
-        command.extend(["--set-json", "networkPolicy.kubeApiServer.cidrs=[]"])
+    if recipients.is_file():
+        if not options.get("without_recipients"):
+            command.extend(["--values", str(recipients)])
+        elif not options.get("without_kube_api_server"):
+            command.extend(
+                [
+                    "--set-json",
+                    f"networkPolicy.kubeApiServer.cidrs={json.dumps([TEST_KUBE_API_CIDR])}",
+                ]
+            )
+        if options.get("without_kube_api_server"):
+            command.extend(["--set-json", "networkPolicy.kubeApiServer.cidrs=[]"])
     for values_file in options.get("values_files", ()):
         command.extend(["--values", str(values_file)])
     for key, value in (settings or {}).items():
@@ -6700,6 +6701,8 @@ def test_token_guard_is_wired_only_on_the_frontend(chart_dir: str) -> None:
             == "/var/run/secrets/kubernetes.io/serviceaccount"
         )
         assert guard_mounts["kube-api-access"]["readOnly"] is True
+        assert guard_mounts["guard-tmp"]["mountPath"] == "/tmp"
+        assert "scratch" not in guard_mounts
 
         (server,) = pod["containers"]
         server_mounts = {m["name"]: m for m in server["volumeMounts"]}
@@ -6709,11 +6712,16 @@ def test_token_guard_is_wired_only_on_the_frontend(chart_dir: str) -> None:
             "readOnly": True,
         }
         assert "kube-api-access" not in server_mounts
+        assert "guard-tmp" not in server_mounts
 
         volumes = {v["name"]: v for v in pod["volumes"]}
         assert volumes["token-keys"] == {
             "name": "token-keys",
             "emptyDir": {"sizeLimit": "1Mi"},
+        }
+        assert volumes["guard-tmp"] == {
+            "name": "guard-tmp",
+            "emptyDir": {"sizeLimit": "16Mi"},
         }
         projected = volumes["kube-api-access"]["projected"]["sources"]
         assert projected == [
@@ -6786,7 +6794,18 @@ def test_token_guard_requires_kube_api_server_cidrs_and_refuses_port_8086(
     port_error = render_error(chart, {"temporal.server.frontend.service.port": 8086})
     assert "8086" in port_error
 
-    for bad_cidr in ("10.96.0.1", "not-a-cidr", "10.96.0.1/33", "10.96.0.1/32\nextra"):
+    for bad_cidr in (
+        "10.96.0.1",
+        "not-a-cidr",
+        "10.96.0.1/33",
+        "0.0.0.0/0",
+        "::/0",
+        "999.999.999.999/32",
+        "256.0.0.1/32",
+        ":::/128",
+        "1234/128",
+        "10.96.0.1/32\nextra",
+    ):
         bad = render_error(
             chart, json_settings={"networkPolicy.kubeApiServer.cidrs": [bad_cidr]}
         )
