@@ -10,7 +10,7 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 # Digest-pinned images tracked by the dedicated microshift.sh custom manager in renovate.json.
 MINC_IMAGE_AMD64="quay.io/minc-org/minc:4.22.0-okd-scos.ec.10-amd64@sha256:950825d29249b06f535cf839394bcf7095a175c57b4afc9d187a6c8f2096348b"
 LOCAL_PATH_PROVISIONER_IMAGE="docker.io/rancher/local-path-provisioner:v0.0.39@sha256:1032cd465cdc5be1a30ac0516d19faa853effcb8affba6b5a3d9c71779dc54a7"
-LOCAL_PATH_HELPER_IMAGE="docker.io/library/busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d"
+LOCAL_PATH_HELPER_IMAGE="docker.io/library/busybox:1.38.0-musl@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c"
 
 CLUSTER_NAME=${CLUSTER_NAME:-}
 KUBE_CONTEXT=${KUBE_CONTEXT:-}

@@ -142,6 +142,9 @@ FUTURE_COLUMNS: Final = {
     "dormant_symbol_registry": "cleared_at",
     "pr_grade_outcomes": "observed_at",
     "stratum_calibration_state": "graduated_at",
+    "permission_grants": "created_at",
+    "permission_grant_uses": "used_at",
+    "outside_actions": "started_at",
     "audit_events": "occurred_at",
 }
 """The record columns the database refuses to hold a time in its own future for."""
@@ -690,7 +693,7 @@ class RecordImport:
         # to the project, so the owner is compared for every kind.
         if dumped["owner"] != self._owner:
             raise outside
-        if kind.name == "audit_events":
+        if kind.name in ("audit_events", "outside_actions"):
             if dumped["project_id"] != self._project_id:
                 raise outside
         elif dumped["project"] is None:
