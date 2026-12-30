@@ -17,14 +17,14 @@ import yaml
 from cachetools.func import ttl_cache
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, JsonValue, TypeAdapter
-from starlette.middleware.base import RequestResponseEndpoint
-from starlette.responses import Response
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from starlette.types import ASGIApp
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
 from contracts import ConfigUpdateRequest, ConfigUpdateResponse
+from unified_api.csrf import CsrfOriginMiddleware
+from unified_api.errors import BodySizeLimitMiddleware, register_error_handlers
 from unified_api.settings import Settings
 
 MALICIOUS_REGEX = re.compile(r"\.\./|<script>|system\(|exec\(", re.IGNORECASE)
@@ -67,22 +67,6 @@ def get_http_client(request: Request) -> httpx.AsyncClient:
     return cast(httpx.AsyncClient, request.app.state.http_client)
 
 
-async def verify_csrf_header(
-    request: Request, call_next: RequestResponseEndpoint
-) -> Response:
-    if (
-        request.method in ["POST", "PUT", "PATCH", "DELETE"]
-        and request.headers.get("X-Requested-With") != "XMLHttpRequest"
-    ):
-        return JSONResponse(
-            status_code=403,
-            content={
-                "detail": "CSRF verification failed: Missing X-Requested-With header"
-            },
-        )
-    return await call_next(request)
-
-
 def get_current_user(
     request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
@@ -112,6 +96,10 @@ def get_current_user(
     return tailscale_user_login
 
 
+class ConfigYamlError(ValueError):
+    """Static, client-safe YAML validation error raised by ``parse_config_yaml``."""
+
+
 def parse_config_yaml(source: str) -> JsonValue:
     """Bound the composed alias graph before merge construction or JSON conversion."""
     memo: dict[int, tuple[int, int]] = {}
@@ -119,27 +107,27 @@ def parse_config_yaml(source: str) -> JsonValue:
 
     def measure(node: Node, depth: int) -> tuple[int, int]:
         if depth > MAX_YAML_DEPTH:
-            raise ValueError("YAML nesting limit exceeded")
+            raise ConfigYamlError("YAML nesting limit exceeded")
         if isinstance(node, ScalarNode):
             return 1, 0
         identity = id(node)
         if identity in active:
-            raise ValueError("Recursive YAML aliases are not supported")
+            raise ConfigYamlError("Recursive YAML aliases are not supported")
         if identity in memo:
             count, height = memo[identity]
             if depth + height > MAX_YAML_DEPTH:
-                raise ValueError("YAML nesting limit exceeded")
+                raise ConfigYamlError("YAML nesting limit exceeded")
             return count, height
         if isinstance(node, MappingNode):
             if len(node.value) * 2 > MAX_YAML_NODES:
-                raise ValueError("YAML expanded-node limit exceeded")
+                raise ConfigYamlError("YAML expanded-node limit exceeded")
             children = [child for pair in node.value for child in pair]
         elif isinstance(node, SequenceNode):
             children = node.value
         else:
-            raise TypeError("Unsupported YAML node")
+            raise ConfigYamlError("Unsupported YAML node")
         if len(children) > MAX_YAML_NODES:
-            raise ValueError("YAML expanded-node limit exceeded")
+            raise ConfigYamlError("YAML expanded-node limit exceeded")
         active.add(identity)
         count = 1
         height = 0
@@ -148,7 +136,7 @@ def parse_config_yaml(source: str) -> JsonValue:
             count += child_count
             height = max(height, child_height + 1)
             if count > MAX_YAML_NODES:
-                raise ValueError("YAML expanded-node limit exceeded")
+                raise ConfigYamlError("YAML expanded-node limit exceeded")
         active.remove(identity)
         memo[identity] = count, height
         return count, height
@@ -161,7 +149,7 @@ def parse_config_yaml(source: str) -> JsonValue:
         measure(node, 0)
         return JSON_VALUE.validate_python(loader.construct_document(node), strict=True)
     except RecursionError as exc:
-        raise ValueError("YAML nesting limit exceeded") from exc
+        raise ConfigYamlError("YAML nesting limit exceeded") from exc
     finally:
         loader.dispose()
 
@@ -227,25 +215,11 @@ async def chat_proxy(
     settings: Annotated[Settings, Depends(get_settings)],
     client: Annotated[httpx.AsyncClient, Depends(get_http_client)],
 ) -> StreamingResponse:
-    content_length = request.headers.get("content-length")
-    if content_length:
-        try:
-            if int(content_length) > MAX_BODY_SIZE:
-                raise HTTPException(status_code=413, detail="Payload too large")
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=400, detail="Invalid Content-Length header"
-            ) from exc
-
     body_read = asyncio.Event()
 
     async def validated_stream() -> AsyncIterator[bytes]:
-        total_bytes = 0
         buffer = ""
         async for chunk in request.stream():
-            total_bytes += len(chunk)
-            if total_bytes > MAX_BODY_SIZE:
-                raise HTTPException(status_code=413, detail="Payload too large")
             buffer += chunk.decode("utf-8", errors="ignore")
             if MALICIOUS_REGEX.search(buffer):
                 raise HTTPException(status_code=400, detail="Malicious input detected.")
@@ -370,13 +344,20 @@ async def update_config(
     try:
         data = parse_config_yaml(req.config_yaml)
         if not isinstance(data, dict):
-            raise TypeError("YAML must be a dictionary")
+            raise ConfigYamlError("YAML must be a dictionary")
         if "model_list" not in data or not isinstance(data["model_list"], list):
-            raise ValueError("Configuration must contain a valid 'model_list'")
-    except (yaml.YAMLError, ValueError, TypeError) as exc:
+            raise ConfigYamlError("Configuration must contain a valid 'model_list'")
+    except ConfigYamlError as exc:
         raise HTTPException(
             status_code=400, detail=f"Invalid YAML provided: {exc!s}"
         ) from exc
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid YAML provided: configuration must contain only JSON-compatible values",
+        ) from exc
+    except (yaml.YAMLError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid YAML provided") from exc
     if not settings.github_token:
         raise HTTPException(status_code=500, detail="GITHUB_TOKEN not configured")
     repo = settings.github_repo
@@ -470,9 +451,9 @@ def configured_cors(application: ASGIApp, settings: Settings | None) -> ASGIApp:
     return CORSMiddleware(
         application,
         allow_origins=list(origins),
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Content-Type", "X-Platform-CSRF"],
     )
 
 
@@ -494,8 +475,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application = FastAPI(title="Unified API BFF", lifespan=lifespan)
     if settings is not None:
         application.dependency_overrides[get_settings] = lambda: settings
+    register_error_handlers(application)
+    application.add_middleware(BodySizeLimitMiddleware, max_bytes=MAX_BODY_SIZE)
+    application.add_middleware(CsrfOriginMiddleware, settings=settings)
     application.add_middleware(configured_cors, settings=settings)
-    application.middleware("http")(verify_csrf_header)
     application.include_router(router)
     return application
 

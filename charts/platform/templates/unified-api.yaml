@@ -192,6 +192,10 @@ spec:
           env:
             - name: UVICORN_PORT
               value: {{ include "platform.port" (dict "root" . "component" "unifiedApi") | quote }}
+            {{- if .Values.caddyTailscale.tailnet }}
+            - name: PUBLIC_ORIGIN
+              value: {{ printf "https://%s.%s" (include "platform.tailscaleHostname" .) .Values.caddyTailscale.tailnet | quote }}
+            {{- end }}
             - name: LITELLM_URL
               value: {{ include "platform.httpURL" (dict "root" . "component" "litellm") | quote }}
             - name: LITELLM_CONFIG_PATH

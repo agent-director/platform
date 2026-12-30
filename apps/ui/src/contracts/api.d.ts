@@ -1338,7 +1338,7 @@ export interface components {
          *     role never grants them.
          * @enum {string}
          */
-        Permission: "session.view" | "platform.users.view" | "platform.users.manage" | "platform.memberships.manage" | "platform.projects.list_all" | "platform.projects.create" | "platform.catalog.view" | "platform.catalog.manage" | "platform.usage.view" | "platform.admin_jobs.view" | "platform.admin_jobs.manage" | "platform.legacy_config.manage" | "project.view" | "project.operate" | "project.usage.view" | "project.members.manage" | "project.manage" | "approvals.decide";
+        Permission: "session.view" | "platform.users.view" | "platform.users.manage" | "platform.memberships.manage" | "platform.projects.list_all" | "platform.projects.create" | "platform.catalog.view" | "platform.catalog.manage" | "platform.usage.view" | "platform.admin_jobs.view" | "platform.admin_jobs.manage" | "platform.legacy_config.manage" | "platform.permissions.revoke" | "project.view" | "project.operate" | "project.usage.view" | "project.members.manage" | "project.manage" | "approvals.decide";
         /**
          * PlatformRole
          * @description A user's role on the platform as a whole.
