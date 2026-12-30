@@ -152,7 +152,7 @@ class RunEventRow(GuardedModel):
     """
 
     event_type: RunEventType
-    payload: dict[str, Any]
+    payload: dict[str, Any] = Field(default_factory=dict)
     run_id: str | None = None
     payload_object_key: str | None = None
 
@@ -327,6 +327,7 @@ class _Registration:
     adapter: TypeAdapter[Any]
     known_names: frozenset[str]
     inputs: tuple[str, ...] = ()
+    validate_on_inputs: bool = False
 
 
 _JSON_COLUMNS: dict[type, dict[str, _Registration]] = {}
@@ -403,6 +404,7 @@ def register_row_schema(
     schema: type[BaseModel] | TypeAdapter[Any],
     *,
     inputs: Iterable[str] = (),
+    validate_on_inputs: bool = False,
 ) -> None:
     """Validate several JSONB columns of one row together with ``schema``.
 
@@ -434,7 +436,17 @@ def register_row_schema(
         raise ValueError(
             f"{model_cls.__name__}: columns already registered: {sorted(clash)}"
         )
-    groups.append((names, _Registration(adapter, _declared_names(adapter), context)))
+    groups.append(
+        (
+            names,
+            _Registration(
+                adapter,
+                _declared_names(adapter),
+                context,
+                validate_on_inputs=validate_on_inputs,
+            ),
+        )
+    )
 
 
 def register_text_rule(
@@ -624,7 +636,12 @@ def _validate_group(
     present = {
         column: values[column] for column in columns if values.get(column) is not None
     }
-    if not present:
+    inputs_present = (
+        any(values.get(name) is not None for name in registration.inputs)
+        if registration.validate_on_inputs
+        else False
+    )
+    if not present and not inputs_present:
         return
     grouped = len(columns) > 1 or bool(registration.inputs)
     payload: object

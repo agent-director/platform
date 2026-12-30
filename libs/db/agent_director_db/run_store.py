@@ -510,19 +510,26 @@ def _load_bound_entities(
     fk_col: str,
     owner_id: str,
     project_id: str,
+    *,
+    filter_ids: set[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return ``(bound_by_id, override_by_global_id)`` for one entity kind in one query."""
     table = entity_cls.__table__
     btable = binding_cls.__table__
-    stmt = (
-        select(table)
-        .join(btable, btable.c[fk_col] == table.c.id)
-        .where(
-            btable.c.owner_id == owner_id,
-            btable.c.project_id == project_id,
-            table.c.owner_id == owner_id,
+    predicates = [
+        btable.c.owner_id == owner_id,
+        btable.c.project_id == project_id,
+        table.c.owner_id == owner_id,
+    ]
+    if filter_ids is not None:
+        sorted_ids = sorted(filter_ids)
+        predicates.append(
+            or_(
+                table.c.id.in_(sorted_ids),
+                table.c.overrides_id.in_(sorted_ids),
+            )
         )
-    )
+    stmt = select(table).join(btable, btable.c[fk_col] == table.c.id).where(*predicates)
     bound_by_id: dict[str, Any] = {}
     override_by_global_id: dict[str, Any] = {}
     for row in connection.execute(stmt).mappings():
@@ -657,8 +664,16 @@ def _load_and_resolve_kind(
     unmet: list[RunErrorDefinition],
 ) -> tuple[dict[str, Mapping[Any, Any]], dict[str, Mapping[Any, Any]]]:
     """Load project bindings and resolve all ``raw_ids`` for one non-integration kind."""
+    if not raw_ids:
+        return {}, {}
     bound_by_id, override_by_global = _load_bound_entities(
-        connection, entity_cls, binding_cls, fk_col, owner_id, project_id
+        connection,
+        entity_cls,
+        binding_cls,
+        fk_col,
+        owner_id,
+        project_id,
+        filter_ids=raw_ids,
     )
     raw_rows = _load_entities_by_ids(
         connection, entity_cls, owner_id, raw_ids, bound_by_id
@@ -745,16 +760,6 @@ def _validate_snapshot_references(
             fields=tuple(invalid_fields),
         )
 
-    if requested_wf["version"] != request.workflow_version:
-        return Refused(
-            error=RunError(
-                code=RunErrorCode.definition_changed,
-                definitions=(
-                    RunErrorDefinition(kind="workflows", slug=requested_wf["slug"]),
-                ),
-            )
-        )
-
     return project, requested_wf
 
 
@@ -772,6 +777,7 @@ def _load_workflow_graph(
     owner_id: str,
     project_id: str,
     requested_wf: Mapping[Any, Any],
+    requested_version: int,
     unmet: list[RunErrorDefinition],
 ) -> _WorkflowGraphData | Refused:
     """BFS reachable workflows with bounded row fetches, DP cap check, and edge validation."""
@@ -786,6 +792,15 @@ def _load_workflow_graph(
     root_wf = _resolve_definition(
         requested_wf, "workflows", wf_bound, wf_override, unmet
     )
+    if root_wf["version"] != requested_version:
+        return Refused(
+            error=RunError(
+                code=RunErrorCode.definition_changed,
+                definitions=(
+                    RunErrorDefinition(kind="workflows", slug=root_wf["slug"]),
+                ),
+            )
+        )
 
     loaded_wfs: dict[str, Mapping[Any, Any]] = {root_wf["id"]: root_wf}
     nodes_by_wf: dict[str, list[Mapping[Any, Any]]] = {}
@@ -1259,7 +1274,9 @@ def _load_snapshot_in_tx(
     project, requested_wf = validated
 
     unmet: list[RunErrorDefinition] = []
-    graph = _load_workflow_graph(connection, owner_id, project_id, requested_wf, unmet)
+    graph = _load_workflow_graph(
+        connection, owner_id, project_id, requested_wf, request.workflow_version, unmet
+    )
     if isinstance(graph, Refused):
         return graph
 
@@ -1608,6 +1625,7 @@ def append_events(
 
     # Validate every event before taking any lock or executing SQL.
     validated_events: list[tuple[RunEventRecord, dict[str, Any]]] = []
+    seen_seqs: set[int] = set()
     for event in events:
         if (
             not isinstance(event.seq, int)
@@ -1615,6 +1633,9 @@ def append_events(
             or event.seq < 1
         ):
             raise ValueError("event seq must be a positive integer")
+        if event.seq in seen_seqs:
+            raise ValueError("duplicate event seq in batch")
+        seen_seqs.add(event.seq)
         payload = _prepare_event_payload(event, run_id)
         validated_events.append((event, payload))
 
@@ -1657,13 +1678,15 @@ def append_events(
             }
             for event, payload in validated_events
         ]
-        res = connection.execute(
-            pg_insert(_RUN_EVENTS_INSERT_TABLE)
-            .values(insert_rows)
-            .on_conflict_do_nothing(index_elements=["run_id", "seq"])
-            .returning(_RUN_EVENTS_INSERT_TABLE.c.seq)
-        )
-        inserted = len(res.all())
+        # Chunk multi-row inserts to stay well below PostgreSQL's 65,535 bind-parameter limit.
+        for start in range(0, len(insert_rows), 2_000):
+            res = connection.execute(
+                pg_insert(_RUN_EVENTS_INSERT_TABLE)
+                .values(insert_rows[start : start + 2_000])
+                .on_conflict_do_nothing(index_elements=["run_id", "seq"])
+                .returning(_RUN_EVENTS_INSERT_TABLE.c.seq)
+            )
+            inserted += len(res.all())
         last_seq = max(event.seq for event, _ in validated_events)
 
     updates: dict[str, Any] = {"updated_at": func.now()}
@@ -1804,7 +1827,12 @@ def interrupt_open_runs(connection: Connection) -> int:
         }
         for row in open_rows
     ]
-    connection.execute(pg_insert(_RUN_EVENTS_INSERT_TABLE).values(event_rows))
+    for start in range(0, len(event_rows), 2_000):
+        connection.execute(
+            pg_insert(_RUN_EVENTS_INSERT_TABLE).values(
+                event_rows[start : start + 2_000]
+            )
+        )
     connection.execute(
         update(Run)
         .where(runs_t.c.id.in_(run_ids))

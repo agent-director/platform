@@ -1656,6 +1656,7 @@ def test_close_run_racing_append_events_leaves_one_final_event(
         assert append_events(conn, make_id("run"), [], status="running") == Closed(
             status=None
         )
+        assert close_run(conn, make_id("run"), code=RunErrorCode.interrupted) is False
 
 
 def test_interrupt_open_runs_closes_only_open_runs(migrated_db: DbEnv) -> None:
@@ -2094,8 +2095,9 @@ def test_cross_account_isolation_and_worker_privilege_refusals(
             "SELECT account_id FROM project_integration_bindings",
         )
         for sql in forbidden_queries:
-            with eng.connect() as conn, pytest.raises(ProgrammingError):
+            with eng.connect() as conn, pytest.raises(ProgrammingError) as exc_info:
                 conn.execute(text(sql))
+            assert getattr(exc_info.value.orig, "sqlstate", None) == "42501"
 
 
 def test_run_store_input_guards_partial_batch_atomicity_and_cursor_tiebreaker(
@@ -2217,3 +2219,85 @@ def test_run_store_input_guards_partial_batch_atomicity_and_cursor_tiebreaker(
                     break
                 cursor = page.next_cursor
             assert seen == list(reversed(tie_ids))
+
+        # Duplicate seq inside one append_events batch is refused without writing.
+        dup_run = _make_identity(seeder, workflow_id=wf, workflow_version=1)
+        with eng.begin() as conn:
+            ensure_run(conn, dup_run)
+        dup_events = [
+            RunEventRecord(
+                seq=1,
+                event_type=RunEventType.step_started,
+                node_key="s",
+                payload=StepStartedPayload(),
+            ),
+            RunEventRecord(
+                seq=1,
+                event_type=RunEventType.step_started,
+                node_key="s",
+                payload=StepStartedPayload(),
+            ),
+        ]
+        with eng.begin() as conn, pytest.raises(ValueError, match="duplicate"):
+            append_events(conn, dup_run.run_id, dup_events)
+        with eng.connect() as conn:
+            assert list_events(conn, seeder.project_id, dup_run.run_id) == ()
+
+        # Root workflow override version is checked against request.workflow_version.
+        wf_global = seeder.workflow(
+            "w-ver-global",
+            name="Shared WF",
+            nodes=[{"node_key": "s", "node_kind": "block", "block_id": blk}],
+            is_global=True,
+            version=1,
+        )
+        seeder.workflow(
+            "w-ver-override",
+            name="Shared WF",
+            nodes=[{"node_key": "s", "node_kind": "block", "block_id": blk}],
+            is_global=False,
+            overrides_id=wf_global,
+            bind_to=seeder.project_id,
+            version=3,
+        )
+        with eng.connect() as conn:
+            res_ver = load_snapshot(conn, seeder.request(wf_global, workflow_version=1))
+            assert isinstance(res_ver, Refused)
+            assert res_ver.error.code == RunErrorCode.definition_changed
+            snap_ver = load_snapshot(
+                conn, seeder.request(wf_global, workflow_version=3)
+            )
+            assert isinstance(snap_ver, Snapshot)
+
+    # Omitting payload on ORM RunEvent still enforces RunEventRow (required fields and object-key run_id).
+    app = app_engine(migrated_db)
+    try:
+        with Session(app) as session:
+            session.add(
+                RunEvent(
+                    owner_id=seeder.owner_id,
+                    project_id=seeder.project_id,
+                    run_id=identity.run_id,
+                    seq=1,
+                    event_type=RunEventType.run_failed.value,
+                )
+            )
+            with pytest.raises(RowValidationError):
+                session.flush()
+            session.rollback()
+
+            session.add(
+                RunEvent(
+                    owner_id=seeder.owner_id,
+                    project_id=seeder.project_id,
+                    run_id=identity.run_id,
+                    seq=1,
+                    event_type=RunEventType.step_started.value,
+                    payload_object_key=f"runs/{make_id('run')}/detail-{'0' * 64}",
+                )
+            )
+            with pytest.raises(RowValidationError):
+                session.flush()
+            session.rollback()
+    finally:
+        app.dispose()

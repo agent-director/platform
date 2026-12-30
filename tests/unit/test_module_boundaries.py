@@ -409,7 +409,7 @@ def _is_run_events_table_expr(
     if isinstance(node, ast.Call):
         func = node.func
         is_table_call = (isinstance(func, ast.Name) and func.id in table_fn_names) or (
-            isinstance(func, ast.Attribute) and func.attr == "table"
+            isinstance(func, ast.Attribute) and func.attr in {"table", "Table"}
         )
         if (
             is_table_call
@@ -418,13 +418,11 @@ def _is_run_events_table_expr(
             and node.args[0].value == "run_events"
         ):
             return True
-    if (
-        isinstance(node, ast.Attribute)
-        and node.attr == "__table__"
-        and isinstance(node.value, ast.Name)
-        and node.value.id in run_event_names
-    ):
-        return True
+    if isinstance(node, ast.Attribute) and node.attr == "__table__":
+        if isinstance(node.value, ast.Name) and node.value.id in run_event_names:
+            return True
+        if isinstance(node.value, ast.Attribute) and node.value.attr in run_event_names:
+            return True
     return (
         isinstance(node, ast.Subscript)
         and isinstance(node.slice, ast.Constant)
@@ -438,7 +436,7 @@ def _writes_run_events(py_file: Path) -> bool:
 
     run_event_names: set[str] = {"RunEvent"}
     insert_names: set[str] = {"insert", "pg_insert"}
-    table_fn_names: set[str] = {"table"}
+    table_fn_names: set[str] = {"table", "Table"}
     run_events_table_vars: set[str] = set()
 
     for node in ast.walk(tree):
@@ -449,7 +447,7 @@ def _writes_run_events(py_file: Path) -> bool:
                     run_event_names.add(local)
                 elif alias.name == "insert":
                     insert_names.add(local)
-                elif alias.name == "table":
+                elif alias.name in {"table", "Table"}:
                     table_fn_names.add(local)
         elif isinstance(node, ast.Assign) and _is_run_events_table_expr(
             node.value, run_event_names, table_fn_names
@@ -535,6 +533,16 @@ def test_only_run_store_and_yamlio_write_run_events(tmp_path: Path) -> None:
         (
             "table_indirection.py",
             'from sqlalchemy import insert as ins, table\nt = table("run_events")\nins(t)\n',
+            True,
+        ),
+        (
+            "sa_table_indirection.py",
+            'import sqlalchemy as sa\nt = sa.Table("run_events", sa.MetaData())\nsa.insert(t)\n',
+            True,
+        ),
+        (
+            "qualified_table_attr.py",
+            "from sqlalchemy import insert\nfrom agent_director_db.models import runs\nt = runs.RunEvent.__table__\ninsert(t)\n",
             True,
         ),
         (

@@ -203,6 +203,7 @@ register_row_schema(
     ("payload",),
     RunEventRow,
     inputs=("event_type", "run_id", "payload_object_key"),
+    validate_on_inputs=True,
 )
 register_text_rule(RunEvent, "event_type", "run event type", is_run_event_type)
 register_text_rule(RunEvent, "node_key", "node path", is_node_path)
