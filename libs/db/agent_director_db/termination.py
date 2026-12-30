@@ -45,6 +45,7 @@ class _Stop:
     raised: bool = False
     held: bool = False
     ending: bool = False
+    cleaned: bool = False
 
     def receive(self, number: int, _frame: object) -> None:
         if self.received is None:
@@ -61,8 +62,11 @@ class _Stop:
     def end(self, cleanup: Callable[[], object]) -> NoReturn:
         assert self.received is not None
         self.ending = True
+        self.held = True
         self.raised = True
-        cleanup()
+        if not self.cleaned:
+            self.cleaned = True
+            cleanup()
         raise SystemExit(128 + self.received)
 
 
@@ -96,19 +100,34 @@ def run_until_signal(action: Callable[[], _T], cleanup: Callable[[], object]) ->
     already ignores, as under ``nohup``, stays ignored. For the main thread only, and
     not to be nested.
     """
-    _stop.received, _stop.raised, _stop.held, _stop.ending = None, False, False, False
+    _stop.received, _stop.raised, _stop.held, _stop.ending, _stop.cleaned = (
+        None,
+        False,
+        False,
+        False,
+        False,
+    )
     previous = {number: signal.getsignal(number) for number in STOP_SIGNALS}
+    completed = False
     try:
         try:
-            return _run(action, cleanup)
+            result = _run(action, cleanup)
+            completed = True
+            return result
         finally:
             # A signal that is raised before this line still meets the outer block.
+            _stop.ending = True
             _stop.held = True
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
+        received = _stop.received
         # One that arrived too late must not end a later ``hold_signals`` block.
         _stop.received = None
+        if not completed and received is not None and not _stop.cleaned:
+            _stop.cleaned = True
+            cleanup()
+            raise SystemExit(128 + received)
 
 
 @contextmanager

@@ -26,6 +26,7 @@ from typing import Final
 
 from psycopg import sql
 from sqlalchemy import Connection, text
+from sqlalchemy.exc import DBAPIError
 
 from agent_director_db import backup, backup_set, digests, migrate
 from agent_director_db.backup_types import (
@@ -36,7 +37,13 @@ from agent_director_db.backup_types import (
     RestorePreflightError,
     RestoreVerificationError,
 )
-from agent_director_db.locks import RESTORE_CHECK_LOCK_KEY, acquire_restore_check_lock
+from agent_director_db.engine import database_url
+from agent_director_db.locks import (
+    RESTORE_CHECK_LOCK_KEY,
+    LockTimeout,
+    acquire_restore_check_lock,
+    transient_error,
+)
 from agent_director_db.termination import hold_signals, write_termination_message
 
 SCRATCH_DATABASE: Final = "restore_check"
@@ -69,6 +76,13 @@ _ALLOWED_PG_VARS: Final = frozenset(
         "PGDATABASE",
         "PGSSLMODE",
         "PGSSLROOTCERT",
+        "PGSSLCERT",
+        "PGSSLKEY",
+        "PGSSLCRL",
+        "PGSSLCRLDIR",
+        "PGSSLMINPROTOCOLVERSION",
+        "PGSSLMAXPROTOCOLVERSION",
+        "PGCHANNELBINDING",
         "PGCONNECT_TIMEOUT",
     }
 )
@@ -208,12 +222,21 @@ def load(
         raise RestorePreflightError(
             "refusing to restore as a superuser; connect as an ordinary database owner"
         )
+    try:
+        env_url = database_url(restore_env)
+    except ValueError as exc:
+        raise RestorePreflightError(str(exc)) from None
+    conn_url = connection.engine.url
     if (
-        restore_env.get("PGDATABASE") != current_db
+        conn_url.host != env_url.host
+        or (conn_url.port or 5432) != (env_url.port or 5432)
+        or conn_url.database != env_url.database
+        or conn_url.username != env_url.username
+        or restore_env.get("PGDATABASE") != current_db
         or restore_env.get("PGUSER") != session_user
     ):
         raise RestorePreflightError(
-            "PGDATABASE and PGUSER must match the target database connection"
+            "PGHOST, PGPORT, PGDATABASE and PGUSER must match the target database connection"
         )
     _validate_target_database_name(current_db)
 
@@ -390,7 +413,6 @@ def _record_check_success(
 def _verify_scratch_database(
     connection: Connection,
     environ: Mapping[str, str],
-    facts: backup_set.SetFacts | None = None,
 ) -> tuple[str, str, str | None]:
     expected_db, expected_user = _validate_scratch_env(environ)
     row = connection.exec_driver_sql(
@@ -427,10 +449,6 @@ def _verify_scratch_database(
     if current_db != expected_db or not SCRATCH_NAME_PATTERN.fullmatch(current_db):
         raise RestorePreflightError(
             f"connected database {current_db!r} is not the scratch database"
-        )
-    if facts is not None and current_db in facts.databases:
-        raise RestorePreflightError(
-            f"target database {current_db!r} is one of the backed-up databases"
         )
     if (
         session_user != expected_user
@@ -494,17 +512,30 @@ def _reset_session_timeouts(connection: Connection) -> None:
     backup_set.limit_idle_session(connection)
 
 
+def _terminate_orphaned_pg_restore(connection: Connection) -> None:
+    """End any orphaned ``pg_restore`` backend left by a killed parent on this scratch DB."""
+    connection.exec_driver_sql(
+        "SELECT pg_terminate_backend(pid) "
+        "FROM pg_stat_activity "
+        "WHERE datname = current_database() "
+        "AND usename = current_user "
+        "AND pid <> pg_backend_pid() "
+        "AND application_name = 'pg_restore'"
+    )
+
+
 def cleanup_scratch(
     environ: Mapping[str, str],
     *,
     restore_comment: tuple[bool, str | None] = (False, None),
-) -> None:
+) -> bool:
     """Best-effort ``DROP OWNED BY <scratch_role> CASCADE`` after an interruption.
 
     Re-verifies every scratch invariant and acquires ``RESTORE_CHECK_LOCK_KEY``
     non-blockingly before issuing ``DROP OWNED``, so it can never touch a live
-    database or wipe a concurrent restore check. Failures are logged and never
-    mask the caller's exit.
+    database or wipe a concurrent restore check. Returns ``True`` only when the
+    lock was acquired and cleanup completed. Failures are logged and never mask
+    the caller's exit.
     """
     try:
         _validate_scratch_env(environ)
@@ -526,16 +557,19 @@ def cleanup_scratch(
                     _logger.warning(
                         "skipping scratch cleanup: another restore check holds the lock"
                     )
-                    return
+                    return False
+                _terminate_orphaned_pg_restore(conn)
                 _empty_scratch(conn, current_user)
                 _revoke_public_access(conn, current_db)
                 should_restore, previous_comment = restore_comment
                 if should_restore:
                     _set_database_comment(conn, current_db, previous_comment)
+                return True
         finally:
             engine.dispose()
     except Exception as exc:  # noqa: BLE001 - cleanup must not mask a signal or error
         _logger.error("cleaning up the scratch database failed: %s", exc)
+        return False
 
 
 def check_set(
@@ -552,8 +586,10 @@ def check_set(
     """Restore every dump in ``folder`` into the scratch database and verify its digests.
 
     Empties the scratch database before each load and after each check (and on error),
-    and removes the plain files from ``folder`` on both success and failure. When
-    another process holds ``folder``, nothing is deleted and ``LockTimeout`` is raised.
+    and removes the plain files from ``folder`` on both success and non-retryable
+    failure. Retryable errors (``LockTimeout`` and transient database errors) preserve
+    the plain files so a retry after exit 75 can succeed. When another process holds
+    ``folder``, nothing is deleted and ``LockTimeout`` is raised.
     """
     if max_bytes <= 0:
         raise RestorePreflightError("--max-bytes must be a positive integer")
@@ -581,15 +617,19 @@ def check_set(
         with engine.connect() as raw:
             conn = raw.execution_options(isolation_level="AUTOCOMMIT")
             _reset_session_timeouts(conn)
-            current_db, current_user, previous_comment = _verify_scratch_database(
-                conn, environ, facts
-            )
+            _verify_scratch_database(conn, environ)
             acquire_restore_check_lock(conn, timeout_s=lock_timeout_s)
+            # Re-verify under the lock so ``previous_comment`` reflects any check
+            # that completed while we waited and refuses any foreign comment added.
+            current_db, current_user, previous_comment = _verify_scratch_database(
+                conn, environ
+            )
             if on_scratch_locked is not None:
                 on_scratch_locked()
             try:
                 budget = backup.Budget(timeout_s)
                 _set_ddl_timeouts(conn)
+                _terminate_orphaned_pg_restore(conn)
                 _revoke_public_access(conn, current_db)
                 for name, expected in facts.databases.items():
                     _set_ddl_timeouts(conn)
@@ -626,6 +666,9 @@ def check_set(
                             + "; ".join(differences)
                         )
                     checked[name] = actual
+                # Remove plain files BEFORE recording status=ok so a failed cleanup
+                # never publishes a passing check record.
+                folder.clear()
                 record = RestoreCheckRecord(
                     checked_at=clock(),
                     taken_at=facts.taken_at,
@@ -642,6 +685,7 @@ def check_set(
                     if scratch_dirty and not conn.closed and not conn.invalidated:
                         try:
                             _set_ddl_timeouts(conn)
+                            _terminate_orphaned_pg_restore(conn)
                             _empty_scratch(conn, current_user)
                             _revoke_public_access(conn, current_db)
                             _set_database_comment(conn, current_db, previous_comment)
@@ -654,17 +698,26 @@ def check_set(
                 raise
         engine.dispose()
         engine = None
-        folder.clear()
         return checked
-    except BaseException:
+    except BaseException as exc:
+        retryable = isinstance(exc, LockTimeout) or (
+            isinstance(exc, DBAPIError)
+            and transient_error(exc, "backup check") is not None
+        )
         with hold_signals():
             if engine is not None:
                 with contextlib.suppress(Exception):
                     engine.dispose()
                 engine = None
-            if scratch_dirty:
-                cleanup_scratch(environ, restore_comment=(True, previous_comment))
-            if on_scratch_cleaned is not None:
+            if scratch_dirty and cleanup_scratch(
+                environ, restore_comment=(True, previous_comment)
+            ):
+                scratch_dirty = False
+            if not scratch_dirty and on_scratch_cleaned is not None:
                 on_scratch_cleaned()
-            folder.discard()
+            if retryable:
+                with contextlib.suppress(Exception):
+                    folder.remove((_RESTORE_LIST_FILE,))
+            else:
+                folder.discard()
         raise

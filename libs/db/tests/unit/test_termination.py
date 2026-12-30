@@ -294,6 +294,31 @@ def test_a_second_signal_stops_an_action_whose_library_swallowed_the_first() -> 
     assert done == ["cleaned up"]
 
 
+def test_a_second_signal_between_except_and_end_still_runs_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_director_db import termination
+
+    done: list[str] = []
+    real_end = termination._Stop.end
+
+    def interrupt_at_end_entry(self: Any, cleanup: Any) -> Any:
+        # Simulates a second signal arriving right after _run caught the first exit
+        # and before _Stop.end() sets self.ending = True.
+        signal.raise_signal(signal.SIGTERM)
+        return real_end(self, cleanup)
+
+    monkeypatch.setattr(termination._Stop, "end", interrupt_at_end_entry)
+
+    def action() -> None:
+        signal.raise_signal(signal.SIGINT)
+
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(action, lambda: done.append("cleaned up"))
+    assert caught.value.code == 130
+    assert done == ["cleaned up"]
+
+
 def test_an_error_without_a_signal_is_unchanged_also_after_an_earlier_stop() -> None:
     with pytest.raises(SystemExit):
         run_until_signal(_stop, lambda: None)

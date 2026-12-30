@@ -265,7 +265,7 @@ The image reference is the one of the running initContainer: `kubectl get deploy
 
    ```sh
    kubectl exec -i -n <ns> db-vikunja -- sh -c 'cat > /work/restore.dump && sha256sum /work/restore.dump' < restore.dump
-   kubectl exec -n <ns> db-vikunja -- sh -c "pg_restore -l -f /work/all.list /work/restore.dump && grep -v -E ' SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public| EXTENSION - | COMMENT - EXTENSION ' /work/all.list > /work/restore.list && pg_restore -L /work/restore.list --no-owner --exit-on-error -d vikunja /work/restore.dump && echo restored"
+   kubectl exec -n <ns> db-vikunja -- sh -c "pg_restore -l -f /work/all.list /work/restore.dump && grep -v -E '^[0-9]+;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+(SCHEMA - public( |$)|COMMENT - SCHEMA public( |$)|ACL - SCHEMA public( |$)|EXTENSION - |COMMENT - EXTENSION )' /work/all.list > /work/restore.list && pg_restore -L /work/restore.list --no-owner --exit-on-error -d vikunja /work/restore.dump && echo restored"
    ```
 
    `kubectl exec` can exit `0` when it has lost the connection, so go by what the commands print and not by the exit code. The first must print the `sha256(plain)` of the receipt line, or the dump was cut off. If the second does not print `restored`, start again at step 4: the tracker would start on a half-filled database without an error. Delete the pod and the folder of step 2 when `restored` has appeared, and also when you stop here: both hold the plain dump, and the pod holds the login of the owner.

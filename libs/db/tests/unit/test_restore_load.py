@@ -774,6 +774,12 @@ def test_two_checks_at_once_wait_on_advisory_lock_and_second_fails_cleanly(
     assert set(first_result[0]) == {"platform", "vikunja"}
     assert _foreign_objects(scratch_target.env) == []
     assert _work_names(seeded_backup.work) == set()
+    # Second check received retryable LockTimeout (exit 75), so its plain files were preserved.
+    assert _work_names(second_work) == {"platform.dump", "vikunja.dump", "facts.json"}
+    # Retrying the second check after the first finished succeeds and removes its plain files.
+    with backup_set.Folder(second_work) as folder2:
+        retried = restore_load.check_set(scratch_target.env, folder2)
+    assert set(retried) == {"platform", "vikunja"}
     assert _work_names(second_work) == set()
 
 
@@ -1278,3 +1284,296 @@ def test_in_session_cleanup_reverts_non_record_comment_without_falling_back(
             "FROM pg_database WHERE datname = current_database()"
         ).fetchone()
     assert comment == (None,)
+
+
+def test_load_refuses_mismatched_pghost_or_pgport(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+) -> None:
+    engine = create_sync(scratch_target.env)
+    try:
+        with engine.connect() as raw:
+            conn = raw.execution_options(isolation_level="AUTOCOMMIT")
+            for override in (
+                {"PGHOST": "other-server.internal"},
+                {"PGPORT": "65432"},
+            ):
+                bad_env = {**scratch_target.env, **override}
+                with pytest.raises(RestorePreflightError, match="PGHOST, PGPORT"):
+                    restore_load.load(
+                        seeded_backup.work / "vikunja.dump",
+                        conn,
+                        environ=bad_env,
+                        privileges=False,
+                    )
+    finally:
+        engine.dispose()
+
+
+def test_pg_restore_environment_preserves_tls_and_channel_binding_vars(
+    scratch_target: ScratchEnv,
+) -> None:
+    env = {
+        **scratch_target.env,
+        "PGCHANNELBINDING": "require",
+        "PGSSLCERT": "/certs/client.crt",
+        "PGSSLKEY": "/certs/client.key",
+        "PGSSLCRL": "/certs/root.crl",
+        "PGUNKNOWN_CUSTOM": "drop-me",
+    }
+    sanitized = restore_load._pg_restore_environment(env)
+    assert sanitized["PGCHANNELBINDING"] == "require"
+    assert sanitized["PGSSLCERT"] == "/certs/client.crt"
+    assert sanitized["PGSSLKEY"] == "/certs/client.key"
+    assert sanitized["PGSSLCRL"] == "/certs/root.crl"
+    assert "PGUNKNOWN_CUSTOM" not in sanitized
+
+
+def test_readme_rollback_grep_filter_is_anchored_and_preserves_tables() -> None:
+    import re
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[4]
+    sample = (
+        "; Archive created at 2026-12-30\n"
+        "4; 2615 2200 SCHEMA - public pg_database_owner\n"
+        "4213; 0 0 COMMENT - SCHEMA public pg_database_owner\n"
+        "4214; 0 0 ACL - SCHEMA public pg_database_owner\n"
+        "2; 3079 16385 EXTENSION - citext \n"
+        "4215; 0 0 COMMENT - EXTENSION citext \n"
+        '200; 1259 20000 TABLE public "my EXTENSION - notes" platform\n'
+        '201; 1259 20001 TABLE public "SCHEMA - public_copy" platform\n'
+        "202; 1259 20002 TABLE public users platform\n"
+    )
+    for rel in ("libs/db/README.md", "charts/platform/README.md"):
+        text_content = (repo_root / rel).read_text(encoding="utf-8")
+        match = re.search(r"grep -v -E '([^']+)'", text_content)
+        assert match is not None, rel
+        pattern = match.group(1)
+        result = subprocess.run(
+            ["grep", "-v", "-E", pattern],
+            input=sample,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        kept = result.stdout.splitlines()
+        assert any("my EXTENSION - notes" in line for line in kept), rel
+        assert any("SCHEMA - public_copy" in line for line in kept), rel
+        assert any("TABLE public users" in line for line in kept), rel
+        assert not any(line.startswith("4; 2615") for line in kept), rel
+        assert not any(line.startswith("2; 3079") for line in kept), rel
+        assert not any(line.startswith("4213;") for line in kept), rel
+        assert not any(line.startswith("4214;") for line in kept), rel
+        assert not any(line.startswith("4215;") for line in kept), rel
+
+
+def test_waiting_check_that_fails_does_not_overwrite_newer_ok_record(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    second_work = tmp_path / "work_waiting"
+    shutil.copytree(seeded_backup.work, second_work)
+    second_work.chmod(0o700)
+
+    first_holding = threading.Event()
+    release_first = threading.Event()
+    second_waiting = threading.Event()
+    real_snapshot = digests.snapshot_digests
+    real_acquire = restore_load.acquire_restore_check_lock
+
+    def pause_first(*args: Any, **kwargs: Any) -> Any:
+        if not first_holding.is_set():
+            first_holding.set()
+            assert release_first.wait(timeout=30)
+        return real_snapshot(*args, **kwargs)
+
+    def tracked_acquire(conn: Any, **kwargs: Any) -> None:
+        if first_holding.is_set() and not second_waiting.is_set():
+            second_waiting.set()
+        real_acquire(conn, **kwargs)
+
+    monkeypatch.setattr(digests, "snapshot_digests", pause_first)
+    monkeypatch.setattr(restore_load, "acquire_restore_check_lock", tracked_acquire)
+
+    t1 = datetime(2026, 12, 30, 12, 0, 0, 111111, tzinfo=UTC)
+    first_errors: list[BaseException] = []
+
+    def run_first() -> None:
+        try:
+            with backup_set.Folder(seeded_backup.work) as folder:
+                restore_load.check_set(
+                    scratch_target.env,
+                    folder,
+                    lock_timeout_s=30.0,
+                    clock=lambda: t1,
+                )
+        except BaseException as exc:  # noqa: BLE001
+            first_errors.append(exc)
+            first_holding.set()
+
+    # Corrupt second_work so the waiting check fails AFTER acquiring the lock.
+    (second_work / "vikunja.dump").write_bytes(b"corrupted")
+
+    second_errors: list[BaseException] = []
+
+    def run_second() -> None:
+        try:
+            with backup_set.Folder(second_work) as folder2:
+                restore_load.check_set(scratch_target.env, folder2, lock_timeout_s=30.0)
+        except BaseException as exc:  # noqa: BLE001
+            second_errors.append(exc)
+
+    with background(run_first) as th1, background(run_second) as th2:
+        th1.start()
+        assert first_holding.wait(timeout=30)
+        th2.start()
+        assert second_waiting.wait(timeout=30)
+        release_first.set()
+
+    assert not first_errors, first_errors
+    assert len(second_errors) == 1
+    assert isinstance(second_errors[0], RestoreLoadError)
+
+    # Check 1's status=ok record at t1 must still be intact (not overwritten with None).
+    plat_engine = create_sync(seeded_backup.platform_owner)
+    try:
+        with plat_engine.connect() as conn:
+            record = restore_load.read_last_check(
+                conn, database=scratch_target.database
+            )
+    finally:
+        plat_engine.dispose()
+    assert record is not None
+    assert record.checked_at == t1
+
+
+def test_folder_clear_failure_does_not_publish_status_ok(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_director_db.backup_types import BackupSetError
+
+    termination_lines: list[str] = []
+    monkeypatch.setattr(
+        restore_load, "write_termination_message", termination_lines.append
+    )
+
+    with backup_set.Folder(seeded_backup.work) as folder:
+
+        def fail_clear() -> None:
+            raise BackupSetError("disk error removing plain files")
+
+        monkeypatch.setattr(folder, "clear", fail_clear)
+        with pytest.raises(BackupSetError, match="removing plain files"):
+            restore_load.check_set(scratch_target.env, folder)
+
+    assert termination_lines == []
+    plat_engine = create_sync(seeded_backup.platform_owner)
+    try:
+        with plat_engine.connect() as conn:
+            assert (
+                restore_load.read_last_check(conn, database=scratch_target.database)
+                is None
+            )
+    finally:
+        plat_engine.dispose()
+
+
+def test_transient_db_error_preserves_plain_files_for_retry(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    unreachable = {**scratch_target.env, "PGPORT": "1"}
+    with (
+        backup_set.Folder(seeded_backup.work) as folder,
+        pytest.raises(OperationalError),
+    ):
+        restore_load.check_set(unreachable, folder)
+    assert _work_names(seeded_backup.work) == {
+        "platform.dump",
+        "vikunja.dump",
+        "facts.json",
+    }
+
+
+def test_cleanup_scratch_returns_bool_and_gates_on_scratch_cleaned(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Unreachable DB -> False
+    assert restore_load.cleanup_scratch({**scratch_target.env, "PGPORT": "1"}) is False
+
+    # Lock held -> False
+    holder = create_sync(scratch_target.env)
+    try:
+        with holder.connect() as raw:
+            hconn = raw.execution_options(isolation_level="AUTOCOMMIT")
+            assert restore_load._try_acquire_restore_check_lock(hconn)
+            assert restore_load.cleanup_scratch(scratch_target.env) is False
+    finally:
+        holder.dispose()
+
+    # Lock free -> True
+    assert restore_load.cleanup_scratch(scratch_target.env) is True
+
+    # If in-session cleanup fails AND fallback cleanup_scratch returns False,
+    # on_scratch_cleaned must NOT be called.
+    cleaned_called = False
+
+    def mark_cleaned() -> None:
+        nonlocal cleaned_called
+        cleaned_called = True
+
+    def fail_and_invalidate(connection: Any, *_: Any, **__: Any) -> Any:
+        connection.invalidate()
+        raise RuntimeError("simulated drop")
+
+    def fail_fallback(*_: object, **__: object) -> bool:
+        return False
+
+    monkeypatch.setattr(digests, "snapshot_digests", fail_and_invalidate)
+    monkeypatch.setattr(restore_load, "cleanup_scratch", fail_fallback)
+    with (
+        backup_set.Folder(seeded_backup.work) as folder,
+        pytest.raises(RuntimeError, match="simulated drop"),
+    ):
+        restore_load.check_set(
+            scratch_target.env, folder, on_scratch_cleaned=mark_cleaned
+        )
+    assert not cleaned_called
+    # Clean up the leftover objects from our mocked fallback.
+    monkeypatch.undo()
+    assert restore_load.cleanup_scratch(scratch_target.env) is True
+
+
+def test_check_set_terminates_orphaned_pg_restore_backend(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+) -> None:
+    orphan_env = {**scratch_target.env, "PGAPPNAME": "pg_restore"}
+    orphan = psycopg.connect(
+        host=orphan_env["PGHOST"],
+        port=int(orphan_env["PGPORT"]),
+        dbname=orphan_env["PGDATABASE"],
+        user=orphan_env["PGUSER"],
+        password=orphan_env.get("PGPASSWORD"),
+        application_name="pg_restore",
+        autocommit=True,
+    )
+    try:
+        with backup_set.Folder(seeded_backup.work) as folder:
+            checked = restore_load.check_set(scratch_target.env, folder)
+        assert set(checked) == {"platform", "vikunja"}
+        with pytest.raises(psycopg.OperationalError):
+            orphan.execute("SELECT 1")
+    finally:
+        orphan.close()
