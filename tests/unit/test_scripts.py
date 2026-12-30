@@ -4508,12 +4508,13 @@ def _run_deploy_and_sigterm(
 
 
 @pytest.mark.parametrize(
-    ("slices", "expected_cidrs"),
+    ("slices", "expected_cidrs", "expected_port"),
     [
-        ([{"endpoints": [{"addresses": ["172.18.0.2"]}]}], ["172.18.0.2/32"]),
+        ([{"endpoints": [{"addresses": ["172.18.0.2"]}]}], ["172.18.0.2/32"], None),
         (
             [{"endpoints": [{"addresses": ["172.18.0.2", "172.18.0.3"]}]}],
             ["172.18.0.2/32", "172.18.0.3/32"],
+            None,
         ),
         (
             [
@@ -4521,20 +4522,37 @@ def _run_deploy_and_sigterm(
                 {"endpoints": [{"addresses": ["172.18.0.2", "172.18.0.3"]}]},
             ],
             ["172.18.0.2/32", "172.18.0.3/32"],
+            None,
         ),
-        ([{"endpoints": [{"addresses": ["fd00:10:96::1"]}]}], ["fd00:10:96::1/128"]),
+        (
+            [{"endpoints": [{"addresses": ["fd00:10:96::1"]}]}],
+            ["fd00:10:96::1/128"],
+            None,
+        ),
+        (
+            [
+                {
+                    "ports": [{"name": "https", "port": 443, "protocol": "TCP"}],
+                    "endpoints": [{"addresses": ["10.0.0.1"]}],
+                }
+            ],
+            ["10.0.0.1/32"],
+            443,
+        ),
     ],
-    ids=["one-ipv4", "two-ipv4", "dedup-across-slices", "ipv6"],
+    ids=["one-ipv4", "two-ipv4", "dedup-across-slices", "ipv6", "custom-port-443"],
 )
 def test_deploy_kube_api_server_cidrs_discovery(
     harness: ScriptHarness,
     slices: list[dict[str, Any]],
     expected_cidrs: list[str],
+    expected_port: int | None,
 ) -> None:
     harness.env["FAKE_KUBE_API_ENDPOINTSLICES"] = json.dumps({"items": slices})
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode == 0, result.stderr
-    expected_arg = f"networkPolicy.kubeApiServer.cidrs={json.dumps(expected_cidrs)}"
+    compact = json.dumps(expected_cidrs, separators=(",", ":"))
+    expected_arg = f"networkPolicy.kubeApiServer.cidrs={compact}"
     platform_upgrades = [
         cmd
         for cmd in harness.commands
@@ -4542,6 +4560,33 @@ def test_deploy_kube_api_server_cidrs_discovery(
     ]
     assert len(platform_upgrades) == 1
     assert expected_arg in platform_upgrades[0]
+    if expected_port is not None:
+        assert (
+            f"networkPolicy.kubeApiServer.port={expected_port}" in platform_upgrades[0]
+        )
+    else:
+        assert "networkPolicy.kubeApiServer.port=" not in platform_upgrades[0]
+
+
+def test_deploy_respects_kube_api_server_cidrs_in_deploy_values(
+    harness: ScriptHarness, tmp_path: Path
+) -> None:
+    override = tmp_path / "override.yaml"
+    override.write_text(
+        "networkPolicy:\n  kubeApiServer:\n    cidrs:\n      - 10.20.30.40/32\n",
+        encoding="utf-8",
+    )
+    harness.env["DEPLOY_VALUES"] = str(override)
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    platform_upgrades = [
+        cmd
+        for cmd in harness.commands
+        if cmd.startswith("helm upgrade --install release-unit charts/platform ")
+    ]
+    assert len(platform_upgrades) == 1
+    assert "networkPolicy.kubeApiServer.cidrs=" not in platform_upgrades[0]
+    assert f"-f {override}" in platform_upgrades[0]
 
 
 @pytest.mark.parametrize(

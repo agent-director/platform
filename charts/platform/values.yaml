@@ -14,11 +14,12 @@ networkPolicy:
       port: 53
     - namespace: openshift-dns
       port: 5353
-  # IPv4/IPv6 CIDR blocks of the Kubernetes API server endpoints (port 6443).
-  # Required when temporal.enabled is true; find them with:
+  # IPv4/IPv6 CIDR blocks and TCP port of the Kubernetes API server endpoints.
+  # cidrs is required when temporal.enabled is true; find the endpoints with:
   #   kubectl get endpointslice -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}'
   kubeApiServer:
     cidrs: []
+    port: 6443
 
 database:
   teamId: agent-director

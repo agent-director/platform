@@ -6791,6 +6791,17 @@ def test_token_guard_network_policy_survives_disabled_callers(chart_dir: str) ->
         }
     ]
 
+    custom_port_docs = render(
+        Path(chart_dir),
+        {"networkPolicy.kubeApiServer.port": 443},
+    )
+    custom_netpol = resource(
+        custom_port_docs, "NetworkPolicy", workload("temporal-guard-netpol")
+    )
+    assert custom_netpol["spec"]["egress"][0]["ports"] == [
+        {"protocol": "TCP", "port": 443}
+    ]
+
 
 def test_token_guard_requires_kube_api_server_cidrs_and_refuses_port_8086(
     chart_dir: str,

@@ -432,13 +432,24 @@ def _pod_logs(
     return result.stdout + result.stderr
 
 
+def _guard_restart_count(pod: Resource) -> int:
+    for st in (pod.get("status") or {}).get("initContainerStatuses") or []:
+        if st.get("name") == "token-guard":
+            return int(st.get("restartCount", 0))
+    return 0
+
+
 def _guard_restarted_and_ready(
-    contract: ClusterContract, namespace: str, name: str
+    contract: ClusterContract,
+    namespace: str,
+    name: str,
+    *,
+    before_restarts: int,
 ) -> bool:
     pod = _pod_json(contract, namespace, name)
     restarted = any(
         st["name"] == "token-guard"
-        and st.get("restartCount", 0) >= 1
+        and st.get("restartCount", 0) > before_restarts
         and st.get("ready") is True
         for st in (pod.get("status") or {}).get("initContainerStatuses") or []
     )
@@ -891,6 +902,7 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
         )
 
         # 5. Kill the guard process -> guard restarts, pod becomes ready again, main container is NOT restarted.
+        before_restarts = _guard_restart_count(_pod_json(contract, ns, "guard-pod"))
         contract.kubectl(
             "exec",
             "-n",
@@ -905,7 +917,9 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
             check=False,
         )
         _wait_for(
-            lambda: _guard_restarted_and_ready(contract, ns, "guard-pod"),
+            lambda: _guard_restarted_and_ready(
+                contract, ns, "guard-pod", before_restarts=before_restarts
+            ),
             timeout=90,
             message="guard did not restart and recover after SIGTERM",
         )

@@ -610,7 +610,7 @@ print(identity.to_public())
 ' "$directory/db-backup-age.key"
 }
 
-kube_api_server_cidrs() {
+kube_api_server_endpoints() {
     local raw
     raw=$(kube get endpointslice --namespace default --selector kubernetes.io/service-name=kubernetes -o json) \
         || fail 'Could not read the EndpointSlices of Service kubernetes in namespace default.'
@@ -619,7 +619,11 @@ import ipaddress, json, sys
 data = json.load(sys.stdin)
 cidrs = []
 seen = set()
+ports = []
 for item in data.get("items") or []:
+    for port in item.get("ports") or []:
+        if (port.get("protocol") or "TCP") == "TCP" and isinstance(port.get("port"), int):
+            ports.append((port.get("name") == "https", port["port"]))
     for endpoint in item.get("endpoints") or []:
         for address in endpoint.get("addresses") or []:
             ip = ipaddress.ip_address(address)
@@ -629,8 +633,22 @@ for item in data.get("items") or []:
                 cidrs.append(cidr)
 if not cidrs:
     sys.exit("No endpoint addresses found for Service kubernetes in namespace default.")
-json.dump(cidrs, sys.stdout)
+https_ports = [p for is_https, p in ports if is_https]
+chosen_port = https_ports[0] if https_ports else (ports[0][1] if ports else 6443)
+encoded = json.dumps(cidrs, separators=(",", ":"))
+sys.stdout.write(f"{encoded}\t{chosen_port}\n")
 ' <<< "$raw" || fail 'Could not determine networkPolicy.kubeApiServer.cidrs from Service kubernetes in namespace default.'
+}
+
+deploy_values_has_kube_api_cidrs() {
+    [[ -n "${DEPLOY_VALUES:-}" && -f "$DEPLOY_VALUES" ]] || return 1
+    run uv run --locked --no-sync python -c '
+import sys, yaml
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = yaml.safe_load(handle) or {}
+cidrs = ((data.get("networkPolicy") or {}).get("kubeApiServer") or {}).get("cidrs")
+sys.exit(0 if isinstance(cidrs, list) and len(cidrs) > 0 else 1)
+' "$DEPLOY_VALUES"
 }
 
 build_platform_options() {
@@ -655,10 +673,13 @@ build_platform_options() {
         [[ "$recipient" =~ ^age1[0-9a-z]{58}$ ]] || fail 'Could not derive the kind backup recipient.'
         platform_args+=(--set-json "dbMigrator.backupEncryption.recipients=[\"$recipient\"]")
     fi
-    if [[ "$PROFILE" == full ]]; then
-        local kube_api_cidrs
-        kube_api_cidrs=$(kube_api_server_cidrs)
+    if [[ "$PROFILE" == full ]] && ! deploy_values_has_kube_api_cidrs; then
+        local kube_api_cidrs kube_api_port
+        IFS=$'\t' read -r kube_api_cidrs kube_api_port < <(kube_api_server_endpoints)
         platform_args+=(--set-json "networkPolicy.kubeApiServer.cidrs=$kube_api_cidrs")
+        if [[ "$kube_api_port" != 6443 ]]; then
+            platform_args+=(--set "networkPolicy.kubeApiServer.port=$kube_api_port")
+        fi
     fi
     if [[ -n "${DEPLOY_VALUES:-}" ]]; then platform_args+=(-f "$DEPLOY_VALUES"); fi
     mkdir -p "$ROOT/.cache/deploy"
@@ -851,7 +872,7 @@ for doc in yaml.safe_load_all(sys.stdin):
 check_token_rule_after_failure() {
     [[ "$PROFILE" == full ]] || return 0
     local rule_name check_status=0 output
-    rule_name=$(run jq -r '.tokenRuleName // empty' <<< "$CONTRACT")
+    rule_name=$(run jq -r '.tokenRuleName // empty' <<< "$CONTRACT" 2>/dev/null) || return 0
     [[ -n "$rule_name" ]] || return 0
     output=$(bash "$ROOT/tools/scripts/check-token-rule.sh" "$KUBE_CONTEXT" "$RELEASE_NAME" "$NAMESPACE" "$rule_name" 2>&1) || check_status=$?
     if [[ "$check_status" -eq 0 ]]; then
@@ -874,9 +895,11 @@ check_token_rule_after() {
     if [[ "$check_status" -eq 0 ]]; then
         return 0
     elif [[ "$check_status" -eq 10 ]]; then
+        print_vikunja_backup || true
         printf '%s\n' "$output" >&2
         fail 'The live token rule differs from the installed release. Delete both the policy and its binding, deploy again, verify with check-token-rule.sh and kubectl create token, then change temporal.access.generation in a second deploy (see "Restoring the rule" in charts/platform/README.md).'
     else
+        print_vikunja_backup || true
         printf '%s\n' "$output" >&2
         fail 'The live token rule state is not known; run tools/scripts/check-token-rule.sh again.'
     fi

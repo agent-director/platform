@@ -2094,3 +2094,36 @@ def test_jwks_fetch_accepts_jwk_set_media_type(
         token_requests = [r for r in api.requests if r["path"].endswith("/token")]
         assert len(token_requests) == 1
         assert token_requests[0]["accept"] == "application/json"
+
+
+def test_probe_server_accepts_ipv6_connections_when_bound_dual_stack(
+    tmp_path: Path,
+) -> None:
+    """Default 0.0.0.0 bind serves IPv6 loopback too so IPv6-only pods pass kubelet probes."""
+    if not socket.has_ipv6:
+        pytest.skip("IPv6 not supported in this Python build")
+    cfg = GuardConfig(
+        audience="platform-temporal-frontend.platform.svc/rule-check",
+        policy="platform-temporal-tokens-abcd",
+        binding="platform-temporal-tokens-abcd",
+        namespace="platform",
+        service_account="platform-temporal-guard",
+        keys_file=tmp_path / "jwks.json",
+        port=0,
+        api_server="https://127.0.0.1:1",
+        token_file=tmp_path / "token",
+        ca_file=tmp_path / "ca.crt",
+        bind_host="0.0.0.0",
+    )
+    guard = TokenGuard(cfg)
+    guard.start_http_server()
+    try:
+        conn = http.client.HTTPConnection("::1", guard.server_port, timeout=5)
+        try:
+            conn.request("GET", "/alive")
+            resp = conn.getresponse()
+            assert resp.status == 200
+        finally:
+            conn.close()
+    finally:
+        guard.stop_http_server()

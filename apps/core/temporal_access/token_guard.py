@@ -899,7 +899,25 @@ class TokenGuard:
                 finally:
                     self._slots.release()
 
-        self._server = _Server((self.config.bind_host, self.config.port), ProbeHandler)
+        class _IPv6Server(_Server):
+            address_family = socket.AF_INET6
+
+        class _DualStackServer(_IPv6Server):
+            @override
+            def server_bind(self) -> None:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                super().server_bind()
+
+        bind_host = self.config.bind_host
+        if bind_host == "0.0.0.0" and socket.has_ipv6:
+            try:
+                self._server = _DualStackServer(("::", self.config.port), ProbeHandler)
+            except OSError:
+                self._server = _Server((bind_host, self.config.port), ProbeHandler)
+        elif ":" in bind_host:
+            self._server = _IPv6Server((bind_host, self.config.port), ProbeHandler)
+        else:
+            self._server = _Server((bind_host, self.config.port), ProbeHandler)
         self._server_thread = threading.Thread(
             target=self._server.serve_forever,
             kwargs={"poll_interval": 0.2},
