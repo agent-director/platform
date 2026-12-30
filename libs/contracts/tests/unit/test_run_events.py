@@ -2706,3 +2706,117 @@ def test_the_text_of_a_payload_error_does_not_hold_the_rejected_value(
     assert _MARKER not in shown
     listed = json.dumps(info.value.errors(include_input=False), default=str).lower()
     assert _MARKER not in listed
+
+
+# RunEventRecord, node paths and run object keys
+
+
+def test_is_node_path_checks_depth_and_slug_format() -> None:
+    assert run_events.is_node_path("step-1")
+    assert run_events.is_node_path("a/b/c/d/e")
+    for bad in ("", "/a", "a/", "a//b", "a/b/c/d/e/f", "Step", "a/b c", "../a"):
+        assert not run_events.is_node_path(bad), bad
+
+
+def test_is_run_object_key_checks_format_traversal_and_run_id() -> None:
+    run_id = "run-a" + "1" * 23
+    other_id = "run-b" + "2" * 23
+    good = f"runs/{run_id}/steps/a/detail-" + "a" * 64
+    assert run_events.is_run_object_key(good)
+    assert run_events.is_run_object_key(good, run_id)
+    assert not run_events.is_run_object_key(good, other_id)
+    for bad in (
+        "",
+        "events/1",
+        f"runs/{run_id}/",
+        f"runs/{run_id}/../other/x",
+        f"runs/{run_id}/./x",
+        f"runs/{run_id}/a//b",
+        f"runs/not-a-run-id/detail-{'a' * 64}",
+        f"runs/{run_id}/UPPER",
+        f"runs/{run_id}/" + "a" * 600,
+    ):
+        assert not run_events.is_run_object_key(bad), bad
+
+
+@pytest.mark.parametrize("event_type", list(RunEventType))
+def test_run_event_record_accepts_every_event_type_and_rejects_model_construct(
+    event_type: RunEventType,
+) -> None:
+    run_id = "run-a" + "1" * 23
+    example = _EXAMPLES[event_type]
+    record = run_events.RunEventRecord(
+        seq=1,
+        event_type=event_type,
+        node_key="step-a/sub-1",
+        payload=RUN_EVENT_PAYLOADS[event_type].model_validate(example),
+        payload_object_key=f"runs/{run_id}/detail-" + "0" * 64,
+    )
+    assert record.event_type is event_type
+    assert record.seq == 1
+
+    # Also accepts raw dict payload (e.g. JSON deserialization).
+    from_dict = run_events.RunEventRecord.model_validate(
+        {
+            "seq": 2,
+            "event_type": event_type.value,
+            "node_key": "step-a",
+            "payload": example,
+        }
+    )
+    assert isinstance(from_dict.payload, RUN_EVENT_PAYLOADS[event_type])
+
+    # Rejects unknown fields in payload dict.
+    for extra_field in ("message", "response_body", "traceback", "tool_output"):
+        with pytest.raises(ValidationError):
+            run_events.RunEventRecord.model_validate(
+                {
+                    "seq": 3,
+                    "event_type": event_type.value,
+                    "payload": example | {extra_field: "secret"},
+                }
+            )
+
+
+def test_run_event_record_rejects_unvalidated_model_construct_payload() -> None:
+    bad_payload = run_events.StepSucceededPayload.model_construct(
+        attempts=-1, output_bytes=cast("Any", "not-an-int")
+    )
+    with pytest.raises(ValidationError):
+        run_events.RunEventRecord(
+            seq=1,
+            event_type=RunEventType.step_succeeded,
+            payload=bad_payload,
+        )
+
+    injected = run_events.StepStartedPayload.model_construct()
+    object.__setattr__(injected, "message", "leaked")
+    with pytest.raises(ValidationError):
+        run_events.RunEventRecord(
+            seq=1,
+            event_type=RunEventType.step_started,
+            payload=injected,
+        )
+
+    with pytest.raises(ValidationError):
+        run_events.RunEventRecord(
+            seq=0,
+            event_type=RunEventType.step_started,
+            payload=run_events.StepStartedPayload(),
+        )
+
+    with pytest.raises(ValidationError):
+        run_events.RunEventRecord(
+            seq=1,
+            event_type=RunEventType.step_started,
+            node_key="a/b/c/d/e/f",
+            payload=run_events.StepStartedPayload(),
+        )
+
+    with pytest.raises(ValidationError):
+        run_events.RunEventRecord(
+            seq=1,
+            event_type=RunEventType.step_started,
+            payload=run_events.StepStartedPayload(),
+            payload_object_key="events/1",
+        )
