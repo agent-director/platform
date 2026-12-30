@@ -230,7 +230,7 @@ scan-secrets:
 scan-secrets-staged:
 	git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ | $(RUN) betterleaks stdin --git-diff --redact --config .betterleaks.toml
 	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
-	git diff --cached --no-renames --numstat -z --diff-filter=AM > "$$tmp/numstat.z"; \
+	git diff --cached --no-renames --numstat -z --diff-filter=AMT > "$$tmp/numstat.z"; \
 	count=0; \
 	while IFS=$$'\t' read -r -d '' added deleted path; do \
 	  [[ "$$added" == "-" && "$$deleted" == "-" ]] || continue; \

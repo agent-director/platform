@@ -18,7 +18,7 @@ import time
 import tomllib
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
-from typing import Any, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import pytest
 import yaml
@@ -282,38 +282,87 @@ def test_betterleaks_config_check_passes(betterleaks_binary: str) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("target", ["scan-secrets", "scan-secrets-staged"])
+def _write_betterleaks_shim(
+    directory: Path, betterleaks_binary: str
+) -> tuple[Path, Path]:
+    """Create a fake `mise` shim that validates the `exec -- betterleaks` prefix and records its exit code."""
+    status_file = directory / "betterleaks.rc"
+    shim = directory / "run-betterleaks"
+    shim.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = exec ] && [ "$2" = -- ] && [ "$3" = betterleaks ] || exit 90\n'
+        "shift 3\n"
+        f'"{betterleaks_binary}" "$@"\n'
+        "rc=$?\n"
+        f'printf "%s" "$rc" > "{status_file}"\n'
+        'exit "$rc"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    return shim, status_file
+
+
+def _run_make_secret_scan(
+    repo: Path, shim: Path, status_file: Path, target: str
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    status_file.unlink(missing_ok=True)
+    proc = subprocess.run(
+        ["make", "-f", str(ROOT / "Makefile"), f"MISE={shim}", target],
+        cwd=repo,
+        env=_isolated_git_env(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    rc_text = status_file.read_text(encoding="utf-8") if status_file.is_file() else ""
+    return proc, rc_text
+
+
+@pytest.mark.parametrize(
+    "target", ["scan-secrets", "scan-secrets-staged", "scan-secrets-staged-binary"]
+)
 @pytest.mark.parametrize("mode", ["missing", "broken"])
 def test_makefile_secret_scan_fails_closed_when_binary_is_missing_or_broken(
     tmp_path: Path, target: str, mode: str
 ) -> None:
     _init_temp_git_repo(tmp_path)
     shutil.copy2(ROOT / ".betterleaks.toml", tmp_path / ".betterleaks.toml")
+    exit_code = 127 if mode == "missing" else 126
+    called_marker = tmp_path / "mise-called"
     fake_mise = tmp_path / "fake-mise"
-    if mode == "missing":
-        # `mise exec -- betterleaks ...` fails with exit 127 when the tool is absent.
-        fake_mise.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
+    if target == "scan-secrets-staged-binary":
+        _stage_file(
+            tmp_path, "clean.tar.gz", _tar({"note.txt": b"clean\n"}, mode="w:gz")
+        )
+        # Let `stdin --git-diff` pass so the failure specifically exercises the `fs` binary scan path.
+        fake_mise.write_text(
+            "#!/bin/sh\n"
+            'if [ "$4" = "stdin" ]; then cat >/dev/null; exit 0; fi\n'
+            f'printf "%s" "$4" > "{called_marker}"\n'
+            f"exit {exit_code}\n",
+            encoding="utf-8",
+        )
+        make_target = "scan-secrets-staged"
     else:
-        fake_mise.write_text("#!/bin/sh\nexit 126\n", encoding="utf-8")
+        fake_mise.write_text(
+            f'#!/bin/sh\nprintf "%s" "$4" > "{called_marker}"\nexit {exit_code}\n',
+            encoding="utf-8",
+        )
+        make_target = target
     fake_mise.chmod(0o755)
     result = subprocess.run(
-        ["make", "-f", str(ROOT / "Makefile"), f"MISE={fake_mise}", target],
+        ["make", "-f", str(ROOT / "Makefile"), f"MISE={fake_mise}", make_target],
         cwd=tmp_path,
         env=_isolated_git_env(tmp_path),
         capture_output=True,
         text=True,
         check=False,
     )
-    assert result.returncode != 0, result.stdout + result.stderr
-
-
-def _tar_gz_bytes(member_name: str, content: bytes) -> bytes:
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        info = tarfile.TarInfo(member_name)
-        info.size = len(content)
-        tf.addfile(info, io.BytesIO(content))
-    return buf.getvalue()
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert called_marker.is_file(), result.stdout + result.stderr
+    if target == "scan-secrets-staged-binary":
+        assert called_marker.read_text(encoding="utf-8") == "fs"
+    assert f"Error {exit_code}" in result.stdout + result.stderr
 
 
 def test_temp_git_helpers_do_not_inherit_caller_git_index_file(
@@ -332,6 +381,67 @@ def test_temp_git_helpers_do_not_inherit_caller_git_index_file(
     assert not caller_index.exists()
 
 
+def test_betterleaks_prefilter_suppresses_only_listed_commit_shas(
+    tmp_path: Path, betterleaks_binary: str
+) -> None:
+    _init_temp_git_repo(tmp_path)
+    _stage_file(tmp_path, "first.txt", "token = " + _synthetic_token() + "\n")
+    _commit_temp_git_repo(tmp_path, "first")
+    first_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=tmp_path,
+        env=_isolated_git_env(tmp_path),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    _stage_file(tmp_path, "second.txt", "token = " + _synthetic_token() + "\n")
+    _commit_temp_git_repo(tmp_path, "second")
+
+    config_text = (ROOT / ".betterleaks.toml").read_text(encoding="utf-8")
+    patched_config = tmp_path / ".betterleaks.toml"
+    patched_config.write_text(
+        config_text.replace(
+            '"8990d700b7310bd9fd5666b846ee2ca2eeafee88"', f'"{first_sha}"', 1
+        ),
+        encoding="utf-8",
+    )
+
+    def _scan_rev(revision: str) -> tuple[int, list[dict[str, Any]]]:
+        report = tmp_path / "prefilter-report.json"
+        report.unlink(missing_ok=True)
+        proc = subprocess.run(
+            [
+                betterleaks_binary,
+                "git",
+                ".",
+                f"--revision={revision}",
+                "--redact",
+                "--config",
+                str(patched_config),
+                "--output",
+                str(report),
+            ],
+            cwd=tmp_path,
+            env=_isolated_git_env(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert report.is_file(), proc.stdout + proc.stderr
+        return proc.returncode, json.loads(report.read_text(encoding="utf-8"))[
+            "findings"
+        ]
+
+    first_rc, first_findings = _scan_rev(first_sha)
+    assert first_rc == 0
+    assert first_findings == []
+
+    head_rc, head_findings = _scan_rev("HEAD")
+    assert head_rc == 1
+    assert [f["location"]["path"] for f in head_findings] == ["second.txt"]
+
+
 def test_makefile_secret_scan_targets_pass_clean_and_catch_canary(
     tmp_path: Path, betterleaks_binary: str
 ) -> None:
@@ -339,114 +449,139 @@ def test_makefile_secret_scan_targets_pass_clean_and_catch_canary(
     shutil.copy2(ROOT / ".betterleaks.toml", tmp_path / ".betterleaks.toml")
     _stage_file(tmp_path, "clean.txt", "hello world\n")
     _commit_temp_git_repo(tmp_path, "clean")
-    git_env = _isolated_git_env(tmp_path)
-    # Use a shim so `make` runs the real betterleaks binary without requiring mise's venv in tmp_path,
-    # and records betterleaks's exact exit code separately from GNU Make's status 2.
-    status_file = tmp_path / "betterleaks.rc"
-    shim = tmp_path / "run-betterleaks"
-    shim.write_text(
-        "#!/bin/sh\n"
-        "shift\nshift\nshift\n"
-        f'"{betterleaks_binary}" "$@"\n'
-        "rc=$?\n"
-        f'printf "%s" "$rc" > "{status_file}"\n'
-        'exit "$rc"\n',
-        encoding="utf-8",
-    )
-    shim.chmod(0o755)
+    shim, status_file = _write_betterleaks_shim(tmp_path, betterleaks_binary)
+
     for target in ("scan-secrets", "scan-secrets-staged"):
-        status_file.unlink(missing_ok=True)
-        clean = subprocess.run(
-            ["make", "-f", str(ROOT / "Makefile"), f"MISE={shim}", target],
-            cwd=tmp_path,
-            env=git_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        clean, rc = _run_make_secret_scan(tmp_path, shim, status_file, target)
         assert clean.returncode == 0, clean.stdout + clean.stderr
-        assert status_file.read_text(encoding="utf-8") == "0"
-
-    # A clean staged archive passes, while a staged archive holding a canary fails with exit 1.
-    _stage_file(tmp_path, "clean.tar.gz", _tar_gz_bytes("note.txt", b"clean\n"))
-    status_file.unlink(missing_ok=True)
-    clean_archive = subprocess.run(
-        ["make", "-f", str(ROOT / "Makefile"), f"MISE={shim}", "scan-secrets-staged"],
-        cwd=tmp_path,
-        env=git_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert clean_archive.returncode == 0, clean_archive.stdout + clean_archive.stderr
-    assert status_file.read_text(encoding="utf-8") == "0"
-
-    _stage_file(
-        tmp_path,
-        "canary.tar.gz",
-        _tar_gz_bytes("inside.txt", ("token = " + _synthetic_token() + "\n").encode()),
-    )
-    status_file.unlink(missing_ok=True)
-    staged_archive = subprocess.run(
-        ["make", "-f", str(ROOT / "Makefile"), f"MISE={shim}", "scan-secrets-staged"],
-        cwd=tmp_path,
-        env=git_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert staged_archive.returncode == 2, staged_archive.stdout + staged_archive.stderr
-    assert status_file.read_text(encoding="utf-8") == "1"
-    assert re.search(
-        r"leaks found: 1(?:\D|$)", staged_archive.stdout + staged_archive.stderr
-    )
-    subprocess.run(
-        ["git", "reset", "HEAD", "--", "clean.tar.gz", "canary.tar.gz"],
-        cwd=tmp_path,
-        env=git_env,
-        check=True,
-        capture_output=True,
-    )
-    (tmp_path / "clean.tar.gz").unlink()
-    (tmp_path / "canary.tar.gz").unlink()
+        assert rc == "0"
 
     _stage_file(tmp_path, "canary.txt", "token = " + _synthetic_token() + "\n")
-    status_file.unlink(missing_ok=True)
-    staged = subprocess.run(
-        [
-            "make",
-            "-f",
-            str(ROOT / "Makefile"),
-            f"MISE={shim}",
-            "scan-secrets-staged",
-        ],
-        cwd=tmp_path,
-        env=git_env,
-        capture_output=True,
-        text=True,
-        check=False,
+    staged, rc = _run_make_secret_scan(
+        tmp_path, shim, status_file, "scan-secrets-staged"
     )
     assert staged.returncode == 2, staged.stdout + staged.stderr
-    assert status_file.read_text(encoding="utf-8") == "1"
+    assert rc == "1"
     assert re.search(r"leaks found: 1(?:\D|$)", staged.stdout + staged.stderr)
 
     # Committing the canary must make both `scan-secrets` and CI's `lint-residual` fail.
     _commit_temp_git_repo(tmp_path, "canary")
     for target in ("scan-secrets", "lint-residual"):
-        status_file.unlink(missing_ok=True)
-        committed = subprocess.run(
-            ["make", "-f", str(ROOT / "Makefile"), f"MISE={shim}", target],
-            cwd=tmp_path,
-            env=git_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        committed, rc = _run_make_secret_scan(tmp_path, shim, status_file, target)
         assert committed.returncode == 2, committed.stdout + committed.stderr
-        assert status_file.read_text(encoding="utf-8") == "1", target
+        assert rc == "1", target
         assert re.search(
             r"leaks found: 1(?:\D|$)", committed.stdout + committed.stderr
         ), target
+
+
+def test_makefile_scan_secrets_staged_scans_binary_archives_and_edge_cases(
+    tmp_path: Path, betterleaks_binary: str
+) -> None:
+    _init_temp_git_repo(tmp_path)
+    shutil.copy2(ROOT / ".betterleaks.toml", tmp_path / ".betterleaks.toml")
+    git_env = _isolated_git_env(tmp_path)
+    canary_tar = _tar(
+        {"inside.txt": ("token = " + _synthetic_token() + "\n").encode()}, mode="w:gz"
+    )
+    clean_tar = _tar({"note.txt": b"clean\n"}, mode="w:gz")
+
+    # Seed a tracked symlink and a clean archive so we can test typechange (T) and rename.
+    (tmp_path / "sym").symlink_to("clean.txt")
+    _stage_file(tmp_path, "clean.txt", "hello\n")
+    _stage_file(tmp_path, "old.tar.gz", clean_tar)
+    subprocess.run(
+        ["git", "add", "sym"],
+        cwd=tmp_path,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    _commit_temp_git_repo(tmp_path, "seed")
+    shim, status_file = _write_betterleaks_shim(tmp_path, betterleaks_binary)
+
+    # Clean staged archive in a nested path with spaces passes.
+    _stage_file(tmp_path, "sub dir/clean archive.tar.gz", clean_tar)
+    proc, rc = _run_make_secret_scan(tmp_path, shim, status_file, "scan-secrets-staged")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert rc == "0"
+
+    # Nested path with spaces holding a canary fails with exit 1.
+    _stage_file(tmp_path, "sub dir/canary archive.tar.gz", canary_tar)
+    proc, rc = _run_make_secret_scan(tmp_path, shim, status_file, "scan-secrets-staged")
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert rc == "1"
+    assert re.search(r"leaks found: 1(?:\D|$)", proc.stdout + proc.stderr)
+    subprocess.run(
+        ["git", "reset", "HEAD", "--", "sub dir"],
+        cwd=tmp_path,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    shutil.rmtree(tmp_path / "sub dir")
+
+    # Typechange (T): replacing a tracked symlink with a binary archive holding a canary fails.
+    (tmp_path / "sym").unlink()
+    _stage_file(tmp_path, "sym", canary_tar)
+    proc, rc = _run_make_secret_scan(tmp_path, shim, status_file, "scan-secrets-staged")
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert rc == "1"
+    assert re.search(r"leaks found: 1(?:\D|$)", proc.stdout + proc.stderr)
+    subprocess.run(
+        ["git", "checkout", "HEAD", "--", "sym"],
+        cwd=tmp_path,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+
+    # Renamed + modified binary archive holding a canary fails.
+    subprocess.run(
+        ["git", "mv", "old.tar.gz", "renamed.tar.gz"],
+        cwd=tmp_path,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    _stage_file(tmp_path, "renamed.tar.gz", canary_tar)
+    proc, rc = _run_make_secret_scan(tmp_path, shim, status_file, "scan-secrets-staged")
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert rc == "1"
+    assert re.search(r"leaks found: 1(?:\D|$)", proc.stdout + proc.stderr)
+
+
+def test_makefile_scan_secrets_on_shallow_clone(
+    tmp_path: Path, betterleaks_binary: str
+) -> None:
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _init_temp_git_repo(origin)
+    for idx in range(3):
+        _stage_file(origin, f"f{idx}.txt", f"clean {idx}\n")
+        _commit_temp_git_repo(origin, f"clean {idx}")
+
+    shallow = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "--depth", "2", f"file://{origin}", str(shallow)],
+        cwd=tmp_path,
+        env=_isolated_git_env(tmp_path),
+        check=True,
+        capture_output=True,
+    )
+    shutil.copy2(ROOT / ".betterleaks.toml", shallow / ".betterleaks.toml")
+    shim, status_file = _write_betterleaks_shim(tmp_path, betterleaks_binary)
+
+    clean, rc = _run_make_secret_scan(shallow, shim, status_file, "scan-secrets")
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    assert rc == "0"
+
+    _stage_file(shallow, "tip-canary.txt", "token = " + _synthetic_token() + "\n")
+    _commit_temp_git_repo(shallow, "tip canary")
+    leaked, rc = _run_make_secret_scan(shallow, shim, status_file, "scan-secrets")
+    assert leaked.returncode == 2, leaked.stdout + leaked.stderr
+    assert rc == "1"
+    assert re.search(r"leaks found: 1(?:\D|$)", leaked.stdout + leaked.stderr)
 
 
 def _bare_version(version: str) -> str:
@@ -3615,9 +3750,9 @@ def test_scan_image_fails_when_trivy_fails(tmp_path: Path) -> None:
     assert not [c for c in run.log if c.startswith("trivy convert")]
 
 
-def _tar(files: dict[str, bytes]) -> bytes:
+def _tar(files: dict[str, bytes], *, mode: Literal["w", "w:gz"] = "w") -> bytes:
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w") as archive:
+    with tarfile.open(fileobj=buffer, mode=mode) as archive:
         for name, data in files.items():
             entry = tarfile.TarInfo(name)
             entry.size = len(data)

@@ -145,7 +145,7 @@ scan-secrets-staged: require-tools
 		| .cache/bin/betterleaks stdin --git-diff --no-banner --redact
 	@set -euo pipefail; \
 	tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
-	git diff --cached --no-renames --numstat -z --diff-filter=AM > "$$tmp/numstat.z"; \
+	git diff --cached --no-renames --numstat -z --diff-filter=AMT > "$$tmp/numstat.z"; \
 	count=0; \
 	while IFS=$$'\t' read -r -d '' added deleted path; do \
 		[[ "$$added" == "-" && "$$deleted" == "-" ]] || continue; \

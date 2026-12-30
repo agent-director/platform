@@ -455,13 +455,16 @@ cp "$HISTORY_FILE" "$CANARY/tests/nexus/histories/example.json"
 scratch "$CANARY" git add -A
 # Without .cache/bin/betterleaks the staged scan must fail closed, not pass.
 capture canary-missing-bin scratch "$CANARY" make -f "$DUMMY/Makefile" scan-secrets-staged
-[ "$CAPTURE_RC" -ne 0 ] || die "make scan-secrets-staged passed without .cache/bin/betterleaks; see $CAPTURE_LOG"
+[ "$CAPTURE_RC" -ne 0 ] && has_fixed "$CAPTURE_LOG" "betterleaks is not installed; run 'make tools' first." \
+    || die "make scan-secrets-staged should fail with require-tools message without .cache/bin/betterleaks; see $CAPTURE_LOG"
 # With the installed binary the staged scan must report the canary token.
 ln -s "$DUMMY/.cache" "$CANARY/.cache"
 capture canary-staged scratch "$CANARY" make -f "$DUMMY/Makefile" scan-secrets-staged
 [ "$CAPTURE_RC" -ne 0 ] || die "make scan-secrets-staged did not fail on the staged canary token; see $CAPTURE_LOG"
 has_regex "$CAPTURE_LOG" 'leaks found: 1([^0-9]|$)' \
     || die "make scan-secrets-staged should report the staged canary token and nothing else; see $CAPTURE_LOG"
+has_fixed "$CAPTURE_LOG" "tests/nexus/histories/canary.json" \
+    || die "make scan-secrets-staged did not name the canary file; see $CAPTURE_LOG"
 rm -f "$CANARY/.cache"
 scratch "$CANARY" git commit -q -m "chore: canary"
 capture canary scratch "$CANARY" "$DUMMY/.cache/bin/betterleaks" git . --no-banner --redact \
@@ -470,17 +473,23 @@ capture canary scratch "$CANARY" "$DUMMY/.cache/bin/betterleaks" git . --no-bann
 has_regex "$CAPTURE_LOG" 'leaks found: 1([^0-9]|$)' || die "betterleaks should report the canary token and nothing else; see $CAPTURE_LOG"
 has_regex "$E2E/canary-report.json" '"path": "tests/nexus/histories/canary\.json"' \
     || die "betterleaks reported something other than the canary file; see $E2E/canary-report.json"
-# A staged binary archive holding the canary must also be caught by scan-secrets-staged.
+# A clean staged archive passes, while a staged archive holding the canary is caught by scan-secrets-staged.
 CANARY_ARCHIVE="$E2E/canary-archive"
 mkdir -p "$CANARY_ARCHIVE"
 scratch "$CANARY_ARCHIVE" git init -q
+ln -s "$DUMMY/.cache" "$CANARY_ARCHIVE/.cache"
+tar -czf "$CANARY_ARCHIVE/clean.tar.gz" -C "$CANARY/tests/nexus/histories" example.json
+scratch "$CANARY_ARCHIVE" git add clean.tar.gz
+capture canary-staged-clean-archive scratch "$CANARY_ARCHIVE" make -f "$DUMMY/Makefile" scan-secrets-staged
+[ "$CAPTURE_RC" -eq 0 ] || die "make scan-secrets-staged failed on a clean staged archive; see $CAPTURE_LOG"
 tar -czf "$CANARY_ARCHIVE/bundle.tar.gz" -C "$CANARY/tests/nexus/histories" canary.json
 scratch "$CANARY_ARCHIVE" git add bundle.tar.gz
-ln -s "$DUMMY/.cache" "$CANARY_ARCHIVE/.cache"
 capture canary-staged-archive scratch "$CANARY_ARCHIVE" make -f "$DUMMY/Makefile" scan-secrets-staged
 [ "$CAPTURE_RC" -ne 0 ] || die "make scan-secrets-staged did not fail on a staged archive holding a canary; see $CAPTURE_LOG"
 has_regex "$CAPTURE_LOG" 'leaks found: 1([^0-9]|$)' \
     || die "make scan-secrets-staged should report the canary inside the staged archive; see $CAPTURE_LOG"
+has_fixed "$CAPTURE_LOG" "bundle.tar.gz!canary.json" \
+    || die "make scan-secrets-staged did not name the canary archive member; see $CAPTURE_LOG"
 rm -f "$CANARY_ARCHIVE/.cache"
 note "betterleaks reports a token planted in a recorded history (staged, archived, and committed) and not the history itself"
 
