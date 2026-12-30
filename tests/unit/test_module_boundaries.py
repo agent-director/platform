@@ -28,6 +28,7 @@ CONTROL_PLANE_MODULES = {
     "director",
     "git_remote",
     "repo_scan",
+    "run_state",
     "temporal_access",
 }
 SANDBOX_MODULES = {"sandbox_exec"}
@@ -129,6 +130,17 @@ def test_temporal_access_imports_no_other_control_plane_package() -> None:
         )
 
 
+def test_run_state_imports_no_other_control_plane_or_db_package() -> None:
+    files = _python_files_under("apps/core/run_state")
+    assert files, "Expected Python files in apps/core/run_state"
+    forbidden = (CONTROL_PLANE_MODULES - {"run_state"}) | DB_MODULES | SANDBOX_MODULES
+    for py_file in files:
+        overlap = _imported_top_level_modules(py_file) & forbidden
+        assert not overlap, (
+            f"{py_file.relative_to(REPO_ROOT)} imports forbidden {overlap}"
+        )
+
+
 def test_core_and_scripts_never_import_sandbox_exec() -> None:
     core_files = _python_files_under("apps/core")
     script_files = _python_files_under("tools/scripts")
@@ -180,11 +192,13 @@ def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "director"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "git_remote"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "repo_scan"),
+        ("apps/sandbox-exec/sandbox_exec/daemon.py", "run_state"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "temporal_access"),
         ("apps/core/unified_api/main.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "unified_api"),
         ("libs/contracts/contracts/schemas.py", "git_remote"),
         ("libs/contracts/contracts/schemas.py", "repo_scan"),
+        ("libs/contracts/contracts/schemas.py", "run_state"),
         ("libs/contracts/contracts/schemas.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "agent_director_db"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "agent_director_db"),
@@ -192,6 +206,7 @@ def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None
         ("libs/db/agent_director_db/engine.py", "orchestrator"),
         ("libs/db/agent_director_db/engine.py", "git_remote"),
         ("libs/db/agent_director_db/engine.py", "repo_scan"),
+        ("libs/db/agent_director_db/engine.py", "run_state"),
         ("libs/db/agent_director_db/engine.py", "temporal_access"),
         ("libs/contracts/contracts/schemas.py", "temporal_access"),
     ):
@@ -242,6 +257,7 @@ def test_workspace_packages_only_import_declared_dependencies() -> None:
                 "apps/core/director",
                 "apps/core/git_remote",
                 "apps/core/repo_scan",
+                "apps/core/run_state",
                 "apps/core/unified_api",
                 "apps/core/orchestrator",
                 "apps/core/temporal_access",
@@ -390,3 +406,173 @@ def test_msw_handlers_match_the_route_manifest_and_the_served_api() -> None:
         == ConfigUpdateResponse.model_json_schema()["properties"].keys()
     )
     assert HealthResponse().status == "ok"
+
+
+_RAW_RUN_EVENTS_WRITE_RE = re.compile(
+    r"\b(?:insert\s+into|copy)\s+(?:public\.)?\"?run_events\"?\b", re.IGNORECASE
+)
+_RUN_EVENTS_WRITE_ALLOWED_FILES = {
+    "libs/db/agent_director_db/run_store.py",
+}
+_RUN_EVENTS_WRITE_ALLOWED_PREFIXES = ("libs/db/agent_director_db/yamlio/",)
+
+
+def _is_run_events_table_expr(
+    node: ast.AST,
+    run_event_names: set[str],
+    table_fn_names: set[str],
+) -> bool:
+    if isinstance(node, ast.Call):
+        func = node.func
+        is_table_call = (isinstance(func, ast.Name) and func.id in table_fn_names) or (
+            isinstance(func, ast.Attribute) and func.attr in {"table", "Table"}
+        )
+        if (
+            is_table_call
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == "run_events"
+        ):
+            return True
+    if isinstance(node, ast.Attribute) and node.attr == "__table__":
+        if isinstance(node.value, ast.Name) and node.value.id in run_event_names:
+            return True
+        if isinstance(node.value, ast.Attribute) and node.value.attr in run_event_names:
+            return True
+    return (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.slice, ast.Constant)
+        and node.slice.value == "run_events"
+    )
+
+
+def _writes_run_events(py_file: Path) -> bool:
+    source = py_file.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(py_file))
+
+    run_event_names: set[str] = {"RunEvent"}
+    insert_names: set[str] = {"insert", "pg_insert"}
+    table_fn_names: set[str] = {"table", "Table"}
+    run_events_table_vars: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if alias.name == "RunEvent":
+                    run_event_names.add(local)
+                elif alias.name == "insert":
+                    insert_names.add(local)
+                elif alias.name in {"table", "Table"}:
+                    table_fn_names.add(local)
+        elif isinstance(node, ast.Assign) and _is_run_events_table_expr(
+            node.value, run_event_names, table_fn_names
+        ):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    run_events_table_vars.add(target.id)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and node.value is not None
+            and isinstance(node.target, ast.Name)
+            and _is_run_events_table_expr(node.value, run_event_names, table_fn_names)
+        ):
+            run_events_table_vars.add(node.target.id)
+
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _RAW_RUN_EVENTS_WRITE_RE.search(node.value)
+        ):
+            return True
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        # ORM construction: RunEvent(...) or aliased import RE(...)
+        if (isinstance(func, ast.Name) and func.id in run_event_names) or (
+            isinstance(func, ast.Attribute) and func.attr == "RunEvent"
+        ):
+            return True
+        # Core insert(...) / pg_insert(...) / tbl.insert()
+        is_insert_call = (isinstance(func, ast.Name) and func.id in insert_names) or (
+            isinstance(func, ast.Attribute) and func.attr == "insert"
+        )
+        if is_insert_call:
+            if (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id in run_events_table_vars
+            ):
+                return True
+            if any(
+                (
+                    isinstance(arg, ast.Name)
+                    and arg.id in (run_event_names | run_events_table_vars)
+                )
+                or _is_run_events_table_expr(arg, run_event_names, table_fn_names)
+                for arg in node.args
+            ):
+                return True
+            call_src = ast.get_source_segment(source, node) or ""
+            if "RunEvent" in call_src or "run_events" in call_src:
+                return True
+    return False
+
+
+def test_only_run_store_and_yamlio_write_run_events(tmp_path: Path) -> None:
+    """Every production write to ``run_events`` goes through ``run_store.py`` or ``yamlio/``."""
+    offenders: list[str] = []
+    for root_dir in ("libs", "apps"):
+        for py_file in _python_files_under(root_dir):
+            rel = py_file.relative_to(REPO_ROOT).as_posix()
+            if "/tests/" in rel:
+                continue
+            if rel in _RUN_EVENTS_WRITE_ALLOWED_FILES or rel.startswith(
+                _RUN_EVENTS_WRITE_ALLOWED_PREFIXES
+            ):
+                continue
+            if _writes_run_events(py_file):
+                offenders.append(rel)
+    assert not offenders, (
+        f"run_events may only be written in run_store.py and yamlio/: {offenders}"
+    )
+
+    # Verify the AST guard catches aliased ORM/Core writes, table indirection, and COPY,
+    # while allowing read-only selects.
+    cases = [
+        (
+            "alias_orm.py",
+            "from agent_director_db.models.runs import RunEvent as RE\nRE()\n",
+            True,
+        ),
+        (
+            "table_indirection.py",
+            'from sqlalchemy import insert as ins, table\nt = table("run_events")\nins(t)\n',
+            True,
+        ),
+        (
+            "sa_table_indirection.py",
+            'import sqlalchemy as sa\nt = sa.Table("run_events", sa.MetaData())\nsa.insert(t)\n',
+            True,
+        ),
+        (
+            "qualified_table_attr.py",
+            "from sqlalchemy import insert\nfrom agent_director_db.models import runs\nt = runs.RunEvent.__table__\ninsert(t)\n",
+            True,
+        ),
+        (
+            "copy_sql.py",
+            'SQL = "COPY run_events FROM STDIN"\n',
+            True,
+        ),
+        (
+            "read_only.py",
+            "from sqlalchemy import select\nfrom agent_director_db.models.runs import RunEvent\nselect(RunEvent.__table__)\n",
+            False,
+        ),
+    ]
+    for name, content, expected in cases:
+        probe = tmp_path / name
+        probe.write_text(content, encoding="utf-8")
+        assert _writes_run_events(probe) is expected, name

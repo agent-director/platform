@@ -42,7 +42,6 @@ from agent_director_db.models.audit import AuditEvent, Decision
 from agent_director_db.models.config_schemas import (
     AuditDetails,
     RowValidationError,
-    RunEventPayload,
     registered_json_columns,
     validate_row,
 )
@@ -123,7 +122,7 @@ class Rows:
             "project_id": project,
             "run_id": run,
             "seq": seq,
-            "event_type": "node.started",
+            "event_type": "step.started",
         }
         row.update(columns)
         return _put(self.connection, "run_events", row)
@@ -830,7 +829,7 @@ def test_an_explicit_none_follows_the_json_convention(world: World) -> None:
                 project_id=world.project,
                 run_id=run,
                 seq=1,
-                event_type="a",
+                event_type="step.started",
                 payload=None,
             )
             session.add(event)
@@ -843,7 +842,7 @@ def test_an_explicit_none_follows_the_json_convention(world: World) -> None:
             project_id=world.project,
             run_id=run,
             seq=2,
-            event_type="a",
+            event_type="step.started",
             payload=None,
         )
         with pytest.raises(IntegrityError), engine.begin() as connection:
@@ -852,27 +851,44 @@ def test_an_explicit_none_follows_the_json_convention(world: World) -> None:
         engine.dispose()
 
 
-def test_a_run_event_payload_is_guarded_at_every_depth() -> None:
-    userinfo = "https://" + "u:p@h/"
-    bad_payloads: list[object] = [
-        {"credentials": {"a": 1}},
-        {"token": "x"},
-        {"a": {"api_key": "x"}},
-        {"a": [{"b": {"password": "x"}}]},
-        {"clientSecret": "x"},
-        {"a": {"x-api-key": "x"}},
-        {"url": userinfo},
-        {"a": [userinfo]},
-    ]
-    for payload in bad_payloads:
+_USERINFO = "https://" + "u:p@h/"
+_GUARDED_BAD_PAYLOADS: tuple[object, ...] = (
+    {"credentials": {"a": 1}},
+    {"token": "x"},
+    {"a": {"api_key": "x"}},
+    {"a": [{"b": {"password": "x"}}]},
+    {"clientSecret": "x"},
+    {"a": {"x-api-key": "x"}},
+    {"url": _USERINFO},
+    {"a": [_USERINFO]},
+)
+
+
+def test_a_run_event_payload_refuses_unknown_fields_without_leaking_input() -> None:
+    for payload in _GUARDED_BAD_PAYLOADS:
         with pytest.raises(RowValidationError) as caught:
-            validate_row(RunEvent, {"payload": payload})
+            validate_row(RunEvent, {"event_type": "step.started", "payload": payload})
         assert caught.value.column == "payload"
         assert "u:p" not in str(caught.value)
         assert caught.value.__cause__ is None
-    ghp = "ghp_" + "a" * 36
-    good = {"output": ghp, "nested": {"node_key": "n1", "credential_ref": "c"}, "n": 3}
-    assert validate_row(RunEvent, {"payload": good})["payload"] == good
+
+
+def test_a_free_form_guarded_payload_is_guarded_at_every_depth() -> None:
+    for payload in _GUARDED_BAD_PAYLOADS:
+        with pytest.raises(RowValidationError) as caught:
+            validate_row(AuditEvent, {"details": payload})
+        assert caught.value.column == "details"
+        assert "u:p" not in str(caught.value)
+        assert caught.value.__cause__ is None
+
+    # A secret-looking value under an ordinary key is NOT rejected here —
+    # free-form JSON guards reject forbidden keys and URL userinfo only.
+    good = {
+        "output": "ghp_" + "a" * 36,
+        "nested": {"node_key": "n1", "credential_ref": "c"},
+        "n": 3,
+    }
+    assert validate_row(AuditEvent, {"details": good})["details"] == good
 
 
 _EVENT_ERROR: dict[str, object] = {
@@ -917,7 +933,12 @@ def test_a_payload_of_every_event_type_comes_back_unchanged_from_the_row_check(
     model = RUN_EVENT_PAYLOADS[event_type]
     stored = model.model_validate(example).model_dump(mode="json", exclude_none=True)
     assert stored == example
-    assert validate_row(RunEvent, {"payload": example})["payload"] == example
+    assert (
+        validate_row(RunEvent, {"event_type": event_type.value, "payload": example})[
+            "payload"
+        ]
+        == example
+    )
 
 
 def test_a_run_event_payload_is_validated_on_orm_write(world: World) -> None:
@@ -932,7 +953,7 @@ def test_a_run_event_payload_is_validated_on_orm_write(world: World) -> None:
                     project_id=world.project,
                     run_id=run,
                     seq=1,
-                    event_type="a",
+                    event_type="step.started",
                     payload={"a": {"api_key": "x"}},
                 )
             )
@@ -943,7 +964,7 @@ def test_a_run_event_payload_is_validated_on_orm_write(world: World) -> None:
 
 
 def test_the_extra_allow_schemas_still_reject_what_they_guard() -> None:
-    for schema in (RunEventPayload, AuditDetails):
+    for schema in (AuditDetails,):
         assert schema.model_config["extra"] == "allow"
         assert schema.model_validate({"anything": [1, {"deep": "ok"}]})
         with pytest.raises(ValueError, match="forbidden secret-like key"):

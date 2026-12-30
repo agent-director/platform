@@ -3788,7 +3788,7 @@ def test_a_json_server_default_is_already_the_canonical_form(world: World) -> No
                 "project_id": world.project,
                 "run_id": run,
                 "seq": 1,
-                "event_type": "e",
+                "event_type": "step.started",
             },
         )
         rows["audit_events"] = make_id("audit")

@@ -37,15 +37,18 @@ from agent_director_db.base import (
 )
 from agent_director_db.enums import RUN_STATUS, WORKFLOW_PROFILE
 from agent_director_db.models.config_schemas import (
-    RunEventPayload,
-    register_config_schema,
+    RunEventRow,
+    is_run_event_type,
+    register_row_schema,
+    register_text_rule,
 )
+from contracts.run_events import is_node_path, is_run_object_key
 
 # The inline payload cap, in bytes of the text form PostgreSQL gives the value; a
-# larger payload is stored out of line and referenced through
-# ``payload_object_key``. The stored size is no measure: it depends on whether the
-# value was compressed already when the row was written, so a dump could hold a
-# row that its restore refuses.
+# larger payload or the encrypted detail of a failure is stored out of line and
+# referenced through ``payload_object_key``. The stored size is no measure: it
+# depends on whether the value was compressed already when the row was written,
+# so a dump could hold a row that its restore refuses.
 PAYLOAD_MAX_BYTES = 65536
 _TERMINAL = " OR ".join(
     f"status = '{status}'" for status in ("succeeded", "failed", "cancelled")
@@ -146,10 +149,12 @@ class RunEvent(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
     """One event of a run's ordered stream. Append-only.
 
     ``seq`` orders the stream; allocating it without a collision is the writer's
-    contract, and ``UNIQUE (run_id, seq)`` rejects a duplicate. The event
-    vocabulary belongs to the producer, so ``event_type`` has no ``CHECK``. A
-    payload above the inline cap is stored outside the database and named by
-    ``payload_object_key``.
+    contract, and ``UNIQUE (run_id, seq)`` rejects a duplicate. Write-time
+    validation holds ``event_type`` and ``payload`` to ``RUN_EVENT_PAYLOADS``
+    (``contracts.run_events``), ``node_key`` to a node path, and
+    ``payload_object_key`` to an object key of this run. A payload above the
+    inline cap or the encrypted detail of a failure is stored outside the
+    database and named by ``payload_object_key``.
     """
 
     __tablename__ = "run_events"
@@ -193,4 +198,13 @@ class RunEvent(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
         )
 
 
-register_config_schema(RunEvent, "payload", RunEventPayload)
+register_row_schema(
+    RunEvent,
+    ("payload",),
+    RunEventRow,
+    inputs=("event_type", "run_id", "payload_object_key"),
+    validate_on_inputs=True,
+)
+register_text_rule(RunEvent, "event_type", "run event type", is_run_event_type)
+register_text_rule(RunEvent, "node_key", "node path", is_node_path)
+register_text_rule(RunEvent, "payload_object_key", "run object key", is_run_object_key)
