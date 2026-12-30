@@ -4497,6 +4497,18 @@ def test_recipient_schema_rules(chart_dir: str) -> None:
             "rustfs.bucketInit.adminImage",
             "cgr.dev/chainguard/minio-client:latest@sha256:" + "a" * 64,
         ),
+        (
+            "rustfs.bucketInit.adminImage",
+            "docker.io/rustfs/rc:-bad@sha256:" + "a" * 64,
+        ),
+        (
+            "rustfs.bucketInit.adminImage",
+            "docker.io/rustfs/rc:.bad@sha256:" + "a" * 64,
+        ),
+        (
+            "rustfs.bucketInit.adminImage",
+            "docker.io/rustfs/rc:" + "v" * 129 + "@sha256:" + "a" * 64,
+        ),
         ("rustfs.dbBackupBucket", "Bad_Bucket"),
         ("database.appUser", "postgres"),
         ("database.appUser", "vikunja"),

@@ -38,7 +38,7 @@ images:
     scope: platform
     trust:
       exception:
-        reason: The publisher does not sign this image. Its Docker release workflow signs and attests nothing, and neither GitHub nor Docker Hub holds a signature or attestation.
+        reason: The publisher does not sign this image. Its Docker release workflow signs nothing; Docker Hub holds only unsigned SLSA provenance manifests on the OCI index, and neither GitHub nor Docker Hub holds a signature or signed attestation.
         upstream: null
         probe_tag: latest
         review_by: 2027-06-30

@@ -63,7 +63,8 @@ rustfs:
       tag: "2.44.1@sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959"
       pullPolicy: IfNotPresent
     # RustFS rc client that provisions the backup writer user and policy, one initContainer per step. It receives
-    # the root key via RC_HOST_rfs and the writer secret via --secret-from-env. Pinned by multi-arch index digest;
+    # the root key via RC_HOST_rfs and the writer secret via --secret-from-env (requires rc with both, e.g. v0.1.40+;
+    # any custom digest must also be approved in charts/image-policy). Pinned by multi-arch index digest;
     # re-resolve and Trivy-scan on every bump. Apache-2.0.
     adminImage: docker.io/rustfs/rc:v0.1.40@sha256:2efea3a709947d58b6d501aa62272dad09970de8225664875e7b3f733d558f43
     region: us-east-1
