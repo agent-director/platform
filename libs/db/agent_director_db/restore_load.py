@@ -7,7 +7,8 @@ already holds objects outside extensions.
 ``check_set`` restores the plain dumps of ``director-db backup dump`` (kept by
 ``backup seal --keep-plain``) into a dedicated scratch database (``restore_check``),
 compares every table and sequence against ``facts.json``, empties the scratch database
-and removes the plain files after success, error and interruption.
+and removes the plain files after success, non-retryable failure and interruption
+(preserving them on retryable lock timeouts and transient database errors).
 
 Imported lazily by the CLI, because it uses ``backup`` and ``backup_set`` (the ``ops``
 extra).
@@ -194,8 +195,8 @@ def load(
     """Load ``archive`` into the empty, non-superuser database behind ``connection``.
 
     ``environ`` provides the ``PG*`` variables and ``PATH`` for ``pg_restore``; its
-    ``PGDATABASE`` and ``PGUSER`` must match ``connection``, and libpq redirect
-    variables (such as ``PGHOSTADDR`` or ``PGSERVICE``) are refused. With
+    ``PGHOST``, ``PGPORT``, ``PGDATABASE`` and ``PGUSER`` must match ``connection``,
+    and libpq redirect variables (such as ``PGHOSTADDR`` or ``PGSERVICE``) are refused. With
     ``privileges=False``, ``pg_restore`` receives ``--no-privileges`` so another role
     (such as ``restore_check``) can load a dump that sets default privileges for
     ``platform``. ``--create``, ``--clean`` and ``--role`` are never passed.
@@ -515,7 +516,7 @@ def _reset_session_timeouts(connection: Connection) -> None:
 def _terminate_orphaned_pg_restore(connection: Connection) -> None:
     """End any orphaned ``pg_restore`` backend left by a killed parent on this scratch DB."""
     connection.exec_driver_sql(
-        "SELECT pg_terminate_backend(pid) "
+        "SELECT pg_terminate_backend(pid, 5000) "
         "FROM pg_stat_activity "
         "WHERE datname = current_database() "
         "AND usename = current_user "
@@ -550,14 +551,15 @@ def cleanup_scratch(
             with engine.connect() as raw:
                 conn = raw.execution_options(isolation_level="AUTOCOMMIT")
                 _set_ddl_timeouts(conn)
-                current_db, current_user, _ = _verify_scratch_database(
-                    conn, cleanup_env
-                )
+                _verify_scratch_database(conn, cleanup_env)
                 if not _try_acquire_restore_check_lock(conn):
                     _logger.warning(
                         "skipping scratch cleanup: another restore check holds the lock"
                     )
                     return False
+                current_db, current_user, _ = _verify_scratch_database(
+                    conn, cleanup_env
+                )
                 _terminate_orphaned_pg_restore(conn)
                 _empty_scratch(conn, current_user)
                 _revoke_public_access(conn, current_db)
@@ -674,8 +676,13 @@ def check_set(
                     taken_at=facts.taken_at,
                     databases=tuple(sorted(checked)),
                 )
-                _set_ddl_timeouts(conn)
-                rendered = _record_check_success(conn, current_db, record)
+                try:
+                    _set_ddl_timeouts(conn)
+                    rendered = _record_check_success(conn, current_db, record)
+                except DBAPIError as exc:
+                    raise RestoreLoadError(
+                        "recording restore check failed after plain files were removed"
+                    ) from exc
                 write_termination_message(rendered)
                 if on_scratch_cleaned is not None:
                     on_scratch_cleaned()

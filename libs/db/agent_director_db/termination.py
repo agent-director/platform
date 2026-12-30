@@ -118,16 +118,16 @@ def run_until_signal(action: Callable[[], _T], cleanup: Callable[[], object]) ->
             # A signal that is raised before this line still meets the outer block.
             _stop.ending = True
             _stop.held = True
+            _stop.raised = True
+            if not completed and _stop.received is not None and not _stop.cleaned:
+                _stop.cleaned = True
+                cleanup()
+                raise SystemExit(128 + _stop.received)
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
-        received = _stop.received
         # One that arrived too late must not end a later ``hold_signals`` block.
         _stop.received = None
-        if not completed and received is not None and not _stop.cleaned:
-            _stop.cleaned = True
-            cleanup()
-            raise SystemExit(128 + received)
 
 
 @contextmanager

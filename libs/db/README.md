@@ -521,7 +521,7 @@ director-db backup check --work DIR [--max-bytes BYTES] [--lock-timeout SECONDS]
 | Setting | Meaning |
 |---|---|
 | `PG*` | Server, TLS settings, scratch database (`restore_check` or `restore_check_<suffix>`) and its non-superuser owner role (`restore_check` or `restore_check_<suffix>`). Any live database name, live role, superuser/privileged role, or database carrying an `agent-director v1` mark is refused before any DDL runs |
-| `--work DIR` | Private folder written by `backup dump` and kept by `backup seal --keep-plain`. Plain files are deleted on success, error and signal interruption |
+| `--work DIR` | Private folder written by `backup dump` and kept by `backup seal --keep-plain`. Plain files are deleted on success, non-retryable error and signal interruption, and kept on retryable exit `75` failures |
 | `--max-bytes BYTES` | Default `2147483648` (2 GiB). Refuses a database or dump above this size so the scratch copy does not fill the shared database volume |
 | `--lock-timeout SECONDS` | Default `300`. How long to wait on the scratch database's session advisory lock (`RESTORE_CHECK_LOCK_KEY`); exits `75` on expiry |
 | `--timeout SECONDS` | Default `1200`. One time budget for restoring and hashing every database in the set; exits `1` on expiry |

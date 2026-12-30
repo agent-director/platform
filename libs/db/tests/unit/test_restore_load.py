@@ -1577,3 +1577,22 @@ def test_check_set_terminates_orphaned_pg_restore_backend(
             orphan.execute("SELECT 1")
     finally:
         orphan.close()
+
+
+def test_db_error_recording_success_after_clear_raises_non_retryable_error(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    def fail_record(*_: object, **__: object) -> str:
+        raise OperationalError("COMMENT ON DATABASE", {}, OSError("connection lost"))
+
+    monkeypatch.setattr(restore_load, "_record_check_success", fail_record)
+    with (
+        backup_set.Folder(seeded_backup.work) as folder,
+        pytest.raises(RestoreLoadError, match="after plain files were removed"),
+    ):
+        restore_load.check_set(scratch_target.env, folder)
+    assert _work_names(seeded_backup.work) == set()

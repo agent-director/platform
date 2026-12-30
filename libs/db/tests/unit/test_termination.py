@@ -313,8 +313,14 @@ def test_a_second_signal_between_except_and_end_still_runs_cleanup(
     def action() -> None:
         signal.raise_signal(signal.SIGINT)
 
+    def cleanup() -> None:
+        # A third signal during fallback cleanup must still be suppressed until
+        # cleanup finishes (handlers are not restored yet).
+        signal.raise_signal(signal.SIGINT)
+        done.append("cleaned up")
+
     with pytest.raises(SystemExit) as caught:
-        run_until_signal(action, lambda: done.append("cleaned up"))
+        run_until_signal(action, cleanup)
     assert caught.value.code == 130
     assert done == ["cleaned up"]
 
