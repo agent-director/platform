@@ -374,9 +374,11 @@ def test_unhandled_exception_in_middleware_returns_503_without_leaking() -> None
         foreign = client.get(
             "/_test/mw-crash", headers={"Origin": "https://evil.example"}
         )
-    assert res.headers["access-control-allow-origin"] == allowed
+    assert res.headers.get_list("access-control-allow-origin") == [allowed]
+    assert "origin" in res.headers.get("vary", "").lower()
     assert foreign.status_code == 503
     assert "access-control-allow-origin" not in foreign.headers
+    assert "origin" in foreign.headers.get("vary", "").lower()
     assert res.status_code == 503
     body = ErrorResponse.model_validate(res.json())
     assert body.code == ErrorCode.unavailable
@@ -418,8 +420,10 @@ def test_unhandled_exception_keeps_cors_headers_and_is_logged_once(
     with TestClient(app, raise_server_exceptions=False) as client:
         res = client.get("/_test/crash", headers={"Origin": allowed})
         foreign = client.get("/_test/crash", headers={"Origin": "https://evil.example"})
-    assert res.headers["access-control-allow-origin"] == allowed
+    assert res.headers.get_list("access-control-allow-origin") == [allowed]
+    assert "origin" in res.headers.get("vary", "").lower()
     assert "access-control-allow-origin" not in foreign.headers
+    assert "origin" in foreign.headers.get("vary", "").lower()
     for response in (res, foreign):
         assert response.status_code == 503
         body = ErrorResponse.model_validate(response.json())

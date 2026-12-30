@@ -223,6 +223,38 @@ def test_ipv6_origin_spellings_are_equal(configured: str) -> None:
                 assert res.status_code == status, headers
 
 
+def test_ipv4_mapped_and_scoped_ipv6_origins_in_csrf() -> None:
+    with _app_client(public_origin="http://[::ffff:127.0.0.1]:3000") as client:
+        for origin, status in (
+            ("http://[::ffff:127.0.0.1]:3000", 200),
+            ("http://[::ffff:7f00:1]:3000", 200),
+            ("http://[0:0:0:0:0:FFFF:7F00:0001]:3000", 200),
+            ("http://127.0.0.1:3000", 403),
+            ("http://[::ffff:127.0.0.1]:3001", 403),
+            ("http://[::ffff:127.0.0.1%eth0]:3000", 403),
+        ):
+            res = client.post(
+                "/api/workflows",
+                json=WORKFLOW_BODY,
+                headers={**AUTH, **CSRF_OK, "Origin": origin},
+            )
+            assert res.status_code == status, origin
+
+    with _app_client(public_origin="https://[fe80::1%eth0]") as client:
+        for origin, status in (
+            ("https://[fe80::1%eth0]", 200),
+            ("https://[FE80:0::1%ETH0]", 200),
+            ("https://[fe80::1%eth1]", 403),
+            ("https://[fe80::1]", 403),
+        ):
+            res = client.post(
+                "/api/workflows",
+                json=WORKFLOW_BODY,
+                headers={**AUTH, **CSRF_OK, "Origin": origin},
+            )
+            assert res.status_code == status, origin
+
+
 def test_csrf_fails_closed_when_no_origin_configured(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -540,6 +572,24 @@ def test_cors_preflight_default_empty_and_explicit_allowlist() -> None:
             },
         )
         assert credentials.status_code == 200
+        assert credentials.headers.get_list("access-control-allow-origin") == [
+            "http://localhost:3000"
+        ]
+        assert "access-control-allow-credentials" not in credentials.headers
+        assert "origin" in credentials.headers.get("vary", "").lower()
+        allowed_headers = {
+            h.strip().lower()
+            for h in credentials.headers.get("access-control-allow-headers", "").split(
+                ","
+            )
+            if h.strip()
+        }
+        assert {
+            "authorization",
+            "content-type",
+            "x-litellm-api-key",
+            "x-platform-csrf",
+        }.issubset(allowed_headers)
 
         disallowed_header = client.options(
             "/api/workflows",
