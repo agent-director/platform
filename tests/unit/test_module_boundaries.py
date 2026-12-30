@@ -369,7 +369,7 @@ def _reachable_db_files(seed_files: list[Path]) -> set[Path]:
     return visited_files
 
 
-def test_orchestrator_uses_db_base_dependencies_only_never_ops() -> None:
+def test_orchestrator_uses_db_base_dependencies_only_never_ops(tmp_path: Path) -> None:
     core_manifest = tomllib.loads((REPO_ROOT / "apps/core/pyproject.toml").read_text())
     db_deps = [
         dep
@@ -424,8 +424,11 @@ def test_orchestrator_uses_db_base_dependencies_only_never_ops() -> None:
         )
 
     # Positive control: an indirect import of an [ops] submodule is caught.
-    yamlio_load = REPO_ROOT / "libs/db/agent_director_db/yamlio/load.py"
-    yamlio_closure = _reachable_db_files([yamlio_load]) | {yamlio_load}
+    synthetic = tmp_path / "indirect_ops.py"
+    synthetic.write_text(
+        "from agent_director_db.yamlio import load\n", encoding="utf-8"
+    )
+    yamlio_closure = _reachable_db_files([synthetic])
     yamlio_imports = {
         mod for path in yamlio_closure for mod in _imported_top_level_modules(path)
     }

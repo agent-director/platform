@@ -978,7 +978,7 @@ def _assert_worker_role_is_least_privilege(
                 "(id, owner_id, project_id, run_id, seq, event_type) "
                 "VALUES (%s, %s, %s, %s, 1, 'run.started')",
                 (
-                    "run_event-" + IMPOSSIBLE_ID_BODY,
+                    "event-" + IMPOSSIBLE_ID_BODY,
                     "user-" + IMPOSSIBLE_ID_BODY,
                     "project-" + IMPOSSIBLE_ID_BODY,
                     "run-" + IMPOSSIBLE_ID_BODY,
@@ -1024,7 +1024,7 @@ def _assert_worker_role_is_least_privilege(
         ):
             worker_connection.execute(
                 "DELETE FROM run_events WHERE id = %s",
-                ("run_event-" + IMPOSSIBLE_ID_BODY,),
+                ("event-" + IMPOSSIBLE_ID_BODY,),
             )
         _assert_executable_functions_are_exactly_expected(
             worker_connection, WORKER_GRANTED_FUNCTIONS
