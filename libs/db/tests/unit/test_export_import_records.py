@@ -198,12 +198,16 @@ def test_the_record_kinds_are_in_the_order_pack_writes_them() -> None:
         "run_events",
         "phase_transitions",
         "decisions",
+        "permission_grants",
+        "permission_grant_uses",
+        "permission_requests",
         "pr_risk_evaluations",
         "module_review_checkpoints",
         "dormant_symbol_registry",
         "pr_operator_grades",
         "pr_grade_outcomes",
         "stratum_calibration_state",
+        "outside_actions",
         "audit_events",
     ]
 
@@ -383,6 +387,9 @@ def test_an_imported_attestation_never_counts_as_fresh(
         )
         > 0
     )
+    # An imported permission grant never appears in active_permission_grants.
+    assert scalar(source.owner, "SELECT count(*) FROM active_permission_grants") > 0
+    assert scalar(target.owner, "SELECT count(*) FROM active_permission_grants") == 0
     # An imported risk override never applies; the source's native one does.
     assert (
         scalar(
@@ -1125,6 +1132,18 @@ FUTURE_TIMES = {
     "pr_grade_outcomes": (
         "UPDATE pr_grade_outcomes SET observed_at = now() + interval '2 days'"
     ),
+    "permission_grants": (
+        "UPDATE permission_grants SET created_at = now() + interval '2 days', "
+        "expires_at = CASE WHEN expires_at IS NOT NULL THEN now() + interval '30 days' END, "
+        "revoked_at = CASE WHEN revoked_at IS NOT NULL THEN now() + interval '3 days' END"
+    ),
+    "permission_grant_uses": (
+        "UPDATE permission_grant_uses SET used_at = now() + interval '2 days'"
+    ),
+    "outside_actions": (
+        "UPDATE outside_actions SET started_at = now() + interval '2 days', "
+        "finished_at = CASE WHEN finished_at IS NOT NULL THEN now() + interval '3 days' END"
+    ),
     "audit_events": "UPDATE audit_events SET occurred_at = now() + interval '2 days'",
 }
 
@@ -1794,7 +1813,7 @@ def test_the_purge_leaves_nothing_of_a_project_but_its_audit_trail(
             (alpha, "regression", make_id("audit")),
         )
     for name in project_tables:
-        if name == "audit_events":
+        if name in ("audit_events", "outside_actions"):
             continue
         assert (
             scalar(
@@ -1806,13 +1825,14 @@ def test_the_purge_leaves_nothing_of_a_project_but_its_audit_trail(
     assert (
         scalar(source.owner, f"SELECT count(*) FROM projects WHERE id = '{alpha}'") == 0
     )
-    assert (
-        scalar(
-            source.owner,
-            f"SELECT count(*) FROM audit_events WHERE project_id = '{alpha}'",
-        )
-        > 0
-    )
+    for kept in ("audit_events", "outside_actions"):
+        assert (
+            scalar(
+                source.owner,
+                f"SELECT count(*) FROM {kept} WHERE project_id = '{alpha}'",
+            )
+            > 0
+        ), kept
     for name in project_tables:
         assert (
             scalar(

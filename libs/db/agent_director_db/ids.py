@@ -55,6 +55,10 @@ TABLE_ENTITY: Mapping[str, str] = MappingProxyType(
         "openappa_policy_revisions": "policy_revision",
         "openappa_batteries": "battery",
         "openappa_battery_revisions": "battery_revision",
+        "permission_grants": "permission_grant",
+        "permission_grant_uses": "permission_grant_use",
+        "permission_requests": "permission_request",
+        "outside_actions": "outside_action",
     }
 )
 """Table to ``contracts.uids`` entity for every table with an ``id`` column.

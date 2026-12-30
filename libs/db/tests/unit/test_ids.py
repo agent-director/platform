@@ -96,6 +96,10 @@ EXPECTED_TABLE_PREFIXES = {
     "openappa_policy_revisions": "polrev",
     "openappa_batteries": "battery",
     "openappa_battery_revisions": "batrev",
+    "permission_grants": "grant",
+    "permission_grant_uses": "guse",
+    "permission_requests": "permreq",
+    "outside_actions": "outact",
 }
 
 UNMAPPED_ENTITIES = {

@@ -323,7 +323,7 @@ def test_a_project_bundle_with_records_holds_only_that_projects_records(
     assert manifest.project == "alice/alpha"
     for kind in RECORD_KINDS:
         rows = _record_rows(bundle, kind.name)
-        if kind.name == "audit_events":
+        if kind.name in ("audit_events", "outside_actions"):
             # Only the project's own rows: not beta's, not the global one, and not
             # the row the purge wrote for a project that no longer exists.
             assert {row["project_id"] for row in rows} == {alpha.project}

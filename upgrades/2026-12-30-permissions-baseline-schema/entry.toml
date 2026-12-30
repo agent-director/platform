@@ -1,0 +1,33 @@
+title = "Adds unified permissions and outside-action tables to the baseline schema"
+breaks = "Existing pre-release databases built from an earlier 0001_baseline edit fail startup or role-grant verification until recreated."
+steps = [
+  "Export any definitions or records you want to keep before dropping the pre-release database.",
+  "Recreate the platform database so db-migrate applies the updated 0001_baseline revision.",
+  "Deploy the new version and re-import definitions if needed.",
+]
+data = "not-carried"
+
+[[expected_changes]]
+kind = "table"
+name = "permission_grants"
+reason = "Stores project-scoped ongoing grants for outside-changing actions."
+
+[[expected_changes]]
+kind = "table"
+name = "permission_grant_uses"
+reason = "Append-only consumption log for ongoing permission grants."
+
+[[expected_changes]]
+kind = "table"
+name = "permission_requests"
+reason = "Delete-guarded one-time approval prompts bound to a frozen action envelope."
+
+[[expected_changes]]
+kind = "table"
+name = "outside_actions"
+reason = "Append-only ledger of dispatched and refused outside-changing actions."
+
+[[expected_changes]]
+kind = "column"
+name = "runs.tainted_at"
+reason = "Records monotonic server-side taint timestamps inherited by child runs."
