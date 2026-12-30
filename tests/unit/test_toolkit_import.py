@@ -420,13 +420,13 @@ def test_check_release_writes_valid_lock_with_mode_0600(
     assert result.left_out == {"toolkit-core-mcp": {"read_file": ["icons"]}}
     # Scratch directory was cleaned up.
     assert list(cache.iterdir()) == []
-    # Verify TRIVY_IMAGE_FLAGS was passed to verify-publisher.
+    # Verify verify-publisher ran with --source-commit and --scan (without
+    # overriding TRIVY_IMAGE_FLAGS, which scan-images.sh strictly allowlists).
     vp_calls = [
         (c, e) for c, e in fake.calls if len(c) >= 3 and c[2] == "verify-publisher"
     ]
     assert len(vp_calls) == 1
-    assert vp_calls[0][1] is not None
-    assert vp_calls[0][1]["TRIVY_IMAGE_FLAGS"] == "--platform=linux/amd64"
+    assert vp_calls[0][1] is None
     assert "--source-commit" in vp_calls[0][0]
     assert "--scan" in vp_calls[0][0]
     # Pull, inspect, and rm all ran with the same platform and digest.
@@ -1188,20 +1188,33 @@ def test_write_lock_exclusively_atomic_and_cleans_on_signal_or_error(
     assert not interrupted.exists()
     assert not any(p.name.endswith(".tmp") for p in tmp_path.iterdir())
 
-    # Fallback path when os.link raises ENOTSUP also cleans up on SystemExit.
-    monkeypatch.setattr(os, "fdopen", real_fdopen)
-
+    # Fallback path when os.link raises ENOTSUP: happy path, SystemExit cleanup,
+    # and TOCTOU FileExistsError.
     def _no_link(_src: Any, _dst: Any) -> None:
         raise OSError(errno.ENOTSUP, "hardlinks unsupported")
 
     monkeypatch.setattr(os, "link", _no_link)
+    monkeypatch.setattr(os, "fdopen", real_fdopen)
     fallback_out = tmp_path / "fallback.json"
     _write_lock_exclusively(fallback_out, b'{"ok": true}\n')
     assert fallback_out.read_bytes() == b'{"ok": true}\n'
     assert stat.S_IMODE(fallback_out.stat().st_mode) == 0o600
+    assert not any(p.name.endswith(".tmp") for p in tmp_path.iterdir())
+
+    # Direct O_EXCL fallback also cleans up on SystemExit and refuses existing files.
+    fallback_interrupted = tmp_path / "fallback_interrupted.json"
+    monkeypatch.setattr(os, "fdopen", _fake_fdopen)
+    with pytest.raises(SystemExit) as exc2:
+        toolkit_import._write_lock_direct_excl(fallback_interrupted, b'{"x": 1}\n')
+    assert exc2.value.code == 143
+    assert not fallback_interrupted.exists()
+
+    monkeypatch.setattr(os, "fdopen", real_fdopen)
+    with pytest.raises(ReleaseCheckError, match="already exists"):
+        toolkit_import._write_lock_direct_excl(fallback_out, b'{"x": 2}\n')
 
 
-def test_repository_spelling_normalized_in_lock(tmp_path: Path) -> None:
+def test_repository_spelling_normalized_and_metadata_guards(tmp_path: Path) -> None:
     mixed = "Agent-Director/Toolkit-Core"
     fake = FakeEnv(repository=mixed, full_name="Agent-Director/Toolkit-Core")
     out = tmp_path / "lock.json"
@@ -1215,6 +1228,32 @@ def test_repository_spelling_normalized_in_lock(tmp_path: Path) -> None:
         cache_root=tmp_path / "c",
     )
     assert result.lock.source.repository == "agent-director/toolkit-core"
+
+    # Mismatched full_name (redirected/renamed repo) is refused.
+    fake_mismatch = FakeEnv(full_name="other-org/other-repo")
+    with pytest.raises(ReleaseCheckError, match="unexpected full_name"):
+        check_release(
+            REPO,
+            RELEASE,
+            tmp_path / "l_mismatch.json",
+            runner=fake_mismatch,
+            discover_fn=_fake_discover(),
+            cache_root=tmp_path / "c_m",
+        )
+    assert fake_mismatch.docker_calls() == []
+
+    # Invalid default_branch (e.g. containing "..") is refused.
+    fake_bad_branch = FakeEnv(default_branch="main..evil")
+    with pytest.raises(ReleaseCheckError, match="invalid default_branch"):
+        check_release(
+            REPO,
+            RELEASE,
+            tmp_path / "l_branch.json",
+            runner=fake_bad_branch,
+            discover_fn=_fake_discover(),
+            cache_root=tmp_path / "c_b",
+        )
+    assert fake_bad_branch.docker_calls() == []
 
 
 def test_tree_download_refuses_additional_hostile_inputs(tmp_path: Path) -> None:
@@ -1404,9 +1443,18 @@ def test_multi_integration_deduplicates_images_and_refuses_root_tools_json(
     assert sum(1 for cmd, _ in fake.calls if cmd[:2] == ["docker", "pull"]) == 1
 
 
-def test_image_inspect_refuses_wrong_os_or_architecture(tmp_path: Path) -> None:
-    fake = FakeEnv(inspect_os="linux", inspect_arch="arm64")
-    with pytest.raises(ReleaseCheckError, match="linux/arm64"):
+@pytest.mark.parametrize(
+    ("os_name", "arch_name"),
+    [
+        pytest.param("linux", "arm64", id="wrong-arch"),
+        pytest.param("windows", "amd64", id="wrong-os"),
+    ],
+)
+def test_image_inspect_refuses_wrong_os_or_architecture(
+    tmp_path: Path, os_name: str, arch_name: str
+) -> None:
+    fake = FakeEnv(inspect_os=os_name, inspect_arch=arch_name)
+    with pytest.raises(ReleaseCheckError, match=f"{os_name}/{arch_name}"):
         check_release(
             REPO,
             RELEASE,
@@ -1531,6 +1579,44 @@ def test_conformance_beside_later_higher_ahead_annotated_and_symlink_guards(
     assert not any(
         cmd == ["gh", "api", f"repos/{REPO}/git/ref/tags/v0.1.5"]
         for cmd, _ in fake_beside.calls
+    )
+    # Higher-version ahead tag v0.3.0 was ignored (its tree was never fetched).
+    assert not any(
+        cmd == ["gh", "api", f"repos/{REPO}/git/trees/{commit_ahead_high}"]
+        for cmd, _ in fake_beside.calls
+    )
+
+    # 1b. Standalone passing case with only a higher-version ahead tag v0.3.0.
+    fake_ahead_only = FakeEnv(
+        release="v0.2.0",
+        files={
+            "definitions/integrations/core.yaml": INTEGRATION_YAML,
+            "tools.json": _tools_json_bytes(t_v1),
+        },
+        matching_refs=[
+            {"ref": "refs/tags/v0.2.0", "object": {"type": "commit", "sha": COMMIT}},
+            {
+                "ref": "refs/tags/v0.3.0",
+                "object": {"type": "commit", "sha": commit_ahead_high},
+            },
+        ],
+        other_commits_compare={commit_ahead_high: "ahead"},
+        other_commits_tools={commit_ahead_high: _tools_json_bytes(t_v2)},
+    )
+    out_ahead = tmp_path / "l_ahead.json"
+    check_release(
+        REPO,
+        "v0.2.0",
+        out_ahead,
+        runner=fake_ahead_only,
+        discover_fn=_fake_discover([t_v1]),
+        now_fn=lambda: NOW,
+        cache_root=tmp_path / "c_ahead",
+    )
+    assert out_ahead.is_file()
+    assert not any(
+        cmd == ["gh", "api", f"repos/{REPO}/git/trees/{commit_ahead_high}"]
+        for cmd, _ in fake_ahead_only.calls
     )
 
     # 2. Later (ahead with version <= own_version) is checked.

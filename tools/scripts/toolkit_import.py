@@ -191,6 +191,15 @@ def _read_bounded(
             stream.close()
 
 
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        proc.kill()
+
+
 def run_tool(
     argv: Sequence[str],
     env: Mapping[str, str] | None = None,
@@ -209,6 +218,7 @@ def run_tool(
             env=None if env is None else dict(env),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            start_new_session=True,
         )
     except OSError as error:
         return subprocess.CompletedProcess(argv, 127, "", str(error))
@@ -235,22 +245,22 @@ def run_tool(
     try:
         while proc.poll() is None:
             if overflow.is_set():
-                proc.kill()
+                _kill_process_group(proc)
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
-                proc.kill()
+                _kill_process_group(proc)
                 break
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=min(0.05, remaining))
         proc.wait(timeout=5.0)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(OSError):
-            proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=5.0)
+        _kill_process_group(proc)
     finally:
+        _kill_process_group(proc)
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=5.0)
         t_out.join(timeout=5.0)
         t_err.join(timeout=5.0)
 
@@ -261,6 +271,10 @@ def run_tool(
     if timed_out:
         return subprocess.CompletedProcess(
             argv, 124, "", f"timed out after {timeout:g}s"
+        )
+    if t_out.is_alive() or t_err.is_alive():
+        return subprocess.CompletedProcess(
+            argv, 124, "", "subprocess left output stream open"
         )
     return subprocess.CompletedProcess(
         argv,
@@ -831,7 +845,6 @@ def _verify_image_publisher_and_scan(
 ) -> _VerifiedImage:
     image_ref = f"{image_repo}@{digest}"
     scanned_at = now_fn()
-    env = {**os.environ, "TRIVY_IMAGE_FLAGS": f"--platform={PLATFORM}"}
     argv = [
         sys.executable,
         str(IMAGE_INVENTORY),
@@ -844,7 +857,7 @@ def _verify_image_publisher_and_scan(
         commit,
         "--scan",
     ]
-    result = runner(argv, env)
+    result = runner(argv, None)
     if result.returncode not in (0, 3):
         detail = result.stderr.strip() or f"exit {result.returncode}"
         raise ReleaseCheckError(

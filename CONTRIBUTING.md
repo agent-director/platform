@@ -530,7 +530,7 @@ Accept only 0. Any other code, such as 2 for a wrong argument, is a refusal too.
 A private repository on the GitHub Free plan cannot create attestations, so its images need an `exception`.
 
 ### Checking a toolkit release
-`tools/scripts/toolkit_import.py` checks a tagged toolkit release on a workstation and writes a `ToolkitLock` JSON file with mode `0600`. It verifies that the tag points to a commit on the repository's default branch, validates `definitions/` (accepting stdio integrations with `transport.image` only), resolves each image digest, verifies the publisher attestation against that commit and runs the Trivy scan gate for `linux/amd64`, pulls and inspects the image (refusing images that declare `VOLUME`), lists its tools in an isolated container without network, checks tool version conformance against other releases when `tools.json` is present, and writes the lock file together with its SHA-256.
+`tools/scripts/toolkit_import.py` checks a tagged toolkit release on a workstation and writes a `ToolkitLock` JSON file with mode `0600`. It verifies that the tag points to a commit on the repository's default branch, validates `definitions/` (accepting stdio integrations with `transport.image` only), resolves each image digest, verifies the publisher attestation against that commit and runs the Trivy single-platform scan gate, pulls and inspects the image for `linux/amd64` (refusing images that declare `VOLUME`), lists its tools in an isolated container without network, checks tool version conformance against other releases when `tools.json` is present, and writes the lock file together with its SHA-256.
 
 ```sh
 mise exec -- uv run --locked tools/scripts/toolkit_import.py \
