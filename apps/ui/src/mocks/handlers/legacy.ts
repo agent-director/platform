@@ -1,4 +1,5 @@
 import { HttpResponse, http } from "msw";
+import { requireCsrf } from "../csrf.ts";
 
 interface ModelConfigContract {
 	model_list: Array<{ model_name: string }>;
@@ -15,44 +16,27 @@ interface ConfigUpdateResponseContract {
 	pr_url?: string;
 }
 
-/** The errors FastAPI reports for a body that is not a ConfigUpdateRequest. */
-function configRequestErrors(body: unknown) {
+const CSRF_ERROR = {
+	detail: "CSRF verification failed",
+	code: "csrf_failed",
+} as const;
+
+/** The formatted validation detail the API reports for a body outside ConfigUpdateRequest. */
+function configRequestErrorDetail(body: unknown): string | null {
 	if (typeof body !== "object" || body === null || Array.isArray(body)) {
-		return [
-			{
-				type: "model_attributes_type",
-				loc: ["body"],
-				msg: "Input should be a valid dictionary or object to extract fields from",
-				input: body,
-			},
-		];
+		return "Input should be an object";
 	}
 	const { config_yaml, ...extra } = body as Record<string, unknown>;
-	const errors: Array<Record<string, unknown>> = [];
+	const lines: string[] = [];
 	if (config_yaml === undefined) {
-		errors.push({
-			type: "missing",
-			loc: ["body", "config_yaml"],
-			msg: "Field required",
-			input: body,
-		});
+		lines.push("config_yaml: Field required");
 	} else if (typeof config_yaml !== "string") {
-		errors.push({
-			type: "string_type",
-			loc: ["body", "config_yaml"],
-			msg: "Input should be a valid string",
-			input: config_yaml,
-		});
+		lines.push("config_yaml: Input should be a valid string");
 	}
-	for (const [name, input] of Object.entries(extra)) {
-		errors.push({
-			type: "extra_forbidden",
-			loc: ["body", name],
-			msg: "Extra inputs are not permitted",
-			input,
-		});
+	for (const _name of Object.keys(extra)) {
+		lines.push("<unknown field>: Extra inputs are not permitted");
 	}
-	return errors;
+	return lines.length > 0 ? lines.slice(0, 5).join("; ") : null;
 }
 
 /**
@@ -79,22 +63,26 @@ export const legacyHandlers = [
 		}),
 	),
 	http.post("/api/config", async ({ request }) => {
-		if (request.headers.get("X-Requested-With") !== "XMLHttpRequest") {
-			return HttpResponse.json(
-				{ detail: "CSRF verification failed: Missing X-Requested-With header" },
-				{ status: 403 },
-			);
+		if (!requireCsrf(request)) {
+			return HttpResponse.json(CSRF_ERROR, { status: 403 });
 		}
-		const body = await request.json().catch(() => null);
-		const errors = configRequestErrors(body);
-		if (errors.length > 0) {
-			return HttpResponse.json({ detail: errors }, { status: 422 });
+		const body = await request
+			.clone()
+			.json()
+			.catch(() => null);
+		const errorDetail = configRequestErrorDetail(body);
+		if (errorDetail !== null) {
+			return HttpResponse.json(
+				{ detail: errorDetail, code: "validation_failed" },
+				{ status: 422 },
+			);
 		}
 		if (!hasModelList((body as ConfigUpdateRequestContract).config_yaml)) {
 			return HttpResponse.json(
 				{
 					detail:
 						"Invalid YAML provided: Configuration must contain a valid 'model_list'",
+					code: "bad_request",
 				},
 				{ status: 400 },
 			);
@@ -105,13 +93,13 @@ export const legacyHandlers = [
 		});
 	}),
 	http.post("/v1/chat/completions", async ({ request }) => {
-		if (request.headers.get("X-Requested-With") !== "XMLHttpRequest") {
-			return HttpResponse.json(
-				{ detail: "CSRF verification failed: Missing X-Requested-With header" },
-				{ status: 403 },
-			);
+		if (!requireCsrf(request)) {
+			return HttpResponse.json(CSRF_ERROR, { status: 403 });
 		}
-		const body = (await request.json().catch(() => ({}))) as {
+		const body = (await request
+			.clone()
+			.json()
+			.catch(() => ({}))) as {
 			stream?: boolean;
 		} | null;
 		if (body?.stream === false) {

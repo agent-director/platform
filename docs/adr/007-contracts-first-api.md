@@ -39,7 +39,7 @@ Today these checks run:
 - `tests/unit/test_module_boundaries.py` requires every mock handler in `apps/ui/src/mocks` to be a manifest route or a `LEGACY_UNMANIFESTED` route, every manifest route to have exactly one handler, and every `implemented` route and every `LEGACY_UNMANIFESTED` route to exist in the FastAPI app.
 - `ui:pact-check` records the contract file from the mock handlers again and compares it with the committed one.
 
-No test yet compares the models and status codes of FastAPI routes with the manifest. No test compares the CSRF check or the error bodies either: the API does not check `X-Platform-CSRF` yet, but requires `X-Requested-With: XMLHttpRequest` on unsafe methods, and its errors carry a `detail` and no `code`. The recorded contract file is not checked against the API yet.
+No test yet compares the models and status codes of FastAPI routes with the manifest, and the recorded contract file is not checked against the API yet. The API enforces `X-Platform-CSRF: 1` (with `Origin`/`Referer` verification) on unsafe methods and emits the `ErrorResponse` `{detail, code}` envelope on non-2xx responses.
 
 `POST /v1/chat/completions` stays out of the manifest and is listed in `LEGACY_UNMANIFESTED`. It streams its response, which an OpenAPI response model cannot describe.
 
@@ -144,7 +144,7 @@ The merge script:
 2. Matches each request path to an OpenAPI path template, trying templates with fewer parameters first. A path that matches nothing is dropped with a warning.
 3. Fails if the operation named in `x-mock-scenario-key` differs from the matched `operationId`.
 4. Keeps an interaction only if its operation is `x-status: implemented`, its scenario key has no suffix, and its status code is a 2xx, 404 or 422. Identity, CSRF and rate limits are left to the tests of the API. It leaves out routes with a multipart request or a binary response. It fails if the status in the key of a kept interaction differs from the status of the response.
-5. Rebuilds each interaction from an allowlist. Request headers: `content-type` and `x-platform-csrf`. Response headers: `content-type`. An empty request body is dropped. `X-Platform-CSRF` is the planned CSRF header. It replaces `X-Requested-With`, which the API checks today.
+5. Rebuilds each interaction from an allowlist. Request headers: `content-type` and `x-platform-csrf`. Response headers: `content-type`. An empty request body is dropped. `X-Platform-CSRF` is the CSRF header the API requires on unsafe methods.
 6. Writes the description (`GET /api/me -> 200`), the provider state (`getMe:200`), and Pact specification version 3.0.0, replacing what the adapter wrote.
 7. Converts query strings to the version 3 map form.
 8. Walks the response schema next to the body and adds matching rules: the field's own pattern for an id, a pattern for `date-time` values, and a type match for pagination cursors. An id is a field whose pattern ends with `-[a-z][a-z0-9]{23}$`; a test in `libs/contracts` keeps that true. Where a text, a list or an object could belong to two branches of an `anyOf` or `oneOf`, it fails, because it cannot choose the rule. Every other recorded value must be equal, and a list must have the recorded length. That includes a slug, a null, the recorded entries of a map, and an id inside a longer text such as `download_path`. Pact ignores additional fields, and additional keys of a map too.
