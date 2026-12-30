@@ -8217,7 +8217,7 @@ def test_require_full_history_checks_tag_opt_errors_and_allows_tags(
     scan_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     git(scan_repo, "config", "remote.origin.tagOpt", "--tags")
-    release.require_full_history(scan_repo)
+    release.require_full_history(scan_repo, require_tags=True)
 
     real_run = subprocess.run
 
@@ -8232,7 +8232,7 @@ def test_require_full_history_checks_tag_opt_errors_and_allows_tags(
 
     monkeypatch.setattr(release.subprocess, "run", fail_tag_opt)
     with pytest.raises(release.ReleaseError, match="git config failed"):
-        release.require_full_history(scan_repo)
+        release.require_full_history(scan_repo, require_tags=True)
 
 
 @pytest.mark.parametrize("digest", ["sha256:abc", image_digest("relay") + "\nx", ""])

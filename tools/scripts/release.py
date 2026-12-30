@@ -150,12 +150,14 @@ def git(root: Path, *args: str) -> str:
     return git_bytes(root, *args).decode("utf-8")
 
 
-def require_full_history(root: Path) -> None:
+def require_full_history(root: Path, *, require_tags: bool = False) -> None:
     """A shallow or tagless clone lacks release tags and commits, which would read as no release."""
     if git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
         raise ReleaseError(
             "this is a shallow clone; fetch the full history and the v* tags first"
         )
+    if not require_tags:
+        return
     tag_opt = subprocess.run(
         ["git", "config", "--get", "remote.origin.tagOpt"],
         cwd=root,
@@ -2628,7 +2630,7 @@ def main_scan_targets(
     no commit in that window has a complete set of images, the command fails rather than
     silently scanning a partial or empty set.
     """
-    require_full_history(root)
+    require_full_history(root, require_tags=True)
     head_sha = commit_of(root, MAIN_REF)
     skipped: list[tuple[str, dict[str, str]]] = []
     for steps, sha in enumerate(first_parent(root, head_sha)[: MAX_BASE_STEPS + 1]):
@@ -2658,7 +2660,7 @@ def release_scan_targets(
     The images are those of the tag's commit, and each digest passes the checks promote
     makes, so a tag that was moved cannot send an unrelated image to the scan.
     """
-    require_full_history(root)
+    require_full_history(root, require_tags=True)
     tags = version_tags(root)
     if not tags:
         return None
