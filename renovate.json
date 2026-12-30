@@ -503,8 +503,9 @@
         "quay.io/minc-org/minc"
       ],
       "minimumReleaseAgeBehaviour": "timestamp-optional",
-      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-okd-scos\\.(?:ec\\.)?(?<build>\\d+)-amd64$",
-      "groupName": "microshift-ci"
+      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-okd-scos\\.(?:(?<prerelease>ec\\.\\d+)|(?<build>\\d+))-amd64$",
+      "groupName": "microshift-ci",
+      "automerge": false
     },
     {
       "description": [
@@ -520,7 +521,8 @@
         "docker.io/rancher/local-path-provisioner",
         "docker.io/library/busybox"
       ],
-      "groupName": "microshift-ci"
+      "groupName": "microshift-ci",
+      "automerge": false
     }
   ],
   "customManagers": [

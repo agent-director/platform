@@ -17,21 +17,36 @@ KUBE_CONTEXT=${KUBE_CONTEXT:-}
 MICROSHIFT_API_PORT=${MICROSHIFT_API_PORT:-}
 WAIT_ATTEMPTS=${WAIT_ATTEMPTS:-120}
 WAIT_INTERVAL=${WAIT_INTERVAL:-2}
+WAIT_TIMEOUT_SECONDS=${WAIT_TIMEOUT_SECONDS:-300}
 ROLLOUT_TIMEOUT=${ROLLOUT_TIMEOUT:-120s}
 KUBE_REQUEST_TIMEOUT=${KUBE_REQUEST_TIMEOUT:-15s}
 STAGE_FILE=${STAGE_FILE:-}
 
-VERIFY_CONFIG=
 TMP_FILES=()
+CLUSTER_UP_IN_PROGRESS=false
+CREATED_CONTAINER_ID=
+CREATED_VOLUME=
 
-cleanup_temp_files() {
+cleanup_on_exit() {
     local f
-    if [[ -n "$VERIFY_CONFIG" ]]; then rm -f "$VERIFY_CONFIG"; fi
     for f in "${TMP_FILES[@]+${TMP_FILES[@]}}"; do
         if [[ -n "$f" ]]; then rm -f "$f"; fi
     done
+    if [[ "$CLUSTER_UP_IN_PROGRESS" == true ]]; then
+        local rm_cid="$CREATED_CONTAINER_ID"
+        if [[ -z "$rm_cid" && -n "${CONTAINER_NAME:-}" ]] && (verify_resource_labels container "$CONTAINER_NAME" '.Config.Labels') 2>/dev/null; then
+            rm_cid=$(run docker container inspect --format '{{.Id}}' "$CONTAINER_NAME" 2>/dev/null || true)
+        fi
+        if [[ -n "$rm_cid" ]]; then
+            run docker rm -f "$rm_cid" >/dev/null 2>&1 || true
+        fi
+        if [[ -n "$CREATED_VOLUME" ]] && (verify_resource_labels volume "$CREATED_VOLUME" '.Labels') 2>/dev/null; then
+            run docker volume rm -f "$CREATED_VOLUME" >/dev/null 2>&1 || true
+        fi
+        remove_managed_files
+    fi
 }
-trap cleanup_temp_files EXIT
+trap cleanup_on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -79,15 +94,30 @@ assert_managed_paths_safe() {
     assert_no_symlink "$MARKER_PATH"
 }
 
-write_atomic_0600() {
-    local target="$1" content="$2" dir tmp
+remove_managed_files() {
+    local p
+    for p in "$MARKER_PATH" "$KUBECONFIG_PATH" "$CONFIG_DIR/10-ci-override.yaml" "$CONFIG_DIR/99-mirror.conf"; do
+        if [[ -n "$p" && ! -L "$p" ]]; then
+            rm -f "$p" 2>/dev/null || true
+        fi
+    done
+    if [[ -n "${CONFIG_DIR:-}" && ! -L "$CONFIG_DIR" ]]; then
+        rmdir "$CONFIG_DIR" 2>/dev/null || true
+    fi
+    if [[ -n "${CLUSTER_CACHE_DIR:-}" && ! -L "$CLUSTER_CACHE_DIR" ]]; then
+        rmdir "$CLUSTER_CACHE_DIR" 2>/dev/null || true
+    fi
+}
+
+write_atomic() {
+    local target="$1" content="$2" mode="${3:-600}" dir tmp
     dir=$(dirname "$target")
     assert_no_symlink "$dir"
     assert_no_symlink "$target"
     tmp=$(umask 077; mktemp "$dir/.tmp.XXXXXXXX")
     TMP_FILES+=("$tmp")
     printf '%s' "$content" > "$tmp"
-    chmod 600 "$tmp"
+    chmod "$mode" "$tmp"
     mv "$tmp" "$target"
 }
 
@@ -99,13 +129,24 @@ write_stage() {
     assert_no_symlink "$STAGE_FILE"
     mkdir -p "$dir"
     assert_no_symlink "$dir"
-    write_atomic_0600 "$STAGE_FILE" "${stage}"$'\n'
+    write_atomic "$STAGE_FILE" "${stage}"$'\n'
+}
+
+require_ci_environment() {
+    if [[ "${CI:-false}" == true || "${GITHUB_ACTIONS:-false}" == true ]]; then
+        return 0
+    fi
+    if [[ "${ALLOW_NON_CI_MICROSHIFT:-false}" == true ]]; then
+        printf 'WARNING: Running MicroShift helper outside CI (launches a --privileged container with hostPath storage).\n' >&2
+        return 0
+    fi
+    fail 'MicroShift helper is CI-only (launches a --privileged container with hostPath storage). Set CI=true in CI or ALLOW_NON_CI_MICROSHIFT=true to override.'
 }
 
 require_amd64_linux_docker() {
-    local os_type arch
-    os_type=$(docker info --format '{{.OSType}}') || fail 'Unable to query Docker daemon.'
-    arch=$(docker info --format '{{.Architecture}}') || fail 'Unable to query Docker architecture.'
+    local info os_type arch
+    info=$(run docker info --format '{{.OSType}} {{.Architecture}}') || fail 'Unable to query Docker daemon.'
+    read -r os_type arch <<< "$info"
     [[ "$os_type" == linux ]] || fail "MicroShift CI helper requires a Linux Docker host (got $os_type)."
     case "$arch" in
         x86_64|amd64) ;;
@@ -129,7 +170,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
 }
 
 rewrite_kubeconfig() {
-    local raw_kubeconfig="$1" api_port="$2" target="$3" dir tmp cluster_name context_name ca_data insecure
+    local raw_kubeconfig="$1" api_port="$2" target="$3" dir tmp meta cluster_name context_name ca_data insecure
     dir=$(dirname "$target")
     assert_no_symlink "$dir"
     assert_no_symlink "$target"
@@ -138,13 +179,16 @@ rewrite_kubeconfig() {
     printf '%s' "$raw_kubeconfig" > "$tmp"
     chmod 600 "$tmp"
 
-    cluster_name=$(run kubectl --kubeconfig "$tmp" config view --raw -o 'jsonpath={.clusters[0].name}')
-    context_name=$(run kubectl --kubeconfig "$tmp" config view --raw -o 'jsonpath={.contexts[0].name}')
+    meta=$(run kubectl --kubeconfig "$tmp" config view --raw -o json | run jq -r '[
+        (.clusters[0].name // ""),
+        (.contexts[0].name // ""),
+        (.clusters[0].cluster["certificate-authority-data"] // ""),
+        ((.clusters[0].cluster["insecure-skip-tls-verify"] // false) | tostring)
+    ] | join("|")')
+    IFS='|' read -r cluster_name context_name ca_data insecure <<< "$meta"
     [[ -n "$cluster_name" && -n "$context_name" ]] || fail 'Extracted MicroShift kubeconfig is missing cluster or context.'
 
     # Preserve certificate-authority-data and never disable TLS verification.
-    ca_data=$(run kubectl --kubeconfig "$tmp" config view --raw -o 'jsonpath={.clusters[0].cluster.certificate-authority-data}')
-    insecure=$(run kubectl --kubeconfig "$tmp" config view --raw -o 'jsonpath={.clusters[0].cluster.insecure-skip-tls-verify}')
     [[ -n "$ca_data" ]] || fail 'Extracted MicroShift kubeconfig is missing certificate-authority-data.'
     [[ "$insecure" != true ]] || fail 'Refusing kubeconfig with insecure-skip-tls-verify: true.'
 
@@ -164,33 +208,46 @@ rewrite_kubeconfig() {
     mv "$tmp" "$target"
 }
 
-verify_container_labels() {
-    local actual_cluster actual_root
-    actual_cluster=$(docker container inspect --format '{{index .Config.Labels "agent-director.io/microshift-cluster"}}' "$CONTAINER_NAME" 2>/dev/null) ||
-        fail "MicroShift container $CONTAINER_NAME not found."
-    actual_root=$(docker container inspect --format '{{index .Config.Labels "agent-director.io/root"}}' "$CONTAINER_NAME" 2>/dev/null) ||
-        fail "Unable to inspect labels on container $CONTAINER_NAME."
+verify_resource_labels() {
+    local kind="$1" name="$2" expr="$3" out actual_cluster actual_root
+    out=$(run docker "$kind" inspect --format "{{printf \"%s\n%s\" (index ${expr} \"agent-director.io/microshift-cluster\") (index ${expr} \"agent-director.io/root\")}}" "$name" 2>/dev/null) ||
+        fail "MicroShift $kind $name not found."
+    {
+        IFS= read -r actual_cluster || true
+        IFS= read -r actual_root || true
+    } <<< "$out"
     [[ "$actual_cluster" == "$CLUSTER_NAME" && "$actual_root" == "$ROOT" ]] ||
-        fail "Container $CONTAINER_NAME is not owned by this worktree (cluster=$actual_cluster root=$actual_root)."
-}
-
-verify_volume_labels() {
-    local actual_cluster actual_root
-    actual_cluster=$(docker volume inspect --format '{{index .Labels "agent-director.io/microshift-cluster"}}' "$VOLUME_NAME" 2>/dev/null) ||
-        fail "MicroShift volume $VOLUME_NAME not found."
-    actual_root=$(docker volume inspect --format '{{index .Labels "agent-director.io/root"}}' "$VOLUME_NAME" 2>/dev/null) ||
-        fail "Unable to inspect labels on volume $VOLUME_NAME."
-    [[ "$actual_cluster" == "$CLUSTER_NAME" && "$actual_root" == "$ROOT" ]] ||
-        fail "Volume $VOLUME_NAME is not owned by this worktree (cluster=$actual_cluster root=$actual_root)."
+        fail "MicroShift $kind $name is not owned by this worktree (cluster=$actual_cluster root=$actual_root)."
 }
 
 container_api_port() {
     local host_port
-    host_port=$(docker port "$CONTAINER_NAME" 6443/tcp 2>/dev/null | head -n 1) ||
+    host_port=$(run docker port "$CONTAINER_NAME" 6443/tcp 2>/dev/null | head -n 1) ||
         fail "Unable to determine published API port for $CONTAINER_NAME."
     [[ "$host_port" =~ ^127\.0\.0\.1:([0-9]+)$ ]] ||
         fail "Container $CONTAINER_NAME API port must bind strictly to 127.0.0.1 (got $host_port)."
     printf '%s' "${BASH_REMATCH[1]}"
+}
+
+fetch_live_cluster_identity() {
+    # Runs inside command substitution subshells; install a local EXIT trap so
+    # verify_cfg and any rewrite_kubeconfig temp files are always removed on failure.
+    TMP_FILES=()
+    CLUSTER_UP_IN_PROGRESS=false
+    trap cleanup_on_exit EXIT
+
+    local api_port raw_kc verify_cfg live_uid live_server
+    api_port=$(container_api_port)
+    raw_kc=$(run docker exec "$CONTAINER_NAME" cat /var/lib/microshift/resources/kubeadmin/kubeconfig)
+    mkdir -p "$CLUSTER_CACHE_DIR"
+    verify_cfg=$(umask 077; mktemp "$CLUSTER_CACHE_DIR/verify.XXXXXXXX")
+    TMP_FILES+=("$verify_cfg")
+    rewrite_kubeconfig "$raw_kc" "$api_port" "$verify_cfg"
+
+    live_uid=$(run kubectl --kubeconfig "$verify_cfg" --context "$KUBE_CONTEXT" --request-timeout="$KUBE_REQUEST_TIMEOUT" get namespace kube-system -o 'jsonpath={.metadata.uid}')
+    live_server=$(run kubectl --kubeconfig "$verify_cfg" --context "$KUBE_CONTEXT" config view --minify -o 'jsonpath={.clusters[0].cluster.server}')
+    [[ -n "$live_uid" && -n "$live_server" ]] || fail 'Live MicroShift cluster identity is unavailable.'
+    printf '%s\n%s\n' "$live_uid" "$live_server"
 }
 
 kube() {
@@ -419,6 +476,7 @@ data:
     metadata:
       name: helper-pod
     spec:
+      automountServiceAccountToken: false
       priorityClassName: system-node-critical
       securityContext:
         seccompProfile:
@@ -439,51 +497,80 @@ EOF
     kube -n local-path-storage rollout status deployment/local-path-provisioner --timeout="$ROLLOUT_TIMEOUT"
 }
 
+write_marker() {
+    local container_id="$1" uid="$2" server="$3" created="$4" marker_json
+    marker_json=$(run jq -n \
+        --arg name "$CLUSTER_NAME" \
+        --arg context "$KUBE_CONTEXT" \
+        --arg container "$CONTAINER_NAME" \
+        --arg container_id "$container_id" \
+        --arg volume "$VOLUME_NAME" \
+        --arg uid "$uid" \
+        --arg server "$server" \
+        --arg root "$ROOT" \
+        --arg kubeconfig "$KUBECONFIG_PATH" \
+        --argjson created "$created" \
+        '{name:$name,context:$context,container:$container,container_id:$container_id,volume:$volume,uid:$uid,server:$server,root:$root,kubeconfig:$kubeconfig,created:$created}')
+    write_atomic "$MARKER_PATH" "${marker_json}"$'\n'
+}
+
 cluster_up() {
     if [[ -n "${REUSE_CLUSTER:-}" && "${REUSE_CLUSTER}" != false ]]; then
         fail 'MicroShift CI helper does not support REUSE_CLUSTER.'
     fi
+    [[ "$WAIT_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || fail "WAIT_ATTEMPTS must be a positive integer (got $WAIT_ATTEMPTS)."
+    [[ "$WAIT_INTERVAL" =~ ^[0-9]+$ ]] || fail "WAIT_INTERVAL must be a non-negative integer (got $WAIT_INTERVAL)."
+    [[ "$WAIT_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || fail "WAIT_TIMEOUT_SECONDS must be a positive integer (got $WAIT_TIMEOUT_SECONDS)."
     validate_cluster_name
     assert_managed_paths_safe
+    require_ci_environment
     require_amd64_linux_docker
     write_stage "cluster-up"
 
-    if docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+    if run docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
         fail "MicroShift container $CONTAINER_NAME already exists; refusing to overwrite or reuse."
     fi
-    if docker volume inspect "$VOLUME_NAME" >/dev/null 2>&1; then
+    if run docker volume inspect "$VOLUME_NAME" >/dev/null 2>&1; then
         fail "MicroShift volume $VOLUME_NAME already exists; refusing to overwrite or reuse."
     fi
     if [[ -e "$MARKER_PATH" || -L "$MARKER_PATH" ]]; then
         fail "A stale ownership marker exists at $MARKER_PATH; inspect or remove it first."
     fi
+    if [[ -e "$KUBECONFIG_PATH" || -L "$KUBECONFIG_PATH" ]]; then
+        fail "Kubeconfig already exists at $KUBECONFIG_PATH; refusing to overwrite another cluster's kubeconfig."
+    fi
+    if [[ -e "$ROOT/.cache/kind/$CLUSTER_NAME.json" || -L "$ROOT/.cache/kind/$CLUSTER_NAME.json" ]]; then
+        fail "A kind cluster marker exists for $CLUSTER_NAME; refusing to collide with an existing kind cluster."
+    fi
 
     mkdir -p "$CLUSTER_CACHE_DIR" "$CONFIG_DIR"
     assert_managed_paths_safe
 
-    local api_port container_id attempt ready_kc=false raw_kc ready_status pods_json total not_ready pods_ready=false uid server marker_json
+    local api_port container_id attempt ready_kc=false raw_kc ready_status='' pods_json total not_ready pods_ready=false uid server
     api_port=$(pick_free_loopback_port)
 
-    write_atomic_0600 "$CONFIG_DIR/10-ci-override.yaml" "$(printf '%s\n' \
+    write_atomic "$CONFIG_DIR/10-ci-override.yaml" "$(printf '%s\n' \
         'network:' \
         '  serviceNetwork:' \
-        '    - "10.96.0.0/12"')"$'\n'
-    chmod 644 "$CONFIG_DIR/10-ci-override.yaml"
+        '    - "10.96.0.0/12"')"$'\n' 644
 
-    write_atomic_0600 "$CONFIG_DIR/99-mirror.conf" "$(printf '%s\n' \
+    write_atomic "$CONFIG_DIR/99-mirror.conf" "$(printf '%s\n' \
         '[[registry]]' \
         'prefix = "docker.io"' \
         'location = "registry-1.docker.io"' \
         '[[registry.mirror]]' \
-        'location = "mirror.gcr.io"')"$'\n'
-    chmod 644 "$CONFIG_DIR/99-mirror.conf"
+        'location = "mirror.gcr.io"')"$'\n' 644
 
-    docker volume create \
+    CLUSTER_UP_IN_PROGRESS=true
+    run docker volume create \
         --label "agent-director.io/microshift-cluster=$CLUSTER_NAME" \
         --label "agent-director.io/root=$ROOT" \
         "$VOLUME_NAME" >/dev/null
+    CREATED_VOLUME="$VOLUME_NAME"
 
-    container_id=$(docker run -d \
+    # MINC's built-in node/router bootstrap expects hostname 127.0.0.1.nip.io; the
+    # host kubeconfig dials 127.0.0.1 directly with tls-server-name: localhost (no nip.io DNS).
+    container_id=$(run docker run -d \
         --name "$CONTAINER_NAME" \
         --hostname 127.0.0.1.nip.io \
         --privileged \
@@ -494,21 +581,26 @@ cluster_up() {
         -v "$CONFIG_DIR/99-mirror.conf:/etc/containers/registries.conf.d/99-mirror.conf:ro" \
         -v "${VOLUME_NAME}:/host-container" \
         "$MINC_IMAGE_AMD64")
+    CREATED_CONTAINER_ID="$container_id"
+    write_marker "$container_id" "" "" false
 
-    for ((attempt=1; attempt<=WAIT_ATTEMPTS; attempt++)); do
-        if docker exec "$CONTAINER_NAME" systemctl is-active --quiet microshift 2>/dev/null \
-            && docker exec "$CONTAINER_NAME" test -s /var/lib/microshift/resources/kubeadmin/kubeconfig 2>/dev/null; then
+    local deadline=$((SECONDS + WAIT_TIMEOUT_SECONDS)) running
+    for ((attempt=1; attempt<=WAIT_ATTEMPTS && SECONDS<deadline; attempt++)); do
+        if run docker exec "$CONTAINER_NAME" sh -c 'systemctl is-active --quiet microshift && test -s /var/lib/microshift/resources/kubeadmin/kubeconfig' 2>/dev/null; then
             ready_kc=true
             break
         fi
+        running=$(run docker container inspect --format '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || printf 'false')
+        [[ "$running" == true ]] || fail "MicroShift container $CONTAINER_NAME exited before becoming active."
         sleep "$WAIT_INTERVAL"
     done
     [[ "$ready_kc" == true ]] || fail "MicroShift did not become active in container $CONTAINER_NAME."
 
-    raw_kc=$(docker exec "$CONTAINER_NAME" cat /var/lib/microshift/resources/kubeadmin/kubeconfig)
+    raw_kc=$(run docker exec "$CONTAINER_NAME" cat /var/lib/microshift/resources/kubeadmin/kubeconfig)
     rewrite_kubeconfig "$raw_kc" "$api_port" "$KUBECONFIG_PATH"
 
-    for ((attempt=1; attempt<=WAIT_ATTEMPTS; attempt++)); do
+    deadline=$((SECONDS + WAIT_TIMEOUT_SECONDS))
+    for ((attempt=1; attempt<=WAIT_ATTEMPTS && SECONDS<deadline; attempt++)); do
         ready_status=$(kube get nodes -o 'jsonpath={.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
         if [[ "$ready_status" == True ]]; then
             break
@@ -517,10 +609,20 @@ cluster_up() {
     done
     [[ "$ready_status" == True ]] || fail "MicroShift node did not become Ready."
 
-    for ((attempt=1; attempt<=WAIT_ATTEMPTS; attempt++)); do
+    deadline=$((SECONDS + WAIT_TIMEOUT_SECONDS))
+    for ((attempt=1; attempt<=WAIT_ATTEMPTS && SECONDS<deadline; attempt++)); do
         pods_json=$(kube get pods -A -o json 2>/dev/null || printf '{"items":[]}')
-        total=$(run jq '.items | length' <<< "$pods_json")
-        not_ready=$(run jq '[.items[] | select(.status.phase != "Running" or ([.status.containerStatuses[]?.ready] | length == 0) or ([.status.containerStatuses[]?.ready] | all | not))] | length' <<< "$pods_json")
+        read -r total not_ready < <(run jq -r '[
+            (.items | length),
+            ([.items[] | select(
+                .status.phase != "Succeeded"
+                and (
+                    .status.phase != "Running"
+                    or ([.status.containerStatuses[]?.ready] | length == 0)
+                    or ([.status.containerStatuses[]?.ready] | all | not)
+                )
+            )] | length)
+        ] | @tsv' <<< "$pods_json")
         if [[ "$total" -gt 0 && "$not_ready" -eq 0 ]]; then
             pods_ready=true
             break
@@ -536,18 +638,8 @@ cluster_up() {
     [[ -n "$uid" && -n "$server" ]] || fail 'Created MicroShift cluster identity could not be verified.'
     [[ "$server" =~ ^https://127\.0\.0\.1:[0-9]+$ ]] || fail "Cluster API server must bind strictly to 127.0.0.1 (got $server)."
 
-    marker_json=$(run jq -n \
-        --arg name "$CLUSTER_NAME" \
-        --arg context "$KUBE_CONTEXT" \
-        --arg container "$CONTAINER_NAME" \
-        --arg container_id "$container_id" \
-        --arg volume "$VOLUME_NAME" \
-        --arg uid "$uid" \
-        --arg server "$server" \
-        --arg root "$ROOT" \
-        --arg kubeconfig "$KUBECONFIG_PATH" \
-        '{name:$name,context:$context,container:$container,container_id:$container_id,volume:$volume,uid:$uid,server:$server,root:$root,kubeconfig:$kubeconfig,created:true}')
-    write_atomic_0600 "$MARKER_PATH" "${marker_json}"$'\n'
+    write_marker "$container_id" "$uid" "$server" true
+    CLUSTER_UP_IN_PROGRESS=false
     printf 'Created owned MicroShift cluster %s (%s).\n' "$CLUSTER_NAME" "$server"
 }
 
@@ -557,53 +649,51 @@ check_cluster() {
     [[ -f "$KUBECONFIG_PATH" && -s "$KUBECONFIG_PATH" ]] ||
         fail "Kubeconfig not found at $KUBECONFIG_PATH; run tools/scripts/microshift.sh cluster-up first."
 
-    verify_container_labels
-    verify_volume_labels
+    verify_resource_labels container "$CONTAINER_NAME" '.Config.Labels'
+    verify_resource_labels volume "$VOLUME_NAME" '.Labels'
 
-    local server ca_data insecure uid api_port raw_kc fresh_uid fresh_server
-    server=$(kube config view --minify -o 'jsonpath={.clusters[0].cluster.server}')
+    local meta server ca_data insecure uid live_out live_uid live_server
+    meta=$(kube config view --raw --minify -o json | run jq -r '[
+        (.clusters[0].cluster.server // ""),
+        (.clusters[0].cluster["certificate-authority-data"] // ""),
+        ((.clusters[0].cluster["insecure-skip-tls-verify"] // false) | tostring)
+    ] | join("|")')
+    IFS='|' read -r server ca_data insecure <<< "$meta"
     [[ -n "$server" ]] || fail "No API server found for context $KUBE_CONTEXT."
     [[ "$server" =~ ^https://127\.0\.0\.1:[0-9]+$ ]] || fail "Cluster API server must bind strictly to 127.0.0.1 (got $server)."
-    ca_data=$(kube config view --raw --minify -o 'jsonpath={.clusters[0].cluster.certificate-authority-data}')
-    insecure=$(kube config view --raw --minify -o 'jsonpath={.clusters[0].cluster.insecure-skip-tls-verify}')
     [[ -n "$ca_data" ]] || fail "Kubeconfig $KUBECONFIG_PATH is missing certificate-authority-data."
     [[ "$insecure" != true ]] || fail "Refusing kubeconfig with insecure-skip-tls-verify: true."
 
     uid=$(kube get namespace kube-system -o 'jsonpath={.metadata.uid}')
     [[ -n "$uid" ]] || fail 'Selected MicroShift cluster identity is unavailable.'
 
-    api_port=$(container_api_port)
-    raw_kc=$(docker exec "$CONTAINER_NAME" cat /var/lib/microshift/resources/kubeadmin/kubeconfig)
-    mkdir -p "$CLUSTER_CACHE_DIR"
-    VERIFY_CONFIG=$(umask 077; mktemp "$CLUSTER_CACHE_DIR/verify.XXXXXXXX")
-    rewrite_kubeconfig "$raw_kc" "$api_port" "$VERIFY_CONFIG"
-
-    fresh_uid=$(run kubectl --kubeconfig "$VERIFY_CONFIG" --context "$KUBE_CONTEXT" --request-timeout="$KUBE_REQUEST_TIMEOUT" get namespace kube-system -o 'jsonpath={.metadata.uid}')
-    fresh_server=$(run kubectl --kubeconfig "$VERIFY_CONFIG" --context "$KUBE_CONTEXT" config view --minify -o 'jsonpath={.clusters[0].cluster.server}')
-    [[ "$fresh_uid" == "$uid" && "$fresh_server" == "$server" ]] ||
+    live_out=$(fetch_live_cluster_identity)
+    {
+        IFS= read -r live_uid || true
+        IFS= read -r live_server || true
+    } <<< "$live_out"
+    [[ "$live_uid" == "$uid" && "$live_server" == "$server" ]] ||
         fail 'Cached kubeconfig and live MicroShift container identify different clusters.'
-    rm -f "$VERIFY_CONFIG"
-    VERIFY_CONFIG=
 }
 
 load_images() {
     validate_cluster_name
     assert_managed_paths_safe
-    verify_container_labels
+    verify_resource_labels container "$CONTAINER_NAME" '.Config.Labels'
     [[ $# -gt 0 ]] || fail 'load-images requires at least one image reference.'
-    docker save -- "$@" | docker exec -i "$CONTAINER_NAME" podman load
+    run docker save -- "$@" | run docker exec -i "$CONTAINER_NAME" podman load
 }
 
 node_images() {
     validate_cluster_name
     assert_managed_paths_safe
-    verify_container_labels
+    verify_resource_labels container "$CONTAINER_NAME" '.Config.Labels'
     # Normalize CRI-O crictl JSON to match containerd conventions expected by release.py:
     # - bare 64-hex id -> sha256:<hex>
     # - localhost/<name> repoTags -> docker.io/library/<name>
-    docker exec "$CONTAINER_NAME" crictl images -o json | run jq '
+    run docker exec "$CONTAINER_NAME" crictl images -o json | run jq '
         .images |= map(
-            .id |= (if test("^[0-9a-f]{64}$") then "sha256:" + . else . end)
+            .id |= (if (type == "string") and test("^[0-9a-f]{64}$") then "sha256:" + . else . end)
             | .repoTags |= (
                 if . == null then null
                 else map(if startswith("localhost/") then "docker.io/library/" + ltrimstr("localhost/") else . end)
@@ -629,47 +719,60 @@ teardown() {
         --arg volume "$VOLUME_NAME" \
         --arg root "$ROOT" \
         --arg kubeconfig "$KUBECONFIG_PATH" \
-        '.created == true and .name == $name and .context == $context and .container == $container and .volume == $volume and .root == $root and .kubeconfig == $kubeconfig and (.container_id | type == "string" and length > 0) and (.uid | type == "string" and length > 0) and (.server | type == "string" and length > 0)' \
+        '(.created | type == "boolean") and .name == $name and .context == $context and .container == $container and .volume == $volume and .root == $root and .kubeconfig == $kubeconfig and (.container_id | type == "string" and length > 0) and (if .created then (.uid | type == "string" and length > 0) and (.server | type == "string" and length > 0) else true end)' \
         "$MARKER_PATH" >/dev/null || fail 'Invalid MicroShift ownership marker; refusing deletion.'
 
-    verify_container_labels
-    verify_volume_labels
+    local container_exists=false volume_exists=false marker_created cinfo actual_id running=false live_out live_uid live_server
+    if run docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+        container_exists=true
+        verify_resource_labels container "$CONTAINER_NAME" '.Config.Labels'
+        cinfo=$(run docker container inspect --format '{{.Id}} {{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null) ||
+            fail "Unable to inspect container ID for $CONTAINER_NAME."
+        read -r actual_id running <<< "$cinfo"
+        run jq -e --arg cid "$actual_id" '.container_id == $cid' "$MARKER_PATH" >/dev/null ||
+            fail 'Current MicroShift container ID differs from creation marker; refusing deletion.'
+    fi
 
-    local actual_id api_port raw_kc uid_actual server_actual
-    actual_id=$(docker container inspect --format '{{.Id}}' "$CONTAINER_NAME" 2>/dev/null) ||
-        fail "Unable to inspect container ID for $CONTAINER_NAME."
-    run jq -e --arg cid "$actual_id" '.container_id == $cid' "$MARKER_PATH" >/dev/null ||
-        fail 'Current MicroShift container ID differs from creation marker; refusing deletion.'
+    if run docker volume inspect "$VOLUME_NAME" >/dev/null 2>&1; then
+        volume_exists=true
+        verify_resource_labels volume "$VOLUME_NAME" '.Labels'
+    fi
 
-    api_port=$(container_api_port)
-    raw_kc=$(docker exec "$CONTAINER_NAME" cat /var/lib/microshift/resources/kubeadmin/kubeconfig)
-    mkdir -p "$CLUSTER_CACHE_DIR"
-    VERIFY_CONFIG=$(umask 077; mktemp "$CLUSTER_CACHE_DIR/verify.XXXXXXXX")
-    rewrite_kubeconfig "$raw_kc" "$api_port" "$VERIFY_CONFIG"
+    marker_created=$(run jq -r '.created' "$MARKER_PATH")
+    if [[ "$container_exists" == true ]]; then
+        if [[ "$running" == true && "$marker_created" == true ]]; then
+            if live_out=$(fetch_live_cluster_identity 2>/dev/null); then
+                {
+                    IFS= read -r live_uid || true
+                    IFS= read -r live_server || true
+                } <<< "$live_out"
+                run jq -e --arg uid "$live_uid" --arg server "$live_server" \
+                    '.uid == $uid and .server == $server' "$MARKER_PATH" >/dev/null ||
+                    fail 'Current MicroShift cluster identity differs from creation marker; refusing deletion.'
+            else
+                printf 'WARNING: Owned container %s is unreachable; removing by verified container ID and labels.\n' "$CONTAINER_NAME" >&2
+            fi
+        else
+            printf 'WARNING: Owned container %s is not running or never finished startup; removing by verified container ID and labels.\n' "$CONTAINER_NAME" >&2
+        fi
+        run docker rm -f "$actual_id" >/dev/null
+    fi
 
-    uid_actual=$(run kubectl --kubeconfig "$VERIFY_CONFIG" --context "$KUBE_CONTEXT" --request-timeout="$KUBE_REQUEST_TIMEOUT" get namespace kube-system -o 'jsonpath={.metadata.uid}')
-    server_actual=$(run kubectl --kubeconfig "$VERIFY_CONFIG" --context "$KUBE_CONTEXT" config view --minify -o 'jsonpath={.clusters[0].cluster.server}')
-    run jq -e --arg uid "$uid_actual" --arg server "$server_actual" \
-        '.uid == $uid and .server == $server' "$MARKER_PATH" >/dev/null ||
-        fail 'Current MicroShift cluster identity differs from creation marker; refusing deletion.'
+    if [[ "$volume_exists" == true ]]; then
+        run docker volume rm -f "$VOLUME_NAME" >/dev/null
+    fi
 
-    rm -f "$VERIFY_CONFIG"
-    VERIFY_CONFIG=
-
-    docker rm -f "$CONTAINER_NAME" >/dev/null
-    docker volume rm -f "$VOLUME_NAME" >/dev/null
-    rm -f "$MARKER_PATH" "$KUBECONFIG_PATH" "$CONFIG_DIR/10-ci-override.yaml" "$CONFIG_DIR/99-mirror.conf"
-    rmdir "$CONFIG_DIR" 2>/dev/null || true
-    rmdir "$CLUSTER_CACHE_DIR" 2>/dev/null || true
+    remove_managed_files
     printf 'Owned MicroShift cluster %s is absent.\n' "$CLUSTER_NAME"
 }
 
 case "${1:-}" in
-    -h|--help|'') usage; [[ -n "${1:-}" ]] && exit 0 || exit 2 ;;
+    -h|--help) usage; exit 0 ;;
+    '') usage; exit 1 ;;
     cluster-up) shift; [[ $# -eq 0 ]] || fail 'cluster-up takes no positional arguments.'; cluster_up ;;
     check-cluster) shift; [[ $# -eq 0 ]] || fail 'check-cluster takes no positional arguments.'; check_cluster ;;
     load-images) shift; load_images "$@" ;;
     node-images) shift; [[ $# -eq 0 ]] || fail 'node-images takes no positional arguments.'; node_images ;;
-    teardown) shift; teardown "${1:-}" ;;
+    teardown) shift; [[ $# -le 1 ]] || fail 'teardown takes at most one positional argument.'; teardown "${1:-}" ;;
     *) fail "Unknown command: $1" ;;
 esac

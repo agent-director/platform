@@ -6,6 +6,7 @@ import re
 import shutil
 import stat
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,15 @@ shift 2
 printf '%s\n' "$*" >> "$FAKE_MISE_LOG"
 cmd="$1"
 shift
+
+inspect_labels() {
+  local labels_file="$1"
+  local c r
+  c=$(grep '^agent-director.io/microshift-cluster=' "$labels_file" | head -n1 | cut -d= -f2- || true)
+  r=$(grep '^agent-director.io/root=' "$labels_file" | head -n1 | cut -d= -f2- || true)
+  printf '%s\n%s\n' "$c" "$r"
+}
+
 case "$cmd" in
   jq) exec "$FAKE_JQ" "$@" ;;
   uv)
@@ -55,7 +65,6 @@ case "$cmd" in
     exit 91
     ;;
   kubectl)
-    # Use real kubectl for local kubeconfig manipulation; mock cluster RPCs.
     args=" $* "
     if [[ "$args" == *" config "* ]]; then
       exec "$FAKE_KUBECTL" "$@"
@@ -65,15 +74,18 @@ case "$cmd" in
         printf '%s' "${FAKE_NODE_READY:-True}"
         ;;
       *" get pods -A -o json "*)
-        printf '%s' '{"items":[{"status":{"phase":"Running","containerStatuses":[{"ready":true}]}}]}'
+        default_pods='{"items":[{"status":{"phase":"Running","containerStatuses":[{"ready":true}]}}]}'
+        printf '%s' "${FAKE_PODS_JSON:-$default_pods}"
         ;;
       *" apply -f - "*)
         cat > "$FAKE_APPLIED_MANIFEST"
         ;;
       *" rollout status deployment/local-path-provisioner "*)
+        [[ "${FAKE_ROLLOUT_FAIL:-false}" != true ]] || exit 1
         ;;
       *" get namespace kube-system "*)
         if [[ "$args" == *"/verify."* ]]; then
+          [[ "${FAKE_LIVE_KUBE_FAIL:-false}" != true ]] || exit 1
           printf '%s' "${FAKE_LIVE_UID:-${FAKE_UID:-ms-uid-123}}"
         else
           printf '%s' "${FAKE_UID:-ms-uid-123}"
@@ -85,6 +97,167 @@ case "$cmd" in
         ;;
     esac
     ;;
+  docker)
+    printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
+    state_dir="$FAKE_DOCKER_STATE"
+    mkdir -p "$state_dir/containers" "$state_dir/volumes"
+    sub="${1:-}"
+    shift || true
+    case "$sub" in
+      info)
+        printf '%s %s\n' "${FAKE_DOCKER_OS:-linux}" "${FAKE_DOCKER_ARCH:-x86_64}"
+        ;;
+      volume)
+        action="${1:-}"
+        shift || true
+        case "$action" in
+          create)
+            labels=()
+            while [[ $# -gt 0 ]]; do
+              case "$1" in
+                --label) labels+=("$2"); shift 2 ;;
+                *) vol_name="$1"; shift ;;
+              esac
+            done
+            mkdir -p "$state_dir/volumes/$vol_name"
+            printf '%s\n' "${labels[@]+${labels[@]}}" > "$state_dir/volumes/$vol_name/labels"
+            printf '%s\n' "$vol_name"
+            ;;
+          inspect)
+            fmt=""
+            while [[ $# -gt 0 ]]; do
+              case "$1" in
+                --format) fmt="$2"; shift 2 ;;
+                *) vol_name="$1"; shift ;;
+              esac
+            done
+            [[ -d "$state_dir/volumes/$vol_name" ]] || exit 1
+            if [[ -z "$fmt" ]]; then
+              printf '[{"Name":"%s"}]\n' "$vol_name"
+            else
+              inspect_labels "$state_dir/volumes/$vol_name/labels"
+            fi
+            ;;
+          rm)
+            for arg in "$@"; do
+              [[ "$arg" == -* ]] && continue
+              rm -rf "$state_dir/volumes/$arg"
+            done
+            ;;
+          *) exit 94 ;;
+        esac
+        ;;
+      container)
+        action="${1:-}"
+        shift || true
+        case "$action" in
+          inspect)
+            fmt=""
+            while [[ $# -gt 0 ]]; do
+              case "$1" in
+                --format) fmt="$2"; shift 2 ;;
+                *) cname="$1"; shift ;;
+              esac
+            done
+            [[ -d "$state_dir/containers/$cname" ]] || exit 1
+            if [[ -z "$fmt" ]]; then
+              printf '[{"Id":"%s"}]\n' "$(cat "$state_dir/containers/$cname/id")"
+            elif [[ "$fmt" == *"{{.Id}}"* && "$fmt" == *"{{.State.Running}}"* ]]; then
+              running=$(cat "$state_dir/containers/$cname/running" 2>/dev/null || printf 'true')
+              printf '%s %s\n' "$(cat "$state_dir/containers/$cname/id")" "$running"
+            elif [[ "$fmt" == "{{.State.Running}}" ]]; then
+              cat "$state_dir/containers/$cname/running" 2>/dev/null || printf 'true\n'
+            elif [[ "$fmt" == "{{.Id}}" ]]; then
+              cat "$state_dir/containers/$cname/id"
+            else
+              inspect_labels "$state_dir/containers/$cname/labels"
+            fi
+            ;;
+          *) exit 95 ;;
+        esac
+        ;;
+      run)
+        cname=""
+        port_spec=""
+        labels=()
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            -d|--privileged) shift ;;
+            --name) cname="$2"; shift 2 ;;
+            --hostname) shift 2 ;;
+            --label) labels+=("$2"); shift 2 ;;
+            -p) port_spec="$2"; shift 2 ;;
+            -v) shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        mkdir -p "$state_dir/containers/$cname"
+        cid="cid-${cname}-1234567890"
+        printf '%s\n' "$cid" > "$state_dir/containers/$cname/id"
+        printf '%s\n' "${labels[@]+${labels[@]}}" > "$state_dir/containers/$cname/labels"
+        printf '%s\n' "${port_spec%:*}" > "$state_dir/containers/$cname/port"
+        if [[ "${FAKE_RUN_FAIL_AFTER_CREATE:-false}" == true ]]; then
+          printf 'false\n' > "$state_dir/containers/$cname/running"
+          printf 'simulated port bind failure after container create\n' >&2
+          exit 125
+        fi
+        printf 'true\n' > "$state_dir/containers/$cname/running"
+        printf '%s\n' "$cid"
+        ;;
+      port)
+        cname="$1"
+        [[ "$(cat "$state_dir/containers/$cname/running" 2>/dev/null || printf 'true')" == true ]] || exit 1
+        cat "$state_dir/containers/$cname/port"
+        ;;
+      exec)
+        if [[ "${1:-}" == -i ]]; then shift; fi
+        cname="$1"
+        shift
+        [[ "$(cat "$state_dir/containers/$cname/running" 2>/dev/null || printf 'true')" == true ]] || exit 1
+        case "$*" in
+          "sh -c systemctl is-active --quiet microshift && test -s /var/lib/microshift/resources/kubeadmin/kubeconfig")
+            [[ "${FAKE_SYSTEMD_READY:-true}" == true ]] || exit 1
+            ;;
+          "cat /var/lib/microshift/resources/kubeadmin/kubeconfig")
+            printf '%s' "${FAKE_RAW_KUBECONFIG_CONTENT}"
+            ;;
+          "podman load")
+            cat > "$FAKE_PODMAN_LOAD_IN"
+            printf 'Loaded image(s)\n'
+            ;;
+          "crictl images -o json")
+            printf '%s' "${FAKE_CRICTL_JSON}"
+            ;;
+          *)
+            printf 'unexpected docker exec: %s\n' "$*" >&2
+            exit 96
+            ;;
+        esac
+        ;;
+      save)
+        printf 'SAVED:%s\n' "$*"
+        ;;
+      rm)
+        for arg in "$@"; do
+          [[ "$arg" == -* ]] && continue
+          if [[ -d "$state_dir/containers/$arg" ]]; then
+            rm -rf "$state_dir/containers/$arg"
+          else
+            for d in "$state_dir/containers"/*; do
+              [[ -f "$d/id" ]] || continue
+              if [[ "$(cat "$d/id")" == "$arg" ]]; then
+                rm -rf "$d"
+              fi
+            done
+          fi
+        done
+        ;;
+      *)
+        printf 'unexpected docker subcommand: %s\n' "$sub" >&2
+        exit 97
+        ;;
+    esac
+    ;;
   *)
     printf 'unexpected mise command: %s\n' "$cmd" >&2
     exit 93
@@ -92,166 +265,23 @@ case "$cmd" in
 esac
 """
 
-FAKE_DOCKER = r"""#!/bin/bash
-set -euo pipefail
-printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
-state_dir="$FAKE_DOCKER_STATE"
-mkdir -p "$state_dir/containers" "$state_dir/volumes"
 
-sub="${1:-}"
-shift || true
-case "$sub" in
-  info)
-    if [[ "$*" == *"OSType"* ]]; then
-      printf '%s\n' "${FAKE_DOCKER_OS:-linux}"
-    elif [[ "$*" == *"Architecture"* ]]; then
-      printf '%s\n' "${FAKE_DOCKER_ARCH:-x86_64}"
-    else
-      printf 'unknown info format: %s\n' "$*" >&2
-      exit 1
-    fi
-    ;;
-  volume)
-    action="${1:-}"
-    shift || true
-    case "$action" in
-      create)
-        labels=()
-        while [[ $# -gt 0 ]]; do
-          case "$1" in
-            --label) labels+=("$2"); shift 2 ;;
-            *) vol_name="$1"; shift ;;
-          esac
-        done
-        mkdir -p "$state_dir/volumes/$vol_name"
-        printf '%s\n' "${labels[@]+${labels[@]}}" > "$state_dir/volumes/$vol_name/labels"
-        printf '%s\n' "$vol_name"
-        ;;
-      inspect)
-        fmt=""
-        while [[ $# -gt 0 ]]; do
-          case "$1" in
-            --format) fmt="$2"; shift 2 ;;
-            *) vol_name="$1"; shift ;;
-          esac
-        done
-        [[ -d "$state_dir/volumes/$vol_name" ]] || exit 1
-        if [[ -z "$fmt" ]]; then
-          printf '[{"Name":"%s"}]\n' "$vol_name"
-        elif [[ "$fmt" == *"microshift-cluster"* ]]; then
-          grep '^agent-director.io/microshift-cluster=' "$state_dir/volumes/$vol_name/labels" | head -n1 | cut -d= -f2- || true
-        elif [[ "$fmt" == *"agent-director.io/root"* ]]; then
-          grep '^agent-director.io/root=' "$state_dir/volumes/$vol_name/labels" | head -n1 | cut -d= -f2- || true
-        fi
-        ;;
-      rm)
-        for arg in "$@"; do
-          [[ "$arg" == -* ]] && continue
-          rm -rf "$state_dir/volumes/$arg"
-        done
-        ;;
-      *)
-        exit 94
-        ;;
-    esac
-    ;;
-  container)
-    action="${1:-}"
-    shift || true
-    case "$action" in
-      inspect)
-        fmt=""
-        while [[ $# -gt 0 ]]; do
-          case "$1" in
-            --format) fmt="$2"; shift 2 ;;
-            *) cname="$1"; shift ;;
-          esac
-        done
-        [[ -d "$state_dir/containers/$cname" ]] || exit 1
-        if [[ -z "$fmt" ]]; then
-          printf '[{"Id":"%s"}]\n' "$(cat "$state_dir/containers/$cname/id")"
-        elif [[ "$fmt" == "{{.Id}}" ]]; then
-          cat "$state_dir/containers/$cname/id"
-        elif [[ "$fmt" == *"microshift-cluster"* ]]; then
-          grep '^agent-director.io/microshift-cluster=' "$state_dir/containers/$cname/labels" | head -n1 | cut -d= -f2- || true
-        elif [[ "$fmt" == *"agent-director.io/root"* ]]; then
-          grep '^agent-director.io/root=' "$state_dir/containers/$cname/labels" | head -n1 | cut -d= -f2- || true
-        fi
-        ;;
-      *)
-        exit 95
-        ;;
-    esac
-    ;;
-  run)
-    cname=""
-    port_spec=""
-    labels=()
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        -d|--privileged) shift ;;
-        --name) cname="$2"; shift 2 ;;
-        --hostname) shift 2 ;;
-        --label) labels+=("$2"); shift 2 ;;
-        -p) port_spec="$2"; shift 2 ;;
-        -v) shift 2 ;;
-        *) shift ;;
-      esac
-    done
-    mkdir -p "$state_dir/containers/$cname"
-    cid="cid-${cname}-1234567890"
-    printf '%s\n' "$cid" > "$state_dir/containers/$cname/id"
-    printf '%s\n' "${labels[@]+${labels[@]}}" > "$state_dir/containers/$cname/labels"
-    host_bind="${port_spec%:*}"
-    printf '%s\n' "$host_bind" > "$state_dir/containers/$cname/port"
-    printf '%s\n' "$cid"
-    ;;
-  port)
-    cname="$1"
-    cat "$state_dir/containers/$cname/port"
-    ;;
-  exec)
-    if [[ "${1:-}" == -i ]]; then shift; fi
-    cname="$1"
-    shift
-    case "$*" in
-      "systemctl is-active --quiet microshift") exit 0 ;;
-      "test -s /var/lib/microshift/resources/kubeadmin/kubeconfig") exit 0 ;;
-      "cat /var/lib/microshift/resources/kubeadmin/kubeconfig")
-        printf '%s' "${FAKE_RAW_KUBECONFIG_CONTENT}"
-        ;;
-      "podman load")
-        cat > "$FAKE_PODMAN_LOAD_IN"
-        printf 'Loaded image(s)\n'
-        ;;
-      "crictl images -o json")
-        printf '%s' "${FAKE_CRICTL_JSON}"
-        ;;
-      *)
-        printf 'unexpected docker exec: %s\n' "$*" >&2
-        exit 96
-        ;;
-    esac
-    ;;
-  save)
-    printf 'SAVED:%s\n' "$*"
-    ;;
-  rm)
-    for arg in "$@"; do
-      [[ "$arg" == -* ]] && continue
-      rm -rf "$state_dir/containers/$arg"
-    done
-    ;;
-  *)
-    printf 'unexpected docker subcommand: %s\n' "$sub" >&2
-    exit 97
-    ;;
-esac
-"""
+def _resolve_tool(name: str) -> str:
+    found = shutil.which(name)
+    if found is not None:
+        return found
+    resolved = subprocess.run(
+        ["mise", "which", name],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=REPO_ROOT,
+    )
+    return resolved.stdout.strip()
 
 
 class MicroShiftHarness:
-    """Isolated worktree with fake docker and mise shims."""
+    """Isolated worktree with fake mise shim (mocking docker, kubectl RPCs, uv)."""
 
     def __init__(self, tmp_path: Path) -> None:
         self.root = tmp_path / "repo"
@@ -275,40 +305,16 @@ class MicroShiftHarness:
         mise_bin.write_text(FAKE_MISE, encoding="utf-8")
         mise_bin.chmod(0o755)
 
-        docker_bin = self.bin_dir / "docker"
-        docker_bin.write_text(FAKE_DOCKER, encoding="utf-8")
-        docker_bin.chmod(0o755)
-
-        jq_path = shutil.which("jq")
-        kubectl_path = shutil.which("kubectl")
-        if kubectl_path is None:
-            resolved = subprocess.run(
-                ["mise", "which", "kubectl"],
-                capture_output=True,
-                text=True,
-                check=True,
-                cwd=REPO_ROOT,
-            )
-            kubectl_path = resolved.stdout.strip()
-        if jq_path is None:
-            resolved = subprocess.run(
-                ["mise", "which", "jq"],
-                capture_output=True,
-                text=True,
-                check=True,
-                cwd=REPO_ROOT,
-            )
-            jq_path = resolved.stdout.strip()
-
         self.env: dict[str, str] = {
             "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
             "HOME": str(tmp_path / "home"),
             "KUBECONFIG": str(self.global_kubeconfig),
+            "CI": "true",
             "CLUSTER_NAME": "ci-unit",
             "WAIT_ATTEMPTS": "2",
             "WAIT_INTERVAL": "0",
-            "FAKE_JQ": jq_path,
-            "FAKE_KUBECTL": kubectl_path,
+            "FAKE_JQ": _resolve_tool("jq"),
+            "FAKE_KUBECTL": _resolve_tool("kubectl"),
             "FAKE_DOCKER_STATE": str(self.state_dir),
             "FAKE_DOCKER_LOG": str(self.docker_log),
             "FAKE_MISE_LOG": str(self.mise_log),
@@ -320,11 +326,17 @@ class MicroShiftHarness:
         (tmp_path / "home").mkdir()
 
     def run(
-        self, *args: str, env_override: dict[str, str] | None = None
+        self,
+        *args: str,
+        env_override: Mapping[str, str | None] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = dict(self.env)
         if env_override:
-            env.update(env_override)
+            for k, v in env_override.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
         return subprocess.run(
             [str(self.root / "tools" / "scripts" / "microshift.sh"), *args],
             cwd=self.root,
@@ -340,6 +352,16 @@ class MicroShiftHarness:
             return []
         return self.docker_log.read_text(encoding="utf-8").splitlines()
 
+    def temp_files_under_cache(self) -> list[Path]:
+        cache_dir = self.root / ".cache"
+        if not cache_dir.exists():
+            return []
+        return [
+            p
+            for p in cache_dir.rglob("*")
+            if p.name.startswith((".tmp.", ".kubeconfig.", "verify."))
+        ]
+
     def seed_foreign_cluster(self, container: str, volume: str) -> None:
         cdir = self.state_dir / "containers" / container
         vdir = self.state_dir / "volumes" / volume
@@ -351,6 +373,7 @@ class MicroShiftHarness:
             encoding="utf-8",
         )
         (cdir / "port").write_text("127.0.0.1:26443\n", encoding="utf-8")
+        (cdir / "running").write_text("true\n", encoding="utf-8")
         (vdir / "labels").write_text(
             "agent-director.io/microshift-cluster=other\nagent-director.io/root=/elsewhere\n",
             encoding="utf-8",
@@ -368,6 +391,7 @@ def test_cluster_up_hardened_scc_mounts_ca_and_atomic_files(
     stage_file = tmp_path / "stage.txt"
     result = harness.run("cluster-up", env_override={"STAGE_FILE": str(stage_file)})
     assert result.returncode == 0, result.stderr
+    assert harness.temp_files_under_cache() == []
 
     # Global kubeconfig stays untouched.
     assert harness.global_kubeconfig.read_text(encoding="utf-8") == "global-untouched\n"
@@ -467,6 +491,7 @@ def test_cluster_up_hardened_scc_mounts_ca_and_atomic_files(
 
     cm = by_kind[("ConfigMap", "local-path-config")]
     helper_pod = yaml.safe_load(cm["data"]["helperPod.yaml"])
+    assert helper_pod["spec"]["automountServiceAccountToken"] is False
     assert "serviceAccountName" not in helper_pod["spec"]
     assert "@sha256:" in helper_pod["spec"]["containers"][0]["image"]
     assert (
@@ -483,9 +508,28 @@ def test_cluster_up_hardened_scc_mounts_ca_and_atomic_files(
     )
 
 
-def test_cluster_up_refuses_reuse_cluster_and_non_amd64(
+def test_cluster_up_refuses_non_ci_reuse_cluster_and_non_amd64(
     harness: MicroShiftHarness,
 ) -> None:
+    res_non_ci = harness.run(
+        "cluster-up", env_override={"CI": None, "GITHUB_ACTIONS": None}
+    )
+    assert res_non_ci.returncode != 0
+    assert "CI-only" in res_non_ci.stderr
+    assert not any(c.startswith("run ") for c in harness.docker_commands)
+
+    res_override = harness.run(
+        "cluster-up",
+        env_override={
+            "CI": None,
+            "GITHUB_ACTIONS": None,
+            "ALLOW_NON_CI_MICROSHIFT": "true",
+        },
+    )
+    assert res_override.returncode == 0, res_override.stderr
+    assert "WARNING:" in res_override.stderr
+    assert harness.run("teardown", "ci-unit").returncode == 0
+
     res_reuse = harness.run("cluster-up", env_override={"REUSE_CLUSTER": "true"})
     assert res_reuse.returncode != 0
     assert "REUSE_CLUSTER" in res_reuse.stderr
@@ -497,6 +541,104 @@ def test_cluster_up_refuses_reuse_cluster_and_non_amd64(
     res_os = harness.run("cluster-up", env_override={"FAKE_DOCKER_OS": "darwin"})
     assert res_os.returncode != 0
     assert "Linux" in res_os.stderr
+
+
+@pytest.mark.parametrize(
+    "failure_env",
+    [
+        {"FAKE_RUN_FAIL_AFTER_CREATE": "true"},
+        {"FAKE_SYSTEMD_READY": "false"},
+        {"FAKE_NODE_READY": "False"},
+        {"FAKE_PODS_JSON": json.dumps({"items": []})},
+        {
+            "FAKE_PODS_JSON": json.dumps(
+                {
+                    "items": [
+                        {
+                            "status": {
+                                "phase": "Pending",
+                                "containerStatuses": [{"ready": False}],
+                            }
+                        }
+                    ]
+                }
+            )
+        },
+        {"FAKE_ROLLOUT_FAIL": "true"},
+    ],
+)
+def test_cluster_up_rolls_back_created_resources_on_crash(
+    harness: MicroShiftHarness, failure_env: dict[str, str]
+) -> None:
+    harness.seed_foreign_cluster("microshift-foreign", "microshift-foreign-storage")
+    res = harness.run("cluster-up", env_override=failure_env)
+    assert res.returncode != 0
+
+    # Newly created container, volume, marker, kubeconfig, and temp files are cleaned up.
+    assert not (harness.state_dir / "containers" / "microshift-ci-unit").exists()
+    assert not (harness.state_dir / "volumes" / "microshift-ci-unit-storage").exists()
+    assert not (harness.root / ".cache" / "microshift" / "ci-unit.json").exists()
+    assert not (
+        harness.root / ".cache" / "clusters" / "ci-unit" / "kubeconfig"
+    ).exists()
+    assert harness.temp_files_under_cache() == []
+
+    # Unrelated cluster is untouched.
+    assert (harness.state_dir / "containers" / "microshift-foreign").exists()
+    assert (harness.state_dir / "volumes" / "microshift-foreign-storage").exists()
+
+
+def test_cluster_up_tolerates_succeeded_pods(harness: MicroShiftHarness) -> None:
+    pods = {
+        "items": [
+            {
+                "status": {
+                    "phase": "Running",
+                    "containerStatuses": [{"ready": True}],
+                }
+            },
+            {
+                "status": {
+                    "phase": "Succeeded",
+                    "containerStatuses": [{"ready": False}],
+                }
+            },
+        ]
+    }
+    res = harness.run("cluster-up", env_override={"FAKE_PODS_JSON": json.dumps(pods)})
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize(
+    "collision", ["container", "volume", "marker", "kubeconfig", "kind_marker"]
+)
+def test_cluster_up_refuses_existing_resources_or_stale_marker(
+    harness: MicroShiftHarness, collision: str
+) -> None:
+    if collision == "container":
+        harness.seed_foreign_cluster("microshift-ci-unit", "unrelated-vol")
+    elif collision == "volume":
+        harness.seed_foreign_cluster("unrelated-c", "microshift-ci-unit-storage")
+    elif collision == "kubeconfig":
+        kc = harness.root / ".cache" / "clusters" / "ci-unit" / "kubeconfig"
+        kc.parent.mkdir(parents=True, exist_ok=True)
+        kc.write_text("kind-kubeconfig\n", encoding="utf-8")
+    elif collision == "kind_marker":
+        km = harness.root / ".cache" / "kind" / "ci-unit.json"
+        km.parent.mkdir(parents=True, exist_ok=True)
+        km.write_text('{"created":true}\n', encoding="utf-8")
+    else:
+        marker = harness.root / ".cache" / "microshift" / "ci-unit.json"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text('{"created":true}\n', encoding="utf-8")
+
+    res = harness.run("cluster-up")
+    assert res.returncode != 0
+    assert not any(c.startswith("run ") for c in harness.docker_commands)
+    if collision == "kubeconfig":
+        assert (
+            harness.root / ".cache" / "clusters" / "ci-unit" / "kubeconfig"
+        ).read_text(encoding="utf-8") == "kind-kubeconfig\n"
 
 
 def test_symlink_refused_on_cluster_up_and_teardown(
@@ -538,6 +680,8 @@ def test_teardown_cleans_only_owned_cluster_and_preserves_unrelated_clusters(
 
     res = harness.run("teardown", "ci-unit")
     assert res.returncode == 0, res.stderr
+    assert harness.temp_files_under_cache() == []
+    assert "rm -f cid-microshift-ci-unit-1234567890" in harness.docker_commands
 
     # Owned container, volume, marker, and kubeconfig are gone.
     assert not (harness.state_dir / "containers" / "microshift-ci-unit").exists()
@@ -555,33 +699,172 @@ def test_teardown_cleans_only_owned_cluster_and_preserves_unrelated_clusters(
     assert not any("prune" in c for c in harness.docker_commands)
 
 
-@pytest.mark.parametrize("tamper", ["container_id", "uid", "label"])
-def test_teardown_refuses_mismatched_identity_or_label(
+@pytest.mark.parametrize("crash_state", ["stopped", "unreachable_api", "interrupted"])
+def test_teardown_cleans_crashed_or_stopped_owned_container(
+    harness: MicroShiftHarness, crash_state: str
+) -> None:
+    harness.seed_foreign_cluster("microshift-foreign", "microshift-foreign-storage")
+    assert harness.run("cluster-up").returncode == 0
+
+    env_override: dict[str, str] = {}
+    if crash_state == "stopped":
+        (
+            harness.state_dir / "containers" / "microshift-ci-unit" / "running"
+        ).write_text("false\n", encoding="utf-8")
+    elif crash_state == "unreachable_api":
+        env_override["FAKE_LIVE_KUBE_FAIL"] = "true"
+    else:
+        marker_path = harness.root / ".cache" / "microshift" / "ci-unit.json"
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        marker["created"] = False
+        marker["uid"] = ""
+        marker["server"] = ""
+        marker_path.write_text(json.dumps(marker) + "\n", encoding="utf-8")
+
+    res = harness.run("teardown", "ci-unit", env_override=env_override)
+    assert res.returncode == 0, res.stderr
+    assert "WARNING:" in res.stderr
+    assert harness.temp_files_under_cache() == []
+    assert not (harness.state_dir / "containers" / "microshift-ci-unit").exists()
+    assert not (harness.state_dir / "volumes" / "microshift-ci-unit-storage").exists()
+    assert not (harness.root / ".cache" / "microshift" / "ci-unit.json").exists()
+    assert (harness.state_dir / "containers" / "microshift-foreign").exists()
+    assert (harness.state_dir / "volumes" / "microshift-foreign-storage").exists()
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "container_id",
+        "uid",
+        "container_label",
+        "volume_label",
+        "server",
+        "missing_marker",
+        "malformed_marker",
+    ],
+)
+def test_teardown_refuses_mismatched_identity_label_or_marker(
     harness: MicroShiftHarness, tamper: str
 ) -> None:
     assert harness.run("cluster-up").returncode == 0
     env_override: dict[str, str] = {}
+    marker_path = harness.root / ".cache" / "microshift" / "ci-unit.json"
+
     if tamper == "container_id":
         (harness.state_dir / "containers" / "microshift-ci-unit" / "id").write_text(
             "different-cid\n", encoding="utf-8"
         )
     elif tamper == "uid":
         env_override["FAKE_LIVE_UID"] = "different-uid"
-    else:
+    elif tamper == "container_label":
         (harness.state_dir / "containers" / "microshift-ci-unit" / "labels").write_text(
             "agent-director.io/microshift-cluster=ci-unit\nagent-director.io/root=/foreign\n",
             encoding="utf-8",
         )
+    elif tamper == "volume_label":
+        (
+            harness.state_dir / "volumes" / "microshift-ci-unit-storage" / "labels"
+        ).write_text(
+            "agent-director.io/microshift-cluster=ci-unit\nagent-director.io/root=/foreign\n",
+            encoding="utf-8",
+        )
+    elif tamper == "server":
+        (harness.state_dir / "containers" / "microshift-ci-unit" / "port").write_text(
+            "127.0.0.1:26443\n", encoding="utf-8"
+        )
+    elif tamper == "missing_marker":
+        marker_path.unlink()
+    else:
+        marker_path.write_text('{"created":true,"name":"wrong"}\n', encoding="utf-8")
 
     res = harness.run("teardown", "ci-unit", env_override=env_override)
     assert res.returncode != 0
     assert (harness.state_dir / "containers" / "microshift-ci-unit").exists()
-    assert (harness.root / ".cache" / "microshift" / "ci-unit.json").exists()
+    assert (harness.state_dir / "volumes" / "microshift-ci-unit-storage").exists()
+
+
+def test_kubeconfig_tls_ca_and_loopback_guards(harness: MicroShiftHarness) -> None:
+    missing_ca = FAKE_RAW_KUBECONFIG.replace(
+        "    certificate-authority-data: Q0EtREFUQQ==\n", ""
+    )
+    res_ca = harness.run(
+        "cluster-up", env_override={"FAKE_RAW_KUBECONFIG_CONTENT": missing_ca}
+    )
+    assert res_ca.returncode != 0
+    assert "certificate-authority-data" in res_ca.stderr
+    assert harness.temp_files_under_cache() == []
+
+    insecure_kc = FAKE_RAW_KUBECONFIG.replace(
+        "    server: https://localhost:6443\n",
+        "    insecure-skip-tls-verify: true\n    server: https://localhost:6443\n",
+    )
+    res_ins = harness.run(
+        "cluster-up", env_override={"FAKE_RAW_KUBECONFIG_CONTENT": insecure_kc}
+    )
+    assert res_ins.returncode != 0
+    assert "insecure-skip-tls-verify" in res_ins.stderr
+    assert harness.temp_files_under_cache() == []
+
+    # Non-loopback container port fails check-cluster.
+    assert harness.run("cluster-up").returncode == 0
+    (harness.state_dir / "containers" / "microshift-ci-unit" / "port").write_text(
+        "0.0.0.0:16443\n", encoding="utf-8"
+    )
+    res_port = harness.run("check-cluster")
+    assert res_port.returncode != 0
+    assert "127.0.0.1" in res_port.stderr
+
+    # Non-loopback cached kubeconfig server fails check-cluster.
+    (harness.state_dir / "containers" / "microshift-ci-unit" / "port").write_text(
+        "127.0.0.1:16443\n", encoding="utf-8"
+    )
+    kc_path = harness.root / ".cache" / "clusters" / "ci-unit" / "kubeconfig"
+    kc_path.write_text(
+        kc_path.read_text(encoding="utf-8").replace(
+            "https://127.0.0.1:16443", "https://10.0.0.5:16443"
+        ),
+        encoding="utf-8",
+    )
+    res_srv = harness.run("check-cluster")
+    assert res_srv.returncode != 0
+    assert "127.0.0.1" in res_srv.stderr
+
+
+@pytest.mark.parametrize(
+    ("args", "env_override", "expected_rc"),
+    [
+        ((), {}, 1),
+        (("--help",), {}, 0),
+        (("bogus",), {}, 1),
+        (("cluster-up", "extra"), {}, 1),
+        (("teardown", "ci-unit", "extra"), {}, 1),
+        (("cluster-up",), {"CLUSTER_NAME": ""}, 1),
+        (("cluster-up",), {"CLUSTER_NAME": "Bad_Name"}, 1),
+        (("cluster-up",), {"CLUSTER_NAME": "a" * 64}, 1),
+        (("cluster-up",), {"KUBE_CONTEXT": "kind-ci-unit"}, 1),
+        (("cluster-up",), {"MICROSHIFT_API_PORT": "80"}, 1),
+        (("cluster-up",), {"MICROSHIFT_API_PORT": "notaport"}, 1),
+        (("cluster-up",), {"WAIT_ATTEMPTS": "0"}, 1),
+        (("check-cluster",), {}, 1),
+        (("load-images",), {}, 1),
+    ],
+)
+def test_cli_and_input_validation_guards(
+    harness: MicroShiftHarness,
+    args: tuple[str, ...],
+    env_override: dict[str, str],
+    expected_rc: int,
+) -> None:
+    res = harness.run(*args, env_override=env_override)
+    assert res.returncode == expected_rc
+    assert not any(c.startswith("run ") for c in harness.docker_commands)
 
 
 def test_check_cluster_and_load_images(harness: MicroShiftHarness) -> None:
     assert harness.run("cluster-up").returncode == 0
     assert harness.run("check-cluster").returncode == 0
+    assert harness.temp_files_under_cache() == []
 
     bad = harness.run("check-cluster", env_override={"FAKE_LIVE_UID": "other-uid"})
     assert bad.returncode != 0
@@ -652,18 +935,22 @@ def test_renovate_tracks_microshift_pinned_images_without_double_match() -> None
     script_text = SCRIPT_SOURCE.read_text(encoding="utf-8")
     rel_path = "tools/scripts/microshift.sh"
 
-    # Generic # renovate: manager must not match microshift.sh (no double-match).
-    generic_pattern = renovate["customManagers"][0]["matchStrings"][0].replace(
-        "(?<", "(?P<"
-    )
+    # Generic # renovate: manager (found by pattern, not index) must not double-match.
+    generic_managers = [
+        m
+        for m in renovate["customManagers"]
+        if any("# renovate: datasource=" in s for s in m.get("matchStrings", []))
+    ]
+    assert len(generic_managers) == 1
+    generic_pattern = generic_managers[0]["matchStrings"][0].replace("(?<", "(?P<")
     assert re.findall(generic_pattern, script_text) == []
 
     # Dedicated microshift.sh manager extracts all 3 digest-pinned images.
     (manager,) = [
         m
         for m in renovate["customManagers"]
-        if any(re.search(p.strip("/"), rel_path) for p in m["managerFilePatterns"])
-        and m is not renovate["customManagers"][0]
+        if m is not generic_managers[0]
+        and any(re.search(p.strip("/"), rel_path) for p in m["managerFilePatterns"])
     ]
     assert manager["datasourceTemplate"] == "docker"
     (pattern,) = manager["matchStrings"]
@@ -677,29 +964,48 @@ def test_renovate_tracks_microshift_pinned_images_without_double_match() -> None
     for m in matches:
         assert re.fullmatch(r"sha256:[0-9a-f]{64}", m["currentDigest"])
 
-    # Package rule for quay.io/minc-org/minc sets timestamp-optional and orders -amd64 tags.
-    minc_rules = [
+    # Both microshift-ci packageRules group cleanly and disable automerge.
+    ms_rules = [
         r
         for r in renovate["packageRules"]
-        if "quay.io/minc-org/minc" in r.get("matchPackageNames", [])
+        if "tools/scripts/microshift.sh" in r.get("matchFileNames", [])
     ]
-    assert len(minc_rules) == 1
-    minc_rule = minc_rules[0]
+    assert len(ms_rules) == 2
+    for rule in ms_rules:
+        assert rule["groupName"] == "microshift-ci"
+        assert rule["automerge"] is False
+        assert rule["matchManagers"] == ["custom.regex"]
+
+    (minc_rule,) = [
+        r for r in ms_rules if "quay.io/minc-org/minc" in r.get("matchPackageNames", [])
+    ]
     assert minc_rule["minimumReleaseAgeBehaviour"] == "timestamp-optional"
     versioning = minc_rule["versioning"]
     assert versioning.startswith("regex:")
     vpat = re.compile(versioning.removeprefix("regex:").replace("(?<", "(?P<"))
     assert vpat.search(by_dep["quay.io/minc-org/minc"]["currentValue"]) is not None
 
-    def parse(tag: str) -> tuple[int, ...]:
+    def parse(tag: str) -> tuple[int, int, int, int, tuple[int, ...]]:
         m = vpat.search(tag)
         assert m is not None, tag
-        return tuple(int(m[k]) for k in ("major", "minor", "patch", "build"))
+        prerelease = m["prerelease"]
+        if prerelease is None:
+            return (
+                int(m["major"]),
+                int(m["minor"]),
+                int(m["patch"]),
+                1,
+                (int(m["build"]),),
+            )
+        tail = tuple(int(p) for p in prerelease.split(".")[1:])
+        return (int(m["major"]), int(m["minor"]), int(m["patch"]), 0, tail)
 
     assert (
         parse("4.22.0-okd-scos.ec.9-amd64")
         < parse("4.22.0-okd-scos.ec.10-amd64")
         < parse("4.22.0-okd-scos.ec.11-amd64")
+        < parse("4.22.0-okd-scos.0-amd64")
+        < parse("4.22.0-okd-scos.1-amd64")
         < parse("4.23.0-okd-scos.0-amd64")
     )
     assert vpat.search("4.22.0-okd-scos.ec.10-arm64") is None
