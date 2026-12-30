@@ -4435,6 +4435,7 @@ def test_migrator_validation_allows_the_budget_limit_and_a_disabled_migrator(
             "dbMigrator.enabled": False,
             "vikunja.enabled": False,
             "unifiedApi.replicaCount": 2,
+            "caddyTailscale.tailnet": "example.ts.net",
         },
         without_recipients=True,
     )
@@ -4457,7 +4458,11 @@ def test_recipient_schema_rules(chart_dir: str) -> None:
     assert SCHEMA_ERROR in render_error(chart, {"dbMigrator.lockTimeoutSeconds": "abc"})
     render(
         chart,
-        {"dbMigrator.enabled": False, "vikunja.enabled": False},
+        {
+            "dbMigrator.enabled": False,
+            "vikunja.enabled": False,
+            "caddyTailscale.tailnet": "example.ts.net",
+        },
         json_settings={"dbMigrator.backupEncryption.recipients": []},
         without_recipients=True,
     )
@@ -6393,7 +6398,11 @@ def test_vikunja_requires_the_migrator_and_names_the_way_out(chart_dir: str) -> 
     # Earlier messages still win.
     error = render_error(Path(chart_dir), {"rustfs.enabled": False})
     assert "dbMigrator.enabled requires rustfs.enabled=true" in error
-    both_off = {"dbMigrator.enabled": False, "vikunja.enabled": False}
+    both_off = {
+        "dbMigrator.enabled": False,
+        "vikunja.enabled": False,
+        "caddyTailscale.tailnet": "example.ts.net",
+    }
     render(Path(chart_dir), both_off, without_recipients=True)
     advice = (Path(chart_dir) / "templates/rustfs-secret.yaml").read_text()
     assert "dbMigrator.enabled=false and vikunja.enabled=false" in advice
@@ -6601,3 +6610,43 @@ def test_sandboxed_containers_is_off_by_default_and_opt_in(chart_dir: str) -> No
     for kind, name in KATA_RESOURCES:
         obj = resource(enabled_docs, kind, name)
         assert obj["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+
+
+def test_unified_api_public_origin_and_absent_allowed_origins(chart_dir: str) -> None:
+    chart = Path(chart_dir)
+    expected_host = (
+        f"{NAMESPACE}-platform-{hashlib.sha256(RELEASE.encode()).hexdigest()[:4]}"
+    )
+
+    default_docs = render(chart, {"caddyTailscale.tailnet": "corp.ts.net"})
+    default_api = resource(default_docs, "Deployment", workload("unified-api"))["spec"][
+        "template"
+    ]["spec"]["containers"][0]
+    default_env = environment(default_api)
+    assert default_env["PUBLIC_ORIGIN"] == f"https://{expected_host}.corp.ts.net"
+    assert "ALLOWED_ORIGINS" not in default_env
+
+    kind_docs = render(chart, values_files=(chart / "values-kind.yaml",))
+    kind_api = resource(kind_docs, "Deployment", workload("unified-api"))["spec"][
+        "template"
+    ]["spec"]["containers"][0]
+    kind_env = environment(kind_api)
+    assert kind_env["PUBLIC_ORIGIN"] == f"https://{expected_host}.kind.test.ts.net"
+    assert "ALLOWED_ORIGINS" not in kind_env
+
+    disabled_no_tailnet = render(
+        chart,
+        {"caddyTailscale.enabled": False, "caddyTailscale.tailnet": ""},
+    )
+    disabled_api = resource(disabled_no_tailnet, "Deployment", workload("unified-api"))[
+        "spec"
+    ]["template"]["spec"]["containers"][0]
+    disabled_env = environment(disabled_api)
+    assert "PUBLIC_ORIGIN" not in disabled_env
+    assert "ALLOWED_ORIGINS" not in disabled_env
+
+    error = render_error(
+        chart,
+        {"caddyTailscale.enabled": True, "caddyTailscale.tailnet": ""},
+    )
+    assert "caddyTailscale.tailnet is required" in error

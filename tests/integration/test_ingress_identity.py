@@ -46,7 +46,7 @@ LOGIN_HEADER = "Tailscale-User-Login"
 FORGED = {LOGIN_HEADER: ADMIN}
 WORKFLOW: dict[str, object] = {"name": "identity", "args": {}}
 STATE_PATH = "/api/workflows/x/state"
-NOT_ADMIN = {"detail": "Admin privileges required"}
+NOT_ADMIN = {"detail": "Admin privileges required", "code": "forbidden"}
 
 POLICY_TIMEOUT = 60.0
 # A policy applies to new connections only. This listener opens one for each request, so a short

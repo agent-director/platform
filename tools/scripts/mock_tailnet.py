@@ -71,7 +71,7 @@ PROBE_PATH = "/api/workflows/probe/state"
 # What a browser sends: the firewall inspects the agent, and the API wants the other on changes.
 CLIENT_HEADERS = {
     "User-Agent": "Mozilla/5.0",
-    "X-Requested-With": "XMLHttpRequest",
+    "X-Platform-CSRF": "1",
 }
 
 # Headscale accepts a key for 30 days. A replacement restarts its readers, so keys are kept.
