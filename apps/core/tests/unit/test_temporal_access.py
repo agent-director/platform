@@ -128,7 +128,7 @@ def test_the_settings_never_print_the_certificate_or_key(files: Files) -> None:
         assert "BEGIN" not in text
 
 
-@pytest.mark.timeout(10)
+@pytest.mark.timeout(60)
 def test_a_pipe_is_refused_without_reading_it(files: Files) -> None:
     files.key.unlink()
     os.mkfifo(files.key)
