@@ -1708,16 +1708,24 @@ def test_review_counts_fixable_findings_as_information(
 
 
 COMMIT = "1" * 40
+COMMIT_SHA256 = "a" * 64
 OTHER_COMMIT = "2" * 40
 
 
+@pytest.mark.parametrize(
+    "commit",
+    [
+        pytest.param(COMMIT, id="sha1-40"),
+        pytest.param(COMMIT_SHA256, id="sha256-64"),
+    ],
+)
 def test_verify_publisher_source_commit_accepts_matching_attestation(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], commit: str
 ) -> None:
-    tools = FakeTools(attestation(sourceRepositoryDigest=COMMIT))
+    tools = FakeTools(attestation(sourceRepositoryDigest=commit))
     assert (
         run_verify(
-            tmp_path, tools, None, f"{SIGNED}@{DIGEST}", "--source-commit", COMMIT
+            tmp_path, tools, None, f"{SIGNED}@{DIGEST}", "--source-commit", commit
         )
         == 0
     )
@@ -1729,7 +1737,7 @@ def test_verify_publisher_source_commit_accepts_matching_attestation(
         "publisher": "example/signed",
         "source_ref": "refs/heads/main",
         "signer_workflow": "example/signed/.github/workflows/release.yml",
-        "source_commit": COMMIT,
+        "source_commit": commit,
     }
 
 
@@ -1768,11 +1776,23 @@ def test_verify_publisher_source_commit_refuses_mismatch_or_split(
     assert "source commit" in err or "trigger" in err
 
 
-def test_verify_publisher_source_commit_refuses_bad_sha(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "bad_sha",
+    [
+        pytest.param("not-a-sha", id="non-hex"),
+        pytest.param("A" * 40, id="uppercase"),
+        pytest.param("1" * 39, id="too-short"),
+        pytest.param("1" * 41, id="mid-length"),
+        pytest.param("1" * 65, id="too-long"),
+    ],
+)
+def test_verify_publisher_source_commit_refuses_bad_sha(
+    tmp_path: Path, bad_sha: str
+) -> None:
     tools = FakeTools(attestation(sourceRepositoryDigest=COMMIT))
     assert (
         run_verify(
-            tmp_path, tools, None, f"{SIGNED}@{DIGEST}", "--source-commit", "not-a-sha"
+            tmp_path, tools, None, f"{SIGNED}@{DIGEST}", "--source-commit", bad_sha
         )
         == 1
     )
