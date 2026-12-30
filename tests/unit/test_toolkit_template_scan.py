@@ -84,6 +84,7 @@ class Toolkit:
             },
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=60,
             check=False,
         )
@@ -173,12 +174,14 @@ def test_an_invalid_image_name_is_refused(
 def test_a_failing_grep_does_not_pass_the_scan(
     toolkit: Toolkit, flag: str, log: str
 ) -> None:
+    real_grep = shutil.which("grep")
+    assert real_grep is not None
     fake_grep = toolkit.bin / "grep"
     fake_grep.write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
         f"  *{flag}*) exit 2 ;;\n"
-        '  *) exec /usr/bin/grep "$@" ;;\n'
+        f'  *) exec "{real_grep}" "$@" ;;\n'
         "esac\n"
     )
     fake_grep.chmod(0o755)
@@ -277,6 +280,28 @@ def test_a_scan_that_logs_trouble_fails(
 def test_a_nul_byte_in_the_log_does_not_hide_a_warning(toolkit: Toolkit) -> None:
     log = f"{STARTED}T\tWARN\tUnsupported os\tblob\x00tail\nT\tDEBUG\tblob\x00tail\n"
     scan = toolkit.scan("a:dev", logs={"a:dev": log})
+    assert scan.proc.returncode == 1
+    assert "Unsupported os" in scan.proc.stderr
+    assert "All images are clean." not in scan.proc.stdout
+
+
+def test_a_nul_byte_in_the_log_does_not_hide_a_fatal_error(toolkit: Toolkit) -> None:
+    log = "T\tDEBUG\tblob\x00tail\nT\tFATAL\tFatal error\n"
+    scan = toolkit.scan("a:dev", logs={"a:dev": log}, exits={"a:dev": 1})
+    assert scan.proc.returncode == 1
+    assert "Fatal error" in scan.proc.stderr
+    assert "All images are clean." not in scan.proc.stdout
+
+
+def test_invalid_utf8_bytes_do_not_hide_a_warning(toolkit: Toolkit) -> None:
+    trivy = toolkit.bin / "trivy"
+    trivy.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        'sys.stderr.buffer.write(b"T\\tDEBUG\\tstarted\\n\\xffT\\tWARN\\tUnsupported os\\n")\n'
+    )
+    trivy.chmod(0o755)
+    scan = toolkit.scan("a:dev", env={"LC_ALL": "en_US.UTF-8"})
     assert scan.proc.returncode == 1
     assert "Unsupported os" in scan.proc.stderr
     assert "All images are clean." not in scan.proc.stdout

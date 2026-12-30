@@ -2912,7 +2912,13 @@ def _run_scan(
         proc = subprocess.CompletedProcess(argv, script.returncode, out, err)
     else:
         proc = subprocess.run(
-            argv, cwd=repo, env=child_env, capture_output=True, text=True, check=False
+            argv,
+            cwd=repo,
+            env=child_env,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
         )
     commands: list[str] = []
     for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
@@ -3358,6 +3364,16 @@ def test_scan_image_prints_fatal_error_when_log_has_nul_bytes(tmp_path: Path) ->
     assert "Fatal error" in run.proc.stderr
 
 
+def test_scan_image_handles_invalid_utf8_in_trivy_log(tmp_path: Path) -> None:
+    log = "T\\tDEBUG\\tstarted\\n\\0377T\\tWARN\\tUnsupported os\\n"
+    run = _run_scan(
+        tmp_path,
+        env={"FAKE_TRIVY_LOG": log, "LC_ALL": "en_US.UTF-8"},
+    )
+    assert run.proc.returncode != 0
+    assert "Unsupported os" in run.proc.stderr
+
+
 @pytest.mark.parametrize(
     ("flag", "log"),
     [
@@ -3369,13 +3385,14 @@ def test_scan_image_prints_fatal_error_when_log_has_nul_bytes(tmp_path: Path) ->
     ],
 )
 def test_scan_image_fails_when_grep_errors(tmp_path: Path, flag: str, log: str) -> None:
+    real_grep = _tool_binary("grep")
     shim = tmp_path / "bin"
     shim.mkdir()
     (shim / "grep").write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
         f"  *{flag}*) exit 2 ;;\n"
-        '  *) exec /usr/bin/grep "$@" ;;\n'
+        f'  *) exec "{real_grep}" "$@" ;;\n'
         "esac\n",
         encoding="utf-8",
     )

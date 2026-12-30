@@ -35,17 +35,17 @@ check_scan_settings() {
 # or error therefore fails the scan, except these advisories, after which Trivy still reads all.
 check_scan_log() {
     local tab=$'\t' matched="" trouble="" match_rc=0 filter_rc=0
-    grep -aq "${tab}DEBUG$tab" "$1" || {
+    LC_ALL=C grep -aq "${tab}DEBUG$tab" "$1" || {
         printf 'scan-local: the log of Trivy has an unknown format\n' >&2
         return 1
     }
-    matched="$(grep -aE "$tab(WARN|ERROR)$tab|${tab}DEBUG$tab(\[[^]]*\] )?(Walk error|Analysis error)" "$1")" || match_rc=$?
+    matched="$(LC_ALL=C grep -aE "$tab(WARN|ERROR)$tab|${tab}DEBUG$tab(\[[^]]*\] )?(Walk error|Analysis error)" "$1")" || match_rc=$?
     if [[ "$match_rc" -gt 1 ]]; then
         printf 'scan-local: failed to inspect Trivy log (grep exit %d)\n' "$match_rc" >&2
         return 1
     fi
     if [[ "$match_rc" -eq 0 ]]; then
-        trouble="$(printf '%s\n' "$matched" | grep -avE \
+        trouble="$(printf '%s\n' "$matched" | LC_ALL=C grep -avE \
             "^[^${tab}]+${tab}WARN${tab}(Using severities from other vendors|\[secret\] The size of the scanned file is too large\.|Third-party SBOM may lead to inaccurate vulnerability detection|Recommend using Trivy to generate SBOMs)")" || filter_rc=$?
         if [[ "$filter_rc" -gt 1 ]]; then
             printf 'scan-local: failed to filter Trivy log (grep exit %d)\n' "$filter_rc" >&2
@@ -110,7 +110,7 @@ for image in "$@"; do
         --exit-code 1 \
         --no-progress \
         -- "$image" 2> "$scan_log" || scan_status=$?
-    grep -av $'\tDEBUG\t' "$scan_log" >&2 || true
+    LC_ALL=C grep -av $'\tDEBUG\t' "$scan_log" >&2 || true
     if [ "$scan_status" -ne 0 ] || ! check_scan_log "$scan_log"; then
         printf 'scan-local: findings or a scan error for %s\n' "$image" >&2
         failures=$((failures + 1))
