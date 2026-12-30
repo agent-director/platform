@@ -27,7 +27,10 @@ def parse_origin_triple(value: str, *, allow_path: bool) -> OriginTriple | None:
     """
     if not value or has_forbidden_url_chars(value):
         return None
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
     scheme = parsed.scheme.lower()
     if scheme not in _DEFAULT_PORTS:
         return None
@@ -64,7 +67,10 @@ def _canonicalize_http_url(
     allowed_paths: frozenset[str],
     invalid_message: str,
 ) -> str:
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError as exc:
+        raise ValueError(invalid_message) from exc
     if (
         has_forbidden_url_chars(value)
         or parsed.scheme.lower() not in _DEFAULT_PORTS

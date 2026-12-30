@@ -8,7 +8,7 @@ from fastapi import APIRouter, WebSocket
 from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
 from starlette.responses import JSONResponse
-from starlette.routing import BaseRoute, Route
+from starlette.routing import BaseRoute, Mount, Route
 from starlette.types import Message, Scope
 from starlette.websockets import WebSocketDisconnect
 
@@ -108,6 +108,8 @@ def test_legacy_x_requested_with_alone_is_rejected() -> None:
         "https://h.t.ts.net#frag",  # fragment on Origin
         "https://h.t.ts.net:0",  # zero port
         "https://h.t.ts.net:99999",  # invalid port
+        "https://[::1",  # malformed IPv6 bracket
+        "https://::1]",  # mismatched IPv6 bracket
         "not-a-url",
         f" {PUBLIC_ORIGIN}",
     ],
@@ -403,6 +405,7 @@ def test_websocket_origin_enforcement() -> None:
         {},
         {"Origin": "null"},
         {"Origin": "https://evil.example"},
+        {"Origin": "https://[::1"},
         {"Origin": f"{PUBLIC_ORIGIN}, https://evil.example"},
         {"Referer": f"{PUBLIC_ORIGIN}/dashboard"},
     )
@@ -534,14 +537,21 @@ READ_ONLY_GET_ROUTES = frozenset(
 )
 
 
-def _collect_get_paths(routes: Sequence[BaseRoute]) -> set[str]:
+def _collect_get_paths(routes: Sequence[BaseRoute], prefix: str = "") -> set[str]:
     paths: set[str] = set()
     for ctx in iter_route_contexts(routes):
         route = ctx.route
+        full_path = f"{prefix}{ctx.path}" if ctx.path is not None else prefix
+        if isinstance(route, Mount):
+            if route.routes:
+                paths.update(_collect_get_paths(route.routes, prefix=full_path))
+            else:
+                paths.add(full_path)
+            continue
         if isinstance(route, (APIRoute, Route)):
             methods = route.methods
-            if methods is not None and "GET" in methods and ctx.path is not None:
-                paths.add(ctx.path)
+            if (methods is None or "GET" in methods) and ctx.path is not None:
+                paths.add(full_path)
     return paths
 
 
@@ -557,12 +567,16 @@ def test_get_routes_have_no_side_effects() -> None:
         f"missing={sorted(READ_ONLY_GET_ROUTES - get_paths)}"
     )
 
-    # Negative control: adding an unreviewed GET route (via router or add_route) is caught.
+    # Negative controls: unreviewed GET routes via router, add_route, methods=None,
+    # or Mount must all be caught.
     extra_router = APIRouter()
 
     @extra_router.get("/api/unreviewed-action")
     async def _unreviewed() -> dict[str, bool]:
         return {"ok": True}
+
+    async def _raw_asgi(_scope: Scope, _receive: object, _send: object) -> None:
+        return None
 
     app.include_router(extra_router)
     app.add_route(
@@ -570,6 +584,11 @@ def test_get_routes_have_no_side_effects() -> None:
         lambda _request: JSONResponse({"ok": True}),
         methods=["GET"],
     )
+    app.routes.append(Route("/asgi-any-method", _raw_asgi, methods=None))
+    app.mount("/mounted-sub", _raw_asgi)
     updated = _collect_get_paths(app.routes)
-    assert "/api/unreviewed-action" in updated - READ_ONLY_GET_ROUTES
-    assert "/raw-unreviewed" in updated - READ_ONLY_GET_ROUTES
+    unexpected = updated - READ_ONLY_GET_ROUTES
+    assert "/api/unreviewed-action" in unexpected
+    assert "/raw-unreviewed" in unexpected
+    assert "/asgi-any-method" in unexpected
+    assert "/mounted-sub" in unexpected
