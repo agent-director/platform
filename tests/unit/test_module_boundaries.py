@@ -408,10 +408,14 @@ def test_orchestrator_uses_db_base_dependencies_only_never_ops(tmp_path: Path) -
     for dist in core_dists | db_base_dists:
         worker_allowed.update(dist_map.get(dist, set()))
 
-    files = _python_files_under("apps/core/orchestrator")
-    assert files, "Expected Python files in apps/core/orchestrator"
+    files = [
+        py_file
+        for mod in sorted(CONTROL_PLANE_MODULES)
+        for py_file in _python_files_under(f"apps/core/{mod}")
+    ]
+    assert files, "Expected Python files in apps/core"
     reachable_db = _reachable_db_files(files)
-    assert reachable_db, "Expected orchestrator to import agent_director_db"
+    assert reachable_db, "Expected apps/core to import agent_director_db"
     for py_file in sorted([*files, *reachable_db]):
         imported = _imported_top_level_modules(py_file)
         overlap = imported & ops_only_modules
