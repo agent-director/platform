@@ -2152,7 +2152,6 @@ class VerifiedRelease:
     version: str
     commit: str
     charts_dir: Path
-    digests: dict[str, str]
     evidence: tuple[EvidenceProto, ...]
     inventory_approved: tuple[str, ...]
     platform_overrides: dict[str, Any]
@@ -2263,7 +2262,6 @@ def verify_release_version(
         version=version,
         commit=commit,
         charts_dir=charts_dir,
-        digests=digests,
         evidence=tuple(evidence),
         inventory_approved=inventory_approved,
         platform_overrides=platform_overrides,
@@ -2576,12 +2574,17 @@ def approve(
             all_docs.extend(also_docs)
             all_workload_images |= also_images
 
+        default_namespaces = set(chart_namespaces(primary.charts_dir / "image-policy"))
+        if secondary is not None:
+            default_namespaces |= set(
+                chart_namespaces(secondary.charts_dir / "image-policy")
+            )
         namespaces = workload_namespaces(
             all_docs,
             platform_namespace=targets.platform_namespace,
             substrate_namespace=targets.substrate_namespace,
             operator_namespace=targets.operator_namespace,
-            defaults=chart_namespaces(primary.charts_dir / "image-policy"),
+            defaults=tuple(sorted(default_namespaces)),
         )
 
         current_set = set(primary.used_first_party) | set(primary.inventory_approved)

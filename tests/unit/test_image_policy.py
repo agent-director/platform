@@ -4410,6 +4410,12 @@ def build_approve_fixture(
         include_test_scope_entry=include_test_scope_entry,
         extra_namespace="extra-v1",
     )
+    if v1_has_policy_chart:
+        # Add a non-rendered default namespace present only in 0.1.0's policy chart.
+        v1_policy_vals = repo / "charts" / "image-policy" / "values.yaml"
+        loaded_v1 = yaml.safe_load(v1_policy_vals.read_text(encoding="utf-8"))
+        loaded_v1["namespaces"] = [*loaded_v1["namespaces"], "default-v1-only"]
+        v1_policy_vals.write_text(yaml.safe_dump(loaded_v1), encoding="utf-8")
     approve_git(repo, "add", ".")
     approve_git(repo, "commit", "-m", "chore(release): 0.1.0")
     c1 = approve_git(repo, "rev-parse", "HEAD")
@@ -4563,6 +4569,7 @@ def test_approve_with_also_unions_images_and_namespaces_and_revocation_drops_the
     )
     vals = json.loads((out_both / "image-policy.values.yaml").read_text())
     assert "extra-v1" in vals["namespaces"]
+    assert "default-v1-only" in vals["namespaces"]
     assert "extra-v2" in vals["namespaces"]
     assert vals["previousImages"] == sorted(
         [
@@ -4585,6 +4592,7 @@ def test_approve_with_also_unions_images_and_namespaces_and_revocation_drops_the
     )
     revoked_vals = json.loads((out_revoked / "image-policy.values.yaml").read_text())
     assert revoked_vals["previousImages"] == []
+    assert "default-v1-only" not in revoked_vals["namespaces"]
     rendered = image_policy.render_chart(
         out_revoked / "charts" / "image-policy",
         RELEASE,
