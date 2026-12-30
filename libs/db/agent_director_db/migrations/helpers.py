@@ -2481,6 +2481,31 @@ def create_run_taint_triggers(op: Any) -> None:
         "BEFORE INSERT",
         inherit_fn,
     )
+    no_delete_tainted_fn = _create_trigger_function(
+        op,
+        "agent_director_runs_tainted_no_delete",
+        "",
+        """  IF OLD.tainted_at IS NOT NULL
+     AND NOT (
+       current_setting('agent_director.purge', true) = 'on'
+       AND pg_has_role(
+         current_user,
+         (SELECT c.relowner FROM pg_catalog.pg_class AS c WHERE c.oid = TG_RELID),
+         'MEMBER'
+       )
+     ) THEN
+    RAISE EXCEPTION 'tainted runs cannot be deleted outside a purge'
+      USING ERRCODE = 'P0001';
+  END IF;
+  RETURN OLD;""",
+    )
+    _create_trigger(
+        op,
+        "runs",
+        "runs_tainted_no_delete",
+        "BEFORE DELETE",
+        no_delete_tainted_fn,
+    )
 
 
 def create_permission_grant_triggers(op: Any) -> None:

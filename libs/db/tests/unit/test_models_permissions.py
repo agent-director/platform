@@ -525,6 +525,18 @@ def test_tainted_at_is_monotonic_and_inherited_by_worker_child_runs(
     )
     assert inherited == taint_time
 
+    # Deleting a tainted run (to shed taint via DELETE + re-INSERT) fails (P0001),
+    # even if platform_app sets the transaction-local purge GUC.
+    err = error_of_sql(w.app_env, "DELETE FROM public.runs WHERE id = %s", (child_id,))
+    assert err is not None and err.sqlstate == "P0001"
+    with (
+        pytest.raises(psycopg.Error) as exc,
+        connect(w.app_env, autocommit=False) as conn,
+    ):
+        run_sql(conn, "SET LOCAL agent_director.purge = 'on'")
+        run_sql(conn, "DELETE FROM public.runs WHERE id = %s", (child_id,))
+    assert exc.value.sqlstate == "P0001"
+
 
 # --- Decision attribution triggers ----------------------------------------------------
 
