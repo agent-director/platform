@@ -376,14 +376,14 @@ def test_unhandled_exception_in_middleware_returns_503_without_leaking() -> None
         )
     assert res.headers.get_list("access-control-allow-origin") == [allowed]
     assert "origin" in res.headers.get("vary", "").lower()
-    assert foreign.status_code == 503
     assert "access-control-allow-origin" not in foreign.headers
     assert "origin" in foreign.headers.get("vary", "").lower()
-    assert res.status_code == 503
-    body = ErrorResponse.model_validate(res.json())
-    assert body.code == ErrorCode.unavailable
-    assert "SECRET_MIDDLEWARE_INTERNAL_STATE" not in res.text
-    assert "Traceback" not in res.text
+    for response in (res, foreign):
+        assert response.status_code == 503
+        body = ErrorResponse.model_validate(response.json())
+        assert body.code == ErrorCode.unavailable
+        assert "SECRET_MIDDLEWARE_INTERNAL_STATE" not in response.text
+        assert "Traceback" not in response.text
 
 
 def test_unhandled_exception_returns_503_and_never_leaks_internals() -> None:
