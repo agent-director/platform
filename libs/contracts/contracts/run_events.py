@@ -582,7 +582,7 @@ def is_run_object_key(value: str, run_id: str | None = None) -> bool:
     key_run_id, name = match.group(1), match.group(2)
     if run_id is not None and key_run_id != run_id:
         return False
-    return not any(segment in {"", ".", ".."} for segment in name.split("/"))
+    return not any(segment in {"", "."} for segment in name.split("/"))
 
 
 RunReferenceField = Literal["task_id", "parent_run_id"]

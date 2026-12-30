@@ -851,19 +851,21 @@ def test_an_explicit_none_follows_the_json_convention(world: World) -> None:
         engine.dispose()
 
 
+_USERINFO = "https://" + "u:p@h/"
+_GUARDED_BAD_PAYLOADS: tuple[object, ...] = (
+    {"credentials": {"a": 1}},
+    {"token": "x"},
+    {"a": {"api_key": "x"}},
+    {"a": [{"b": {"password": "x"}}]},
+    {"clientSecret": "x"},
+    {"a": {"x-api-key": "x"}},
+    {"url": _USERINFO},
+    {"a": [_USERINFO]},
+)
+
+
 def test_a_run_event_payload_refuses_unknown_fields_without_leaking_input() -> None:
-    userinfo = "https://" + "u:p@h/"
-    bad_payloads: list[object] = [
-        {"credentials": {"a": 1}},
-        {"token": "x"},
-        {"a": {"api_key": "x"}},
-        {"a": [{"b": {"password": "x"}}]},
-        {"clientSecret": "x"},
-        {"a": {"x-api-key": "x"}},
-        {"url": userinfo},
-        {"a": [userinfo]},
-    ]
-    for payload in bad_payloads:
+    for payload in _GUARDED_BAD_PAYLOADS:
         with pytest.raises(RowValidationError) as caught:
             validate_row(RunEvent, {"event_type": "step.started", "payload": payload})
         assert caught.value.column == "payload"
@@ -872,18 +874,7 @@ def test_a_run_event_payload_refuses_unknown_fields_without_leaking_input() -> N
 
 
 def test_a_free_form_guarded_payload_is_guarded_at_every_depth() -> None:
-    userinfo = "https://" + "u:p@h/"
-    bad_payloads: list[object] = [
-        {"credentials": {"a": 1}},
-        {"token": "x"},
-        {"a": {"api_key": "x"}},
-        {"a": [{"b": {"password": "x"}}]},
-        {"clientSecret": "x"},
-        {"a": {"x-api-key": "x"}},
-        {"url": userinfo},
-        {"a": [userinfo]},
-    ]
-    for payload in bad_payloads:
+    for payload in _GUARDED_BAD_PAYLOADS:
         with pytest.raises(RowValidationError) as caught:
             validate_row(AuditEvent, {"details": payload})
         assert caught.value.column == "details"

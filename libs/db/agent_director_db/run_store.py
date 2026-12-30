@@ -186,9 +186,7 @@ _FROZEN_MODEL = ConfigDict(frozen=True, extra="forbid")
 def _freeze_value(value: Any) -> Any:
     if isinstance(value, Mapping):
         return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
-    if isinstance(value, list):
-        return tuple(_freeze_value(v) for v in value)
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return tuple(_freeze_value(v) for v in value)
     return value
 
@@ -199,14 +197,6 @@ def _thaw_value(value: Any) -> Any:
     if isinstance(value, tuple):
         return [_thaw_value(v) for v in value]
     return value
-
-
-def _freeze_json_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
-    return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
-
-
-def _freeze_shallow_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
-    return MappingProxyType(dict(value))
 
 
 class FrozenEdge(BaseModel):
@@ -236,7 +226,7 @@ class FrozenNode(BaseModel):
     @field_validator("parameter_overrides", mode="after")
     @classmethod
     def _freeze_parameter_overrides(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
-        return _freeze_json_mapping(value)
+        return cast("Mapping[str, Any]", _freeze_value(value))
 
     @field_serializer("parameter_overrides")
     def _serialize_parameter_overrides(
@@ -278,7 +268,7 @@ class FrozenIntegrationBinding(BaseModel):
     @field_validator("transport", "config", mode="after")
     @classmethod
     def _freeze_mappings(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
-        return _freeze_json_mapping(value)
+        return cast("Mapping[str, Any]", _freeze_value(value))
 
     @field_serializer("transport", "config")
     def _serialize_mappings(self, value: Mapping[str, Any]) -> dict[str, Any]:
@@ -308,7 +298,7 @@ class FrozenBlock(BaseModel):
     @field_validator("contract", mode="after")
     @classmethod
     def _freeze_contract(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
-        return _freeze_json_mapping(value)
+        return cast("Mapping[str, Any]", _freeze_value(value))
 
     @field_serializer("contract")
     def _serialize_contract(self, value: Mapping[str, Any]) -> dict[str, Any]:
@@ -372,7 +362,7 @@ class FrozenAgent(BaseModel):
     @field_validator("default_tool_scope", mode="after")
     @classmethod
     def _freeze_default_tool_scope(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
-        return _freeze_json_mapping(value)
+        return cast("Mapping[str, Any]", _freeze_value(value))
 
     @field_serializer("default_tool_scope")
     def _serialize_default_tool_scope(self, value: Mapping[str, Any]) -> dict[str, Any]:
@@ -397,7 +387,7 @@ class Snapshot(BaseModel):
     @field_validator("workflows", "blocks", "agents", "logical_models", mode="after")
     @classmethod
     def _freeze_collections(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
-        return _freeze_shallow_mapping(value)
+        return MappingProxyType(dict(value))
 
     @field_serializer("workflows", "blocks", "agents", "logical_models")
     def _serialize_collections(self, value: Mapping[str, Any]) -> dict[str, Any]:
@@ -1709,47 +1699,6 @@ def _validated_close_payload(run_id: str, code: RunErrorCode) -> dict[str, Any]:
     return cast("dict[str, Any]", checked["payload"])
 
 
-def _close_locked_run(
-    connection: Connection,
-    run_id: str,
-    owner_id: str,
-    project_id: str,
-    code: RunErrorCode,
-) -> None:
-    events_t = RunEvent.__table__
-    max_seq = connection.execute(
-        select(func.coalesce(func.max(events_t.c.seq), 0)).where(
-            events_t.c.run_id == run_id
-        )
-    ).scalar_one()
-    next_seq = int(max_seq) + 1
-    payload = _validated_close_payload(run_id, code)
-
-    connection.execute(
-        pg_insert(_RUN_EVENTS_INSERT_TABLE).values(
-            id=make_id(prefix_for("run_events")),
-            owner_id=owner_id,
-            project_id=project_id,
-            run_id=run_id,
-            seq=next_seq,
-            event_type=RunEventType.run_failed.value,
-            node_key=None,
-            payload=payload,
-            payload_object_key=None,
-        )
-    )
-    connection.execute(
-        update(Run)
-        .where(Run.id == run_id)
-        .values(
-            status="failed",
-            ended_at=func.now(),
-            current_node_key=None,
-            updated_at=func.now(),
-        )
-    )
-
-
 def close_run(connection: Connection, run_id: str, *, code: RunErrorCode) -> bool:
     """Lock ``run_id`` and close it as failed with ``code`` if still open.
 
@@ -1773,7 +1722,38 @@ def close_run(connection: Connection, run_id: str, *, code: RunErrorCode) -> boo
     )
     if row is None or row["status"] in TERMINAL_RUN_STATUSES:
         return False
-    _close_locked_run(connection, row["id"], row["owner_id"], row["project_id"], code)
+
+    events_t = RunEvent.__table__
+    max_seq = connection.execute(
+        select(func.coalesce(func.max(events_t.c.seq), 0)).where(
+            events_t.c.run_id == row["id"]
+        )
+    ).scalar_one()
+    payload = _validated_close_payload(row["id"], code)
+
+    connection.execute(
+        pg_insert(_RUN_EVENTS_INSERT_TABLE).values(
+            id=make_id(prefix_for("run_events")),
+            owner_id=row["owner_id"],
+            project_id=row["project_id"],
+            run_id=row["id"],
+            seq=int(max_seq) + 1,
+            event_type=RunEventType.run_failed.value,
+            node_key=None,
+            payload=payload,
+            payload_object_key=None,
+        )
+    )
+    connection.execute(
+        update(Run)
+        .where(Run.id == row["id"])
+        .values(
+            status="failed",
+            ended_at=func.now(),
+            current_node_key=None,
+            updated_at=func.now(),
+        )
+    )
     return True
 
 
