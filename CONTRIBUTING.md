@@ -484,15 +484,17 @@ Production clusters admit images by digest only. Before installing, upgrading or
    kubectl --context <cluster> create secret generic tailscale-auth \
      --namespace platform --from-literal=TS_AUTHKEY=<tailscale-auth-key>
    ```
-4. Install or upgrade `image-policy` from `<dir>/charts/image-policy`, then prove it is active:
+4. Render the expected policy, install or upgrade `image-policy` from `<dir>/charts/image-policy`, then prove the exact rendered policy is active:
    ```sh
+   mise exec -- helm template image-policy <dir>/charts/image-policy \
+     --namespace image-policy -f <dir>/image-policy.values.yaml > expected-policy.yaml
    mise exec -- helm --kube-context <cluster> upgrade --install image-policy <dir>/charts/image-policy \
      --namespace image-policy --create-namespace \
      -f <dir>/image-policy.values.yaml
    mise exec -- uv run --locked tools/scripts/image_policy.py wait-active \
-     --context <cluster> --release image-policy
+     --context <cluster> --release image-policy --expect expected-policy.yaml
    ```
-   If you carry active emergency images, append `-f /path/to/emergency.yaml` to the `helm upgrade` command.
+   If you carry active emergency images, append `-f /path/to/emergency.yaml` to both `helm template` and `helm upgrade`.
 5. Install or upgrade the Postgres operator rights, its CRDs, the operator, and `charts/platform` from `<dir>/charts/` with the generated values files, copy the database/RustFS credentials and trust ConfigMaps into `agent-substrate`, then install or upgrade `charts/agent-substrate`:
    ```sh
    mise exec -- helm --kube-context <cluster> upgrade --install postgres-operator-rbac <dir>/charts/postgres-operator-rbac \
@@ -526,10 +528,10 @@ Production clusters admit images by digest only. Before installing, upgrading or
      -f <dir>/agent-substrate.values.yaml \
      --wait --timeout 600s
    ```
-6. Prove the policy is active across every covered namespace and check its status:
+6. Prove the expected policy is active across every covered namespace and check its status:
    ```sh
    mise exec -- uv run --locked tools/scripts/image_policy.py wait-active \
-     --context <cluster> --release image-policy --all
+     --context <cluster> --release image-policy --expect expected-policy.yaml --all
    mise exec -- uv run --locked tools/scripts/image_policy.py status \
      --context <cluster> --release image-policy
    ```
@@ -541,15 +543,17 @@ Production clusters admit images by digest only. Before installing, upgrading or
      --platform-values /path/to/platform-values.yaml \
      --substrate-values /path/to/substrate-values.yaml \
      --out <dir-final>
+   mise exec -- helm template image-policy <dir-final>/charts/image-policy \
+     --namespace image-policy -f <dir-final>/image-policy.values.yaml > expected-policy.yaml
    mise exec -- helm --kube-context <cluster> upgrade --install image-policy <dir-final>/charts/image-policy \
      --namespace image-policy --create-namespace \
      -f <dir-final>/image-policy.values.yaml
    mise exec -- uv run --locked tools/scripts/image_policy.py wait-active \
-     --context <cluster> --release image-policy --all
+     --context <cluster> --release image-policy --expect expected-policy.yaml --all
    mise exec -- uv run --locked tools/scripts/image_policy.py status \
      --context <cluster> --release image-policy
    ```
-   If you still carry active emergency images, append `-f /path/to/emergency.yaml` to the `helm upgrade` command (omitting it revokes them).
+   If you still carry active emergency images, append `-f /path/to/emergency.yaml` to both `helm template` and `helm upgrade` (omitting it revokes them). Keep `<dir-final>` (not the temporary `--also` `<dir>`) as the running version's directory in your deployment repository.
 
 #### Rollback
 Approve the older version `<old>` with `--also <running>` and `--allow-older`, apply `<dir>/image-policy.values.yaml` (step 4 above), and only then roll back the workload release. Without approving `<old>` first, the policy refuses the old images. Remember that `helm rollback` of `charts/platform` is never allowed after a database schema migration (see [Database Migrations](#database-migrations)).
@@ -563,16 +567,18 @@ Approve the older version `<old>` with `--also <running>` and `--allow-older`, a
       added: "2026-12-30"
       review_by: "2027-01-06"
   ```
-  Apply it together with the running version's `<dir>/image-policy.values.yaml` (never `emergency.yaml` alone: Helm drops earlier values, and the chart refuses an empty `firstPartyImages`):
+  Apply it together with the running version's settled `<dir-final>/image-policy.values.yaml` (never `emergency.yaml` alone, because Helm drops earlier values and the chart refuses an empty `firstPartyImages`; and never an upgrade `<dir>` that still carries `previousImages`):
   ```sh
-  mise exec -- helm --kube-context <cluster> upgrade --install image-policy <dir>/charts/image-policy \
+  mise exec -- helm template image-policy <dir-final>/charts/image-policy \
+    --namespace image-policy -f <dir-final>/image-policy.values.yaml -f /path/to/emergency.yaml > expected-policy.yaml
+  mise exec -- helm --kube-context <cluster> upgrade --install image-policy <dir-final>/charts/image-policy \
     --namespace image-policy \
-    -f <dir>/image-policy.values.yaml -f /path/to/emergency.yaml
+    -f <dir-final>/image-policy.values.yaml -f /path/to/emergency.yaml
   mise exec -- uv run --locked tools/scripts/image_policy.py wait-active \
-    --context <cluster> --release image-policy --all
+    --context <cluster> --release image-policy --expect expected-policy.yaml --all
   ```
   `emergency.yaml` is the permanent record, and `status` flags the entry as `PROBLEM: OVERDUE` once `review_by` passes.
-- **Last resort (report-only mode):** repeat step 4's `helm upgrade` with `--set enforcement.mode=report --set-string enforcement.reason="<why>"`, and pass `--allow-report` to step 4's `wait-active`. `status` exits 3 until you run the upgrade again without those flags.
+- **Last resort (report-only mode):** repeat step 4's `helm template` and `helm upgrade` with `--set enforcement.mode=report --set-string enforcement.reason="<why>"`, and pass `--allow-report` to step 4's `wait-active --expect expected-policy.yaml`. `status` exits 3 until you run the upgrade again without those flags.
 
 #### After a manual change to the binding
 If someone patched `validationActions` with `kubectl`, Helm loses ownership of the field and subsequent upgrades fail (even with `--force-conflicts`). Patch `validationActions` to exactly `["Audit"]` and immediately run the `image-policy` Helm upgrade from step 4, then `wait-active` and `status`:

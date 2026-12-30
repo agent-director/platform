@@ -5364,6 +5364,7 @@ def test_approve_verify_rendered_policy_refuses_weak_or_drifted_policy() -> None
             pair_report["binding"],
             RELEASE,
             expected_approved=expected,
+            expected_namespaces=NAMESPACES,
             all_workload_images=expected,
         )
 
@@ -5388,6 +5389,7 @@ def test_approve_verify_rendered_policy_refuses_weak_or_drifted_policy() -> None
                 pair_tags["binding"],
                 RELEASE,
                 expected_approved=expected,
+                expected_namespaces=NAMESPACES,
                 all_workload_images=expected,
             )
 
@@ -5403,6 +5405,7 @@ def test_approve_verify_rendered_policy_refuses_weak_or_drifted_policy() -> None
             pair_tag_ref["binding"],
             RELEASE,
             expected_approved=expected,
+            expected_namespaces=NAMESPACES,
             all_workload_images=expected,
         )
 
@@ -5418,6 +5421,7 @@ def test_approve_verify_rendered_policy_refuses_weak_or_drifted_policy() -> None
             pair_extra["binding"],
             RELEASE,
             expected_approved={IMAGES[0]},
+            expected_namespaces=NAMESPACES,
             all_workload_images={IMAGES[0]},
         )
 
@@ -5429,6 +5433,27 @@ def test_approve_verify_rendered_policy_refuses_weak_or_drifted_policy() -> None
             pair_extra["binding"],
             RELEASE,
             expected_approved=expected | {missing_verified},
+            expected_namespaces=NAMESPACES,
+            all_workload_images=expected,
+        )
+
+    # Omitted or unexpected namespace in rendered binding refused.
+    with pytest.raises(ImagePolicyError, match="omitted covered namespaces"):
+        image_policy._verify_rendered_policy(
+            pair_extra["policy"],
+            pair_extra["binding"],
+            RELEASE,
+            expected_approved=expected,
+            expected_namespaces=[*NAMESPACES, "extra-ns"],
+            all_workload_images=expected,
+        )
+    with pytest.raises(ImagePolicyError, match="unexpected namespaces"):
+        image_policy._verify_rendered_policy(
+            pair_extra["policy"],
+            pair_extra["binding"],
+            RELEASE,
+            expected_approved=expected,
+            expected_namespaces=NAMESPACES[:-1],
             all_workload_images=expected,
         )
 
@@ -5515,6 +5540,12 @@ def test_approve_operator_values_images_and_helper_edge_cases(tmp_path: Path) ->
         )
         == "2026-12-29T12:00:00+02:00 .. 2026-12-29T10:30:00Z"
     )
+    assert (
+        image_policy.format_date_range(
+            ["2026-12-29T10:00:00.000000001Z", "2026-12-29T10:00:00Z"]
+        )
+        == "2026-12-29T10:00:00Z .. 2026-12-29T10:00:00.000000001Z"
+    )
 
 
 def test_approve_also_values_override_handles_schema_incompatible_upgrade(
@@ -5583,7 +5614,9 @@ def test_approve_also_values_override_handles_schema_incompatible_upgrade(
             progress=lambda _: None,
         )
 
-    # Passing --also-platform-values without --also is refused.
+    # Passing --also-platform-values or --also-substrate-values without --also is refused.
+    sub_v1 = tmp_path / "op-substrate-v1.yaml"
+    sub_v1.write_text("extra: true\n", encoding="utf-8")
     with pytest.raises(ImagePolicyError, match="require --also"):
         image_policy.approve(
             version="0.2.0",
@@ -5595,8 +5628,19 @@ def test_approve_also_values_override_handles_schema_incompatible_upgrade(
             sleep=lambda _: None,
             progress=lambda _: None,
         )
+    with pytest.raises(ImagePolicyError, match="require --also"):
+        image_policy.approve(
+            version="0.2.0",
+            out=tmp_path / "out_no_also_sub",
+            platform_values=[op_v2],
+            also_substrate_values=[sub_v1],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
 
-    # With --also-platform-values, both releases render cleanly against their own schemas.
+    # With --also-platform-values and --also-substrate-values, both releases render cleanly.
     out_ok = tmp_path / "out_ok"
     image_policy.approve(
         version="0.2.0",
@@ -5604,12 +5648,116 @@ def test_approve_also_values_override_handles_schema_incompatible_upgrade(
         out=out_ok,
         platform_values=[op_v2],
         also_platform_values=[op_v1],
+        also_substrate_values=[sub_v1],
         root=env.repo,
         runner=env,
         sleep=lambda _: None,
         progress=lambda _: None,
     )
     assert (out_ok / "image-policy.values.yaml").is_file()
+
+
+def test_approve_refuses_target_image_only_in_also_and_dropped_live_namespace(
+    tmp_path: Path,
+) -> None:
+    env, op_values = build_approve_fixture(tmp_path)
+
+    # 1. Target values pin a third-party digest present only in --also (0.1.0), not in 0.2.0.
+    stale_override = tmp_path / "stale-override.yaml"
+    stale_override.write_text(
+        "requiredRecipient: age1testrecipient\n"
+        f"db:\n  image:\n    repository: {THIRD_PARTY_V1[0]}\n"
+        f"    tag: '{THIRD_PARTY_V1[1]}@{THIRD_PARTY_V1[2]}'\n",
+        encoding="utf-8",
+    )
+    out_stale = tmp_path / "out_stale"
+    with pytest.raises(ImagePolicyError, match="not approved by release 0.2.0"):
+        image_policy.approve(
+            version="0.2.0",
+            also="0.1.0",
+            out=out_stale,
+            platform_values=[stale_override],
+            also_platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+    assert not out_stale.exists()
+
+    # 2. With --context, dropping a namespace still present on the live cluster is refused.
+    pair_old_ns = make_pair(
+        namespaces=[*NAMESPACES, "legacy-workloads"],
+        actions=("Deny", "Audit"),
+    )
+    pair_old_ns["policy"]["metadata"]["annotations"] = {
+        "agent-director.io/image-list-revision": REVISION,
+        "agent-director.io/image-policy-mode": "enforce",
+        "agent-director.io/image-policy-reason": "",
+        "agent-director.io/image-policy-allows-tags": "false",
+        "agent-director.io/image-policy-includes-test-images": "false",
+        "agent-director.io/image-policy-emergency-images": "[]",
+        "agent-director.io/image-policy-namespaces": json.dumps(
+            sorted([*NAMESPACES, "legacy-workloads"]), separators=(",", ":")
+        ),
+        "agent-director.io/image-policy-previous-images": "0",
+    }
+    w_kept = world(pair=pair_old_ns)
+    w_kept.hooks.append(
+        lambda call: (
+            done(stdout='{"items": []}')
+            if call.arguments[:2] in (["get", "pods"], ["get", "events"])
+            else (
+                done(
+                    stdout='{"kind": "Namespace", "metadata": {"name": "legacy-workloads"}}'
+                )
+                if call.arguments[:3] == ["get", "namespace", "legacy-workloads"]
+                else None
+            )
+        )
+    )
+    env.cluster_world = w_kept
+    out_drop = tmp_path / "out_drop"
+    with pytest.raises(ImagePolicyError, match="legacy-workloads"):
+        image_policy.approve(
+            version="0.2.0",
+            out=out_drop,
+            cluster=Cluster(CONTEXT, runner=env),
+            platform_values=[op_values],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            today=lambda: date(2026, 12, 30),
+            progress=lambda _: None,
+        )
+    assert not out_drop.exists()
+
+    # Once legacy-workloads is deleted from the cluster, final approval succeeds.
+    w_gone = world(pair=pair_old_ns)
+    w_gone.hooks.append(
+        lambda call: (
+            done(stdout='{"items": []}')
+            if call.arguments[:2] in (["get", "pods"], ["get", "events"])
+            else (
+                done(stdout="")
+                if call.arguments[:3] == ["get", "namespace", "legacy-workloads"]
+                else None
+            )
+        )
+    )
+    env.cluster_world = w_gone
+    image_policy.approve(
+        version="0.2.0",
+        out=out_drop,
+        cluster=Cluster(CONTEXT, runner=env),
+        platform_values=[op_values],
+        root=env.repo,
+        runner=env,
+        sleep=lambda _: None,
+        today=lambda: date(2026, 12, 30),
+        progress=lambda _: None,
+    )
+    assert (out_drop / "image-policy.values.yaml").is_file()
 
 
 def test_approve_retrying_runner_and_check_logins_error_branches() -> None:

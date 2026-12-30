@@ -1334,6 +1334,28 @@ def read_render(path: Path, release: str) -> Policy:
     )
 
 
+def _check_live_namespaces_not_dropped(cluster: Cluster, rendered: Policy) -> list[str]:
+    live = cluster.find_object("validatingadmissionpolicybinding", rendered.name)
+    if live is None:
+        return ["live binding: none, this is a first install"]
+    try:
+        covered = covered_namespaces(live)
+    except PolicyMismatch as error:
+        raise PolicyMismatch(
+            f"the namespaces of the live binding cannot be read: {error}"
+        ) from None
+    dropped = [name for name in covered if name not in rendered.namespaces]
+    still_there = [name for name in dropped if namespace_exists(cluster, name)]
+    if still_there:
+        raise PolicyMismatch(
+            f"the live binding covers namespace {', '.join(still_there)}, which the rendered "
+            "one does not, and it still exists; delete the namespace, or deploy with the old name"
+        )
+    return [
+        f"live binding: {len(covered)} namespaces, none of them dropped while it exists"
+    ]
+
+
 def check_upgrade(
     cluster: Cluster, documents: Iterable[Manifest], release: str
 ) -> list[str]:
@@ -1369,26 +1391,7 @@ def check_upgrade(
         f"{len(rendered.namespaces)} namespaces"
     )
     lines = [summary, f"workloads: {len(images)} images, all on the list"]
-    live = cluster.find_object("validatingadmissionpolicybinding", rendered.name)
-    if live is None:
-        return [*lines, "live binding: none, this is a first install"]
-    try:
-        covered = covered_namespaces(live)
-    except PolicyMismatch as error:
-        raise PolicyMismatch(
-            f"the namespaces of the live binding cannot be read: {error}"
-        ) from None
-    dropped = [name for name in covered if name not in rendered.namespaces]
-    still_there = [name for name in dropped if namespace_exists(cluster, name)]
-    if still_there:
-        raise PolicyMismatch(
-            f"the live binding covers namespace {', '.join(still_there)}, which the rendered "
-            "one does not, and it still exists; delete the namespace, or deploy with the old name"
-        )
-    return [
-        *lines,
-        f"live binding: {len(covered)} namespaces, none of them dropped while it exists",
-    ]
+    return [*lines, *_check_live_namespaces_not_dropped(cluster, rendered)]
 
 
 # status
@@ -2129,14 +2132,31 @@ def render_chart(
     return load_documents(result.stdout)
 
 
-def _timestamp_sort_key(text: str) -> tuple[int, float, str]:
+RFC3339_RE = re.compile(
+    r"^(?P<head>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})"
+    r"(?:\.(?P<frac>\d+))?"
+    r"(?P<tz>Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def _timestamp_sort_key(text: str) -> tuple[int, int, str, str]:
+    match = RFC3339_RE.fullmatch(text)
+    if match is not None:
+        try:
+            whole = datetime.fromisoformat(f"{match.group('head')}{match.group('tz')}")
+        except ValueError:
+            return (1, 0, "", text)
+        frac = (match.group("frac") or "").rstrip("0")
+        return (0, int(whole.astimezone(UTC).timestamp()), frac, text)
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
-        return (1, 0.0, text)
+        return (1, 0, "", text)
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
-    return (0, parsed.astimezone(UTC).timestamp(), text)
+    utc = parsed.astimezone(UTC)
+    frac = f"{utc.microsecond:06d}".rstrip("0")
+    return (0, int(utc.replace(microsecond=0).timestamp()), frac, text)
 
 
 def format_date_range(values: Sequence[str]) -> str:
@@ -2362,6 +2382,7 @@ def _verify_rendered_policy(
     release: str,
     *,
     expected_approved: set[str],
+    expected_namespaces: Collection[str],
     all_workload_images: set[str],
 ) -> Policy:
     rendered_policy = parse_policy(policy_obj, binding_obj, release)
@@ -2397,6 +2418,18 @@ def _verify_rendered_policy(
     if omitted:
         raise ImagePolicyError(
             f"rendered policy omitted verified images: {', '.join(omitted)}"
+        )
+    rendered_ns = set(rendered_policy.namespaces)
+    expected_ns = set(expected_namespaces)
+    missing_ns = sorted(expected_ns - rendered_ns)
+    if missing_ns:
+        raise ImagePolicyError(
+            f"rendered policy omitted covered namespaces: {', '.join(missing_ns)}"
+        )
+    extra_ns = sorted(rendered_ns - expected_ns)
+    if extra_ns:
+        raise ImagePolicyError(
+            f"rendered policy covers unexpected namespaces: {', '.join(extra_ns)}"
         )
     return rendered_policy
 
@@ -2604,9 +2637,17 @@ def approve(
                 progress=say,
             )
 
-        primary_platform_file, primary_substrate_file, all_docs, all_workload_images = (
+        primary_platform_file, primary_substrate_file, all_docs, primary_images = (
             _render_release_workloads(primary, stage, "", targets, runner)
         )
+        current_set = set(primary.used_first_party) | set(primary.inventory_approved)
+        primary_missing = sorted(primary_images - current_set)
+        if primary_missing:
+            raise ImagePolicyError(
+                f"release {primary.version} charts reference images not approved by release "
+                f"{primary.version}: {', '.join(primary_missing)}"
+            )
+        all_workload_images = set(primary_images)
         if secondary is not None:
             _, _, also_docs, also_images = _render_release_workloads(
                 secondary, stage, "also-", secondary_targets, runner
@@ -2627,7 +2668,6 @@ def approve(
             defaults=tuple(sorted(default_namespaces)),
         )
 
-        current_set = set(primary.used_first_party) | set(primary.inventory_approved)
         previous_images: list[str] = (
             sorted(
                 (set(secondary.used_first_party) | set(secondary.inventory_approved))
@@ -2661,8 +2701,11 @@ def approve(
             binding_obj,
             release,
             expected_approved=current_set | set(previous_images),
+            expected_namespaces=namespaces,
             all_workload_images=all_workload_images,
         )
+        if cluster is not None:
+            _check_live_namespaces_not_dropped(cluster, rendered_policy)
 
         _publish_output_bundle(
             out,
@@ -2677,7 +2720,7 @@ def approve(
         secondary=secondary,
         rendered_policy=rendered_policy,
         previous_images=previous_images,
-        namespaces=namespaces,
+        namespaces=sorted(rendered_policy.namespaces),
         out=out,
     )
 
