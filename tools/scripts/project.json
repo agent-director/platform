@@ -3,7 +3,7 @@
   "$schema": "../../node_modules/nx/schemas/project-schema.json",
   "projectType": "library",
   "sourceRoot": "tools/scripts",
-  "implicitDependencies": ["charts"],
+  "implicitDependencies": ["charts", "contracts"],
   "tags": ["scope:tools", "type:scripts"],
   "targets": {
     "lint": {
