@@ -4615,6 +4615,12 @@ def test_backup_bucket_policy_lifecycle_and_rc_steps(chart_dir: str) -> None:
             "rustfs-trust",
         }
     # Neither root nor writer secret appears in argv; the writer secret is read via --secret-from-env.
+    assert "WRITER_SECRET_KEY" in environment(steps["rc-user-add"])
+    assert "WRITER_ACCESS_KEY" in environment(steps["rc-user-add"])
+    assert "WRITER_SECRET_KEY" not in environment(steps["rc-policy-create"])
+    assert "WRITER_ACCESS_KEY" not in environment(steps["rc-policy-create"])
+    assert "WRITER_SECRET_KEY" not in environment(steps["rc-policy-attach"])
+    assert "WRITER_ACCESS_KEY" in environment(steps["rc-policy-attach"])
     assert steps["rc-user-add"]["args"] == [
         "admin",
         "user",
@@ -4624,8 +4630,23 @@ def test_backup_bucket_policy_lifecycle_and_rc_steps(chart_dir: str) -> None:
         "--secret-from-env",
         "WRITER_SECRET_KEY",
     ]
-    assert steps["rc-policy-create"]["args"][-1] == "/etc/db-backup-policy/policy.json"
-    assert steps["rc-policy-attach"]["args"][-2] == "--user"
+    assert steps["rc-policy-create"]["args"] == [
+        "admin",
+        "policy",
+        "create",
+        "rfs",
+        "db-backup-put-only",
+        "/etc/db-backup-policy/policy.json",
+    ]
+    assert steps["rc-policy-attach"]["args"] == [
+        "admin",
+        "policy",
+        "attach",
+        "rfs",
+        "db-backup-put-only",
+        "--user",
+        "$(WRITER_ACCESS_KEY)",
+    ]
     assert not any("ROOT" in " ".join(step["args"]) for step in steps.values())
 
 

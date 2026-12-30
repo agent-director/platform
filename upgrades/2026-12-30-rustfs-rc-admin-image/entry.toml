@@ -1,7 +1,7 @@
 title = "RustFS backup provisioning switches from mc to rc"
-breaks = "Helm refuses values files that override rustfs.bucketInit.adminImage with a MinIO client image."
+breaks = "Helm refuses values files that override rustfs.bucketInit.adminImage with a MinIO client image, and helm upgrade --reuse-values carries forward the old default and fails schema validation."
 steps = [
   "Remove any custom rustfs.bucketInit.adminImage override from your Helm values, or update it to a digest-pinned docker.io/rustfs/rc image.",
-  "Deploy the new version.",
+  "Deploy the new version without --reuse-values (use --reset-then-reuse-values or pass your values files).",
 ]
 data = "kept"

@@ -1004,20 +1004,53 @@ def test_db_backup_bucket_is_write_only(
     integration_env: IntegrationEnvironment, tmp_path: Path, chart_dir: str
 ) -> None:
     contract = integration_env.contract
+    bucket_init_jobs = json.loads(
+        contract.kubectl(
+            "get",
+            "job",
+            "-l",
+            f"app=rustfs-bucket-init,app.kubernetes.io/instance={contract.release}",
+            "--namespace",
+            contract.namespace,
+            "-o",
+            "json",
+        ).stdout
+    )["items"]
+    assert bucket_init_jobs, "Expected rustfs-bucket-init Job in platform namespace"
+    create_bucket = next(
+        container
+        for container in bucket_init_jobs[0]["spec"]["template"]["spec"]["containers"]
+        if container["name"] == "create-bucket"
+    )
+    snapshot_bucket = next(
+        entry["value"] for entry in create_bucket["env"] if entry["name"] == "BUCKET"
+    )
     output = _run_python_in_migrator_image(
         integration_env,
         tmp_path,
         "writer-probe",
         S3_CLIENT_PRELUDE
+        + f"\nsnapshot_bucket = {json.dumps(snapshot_bucket)}\n"
         + """
 import uuid
 key = "writer-probe/" + uuid.uuid4().hex
+mpu_key = key + "-mpu"
+upload_id = client.create_multipart_upload(Bucket=bucket, Key=mpu_key)["UploadId"]
 results = {}
 for name, call in {
     "put": lambda: client.put_object(Bucket=bucket, Key=key, Body=b"probe"),
     "get": lambda: client.get_object(Bucket=bucket, Key=key),
     "list": lambda: client.list_objects_v2(Bucket=bucket),
     "delete": lambda: client.delete_object(Bucket=bucket, Key=key),
+    "abort_multipart": lambda: client.abort_multipart_upload(
+        Bucket=bucket, Key=mpu_key, UploadId=upload_id
+    ),
+    "snapshot_put": lambda: client.put_object(
+        Bucket=snapshot_bucket, Key=key, Body=b"probe"
+    ),
+    "snapshot_get": lambda: client.get_object(Bucket=snapshot_bucket, Key=key),
+    "snapshot_list": lambda: client.list_objects_v2(Bucket=snapshot_bucket),
+    "snapshot_delete": lambda: client.delete_object(Bucket=snapshot_bucket, Key=key),
 }.items():
     try:
         call()
@@ -1031,9 +1064,17 @@ print("RESULT " + json.dumps(results))
     assert match is not None, output
     results = json.loads(match.group(1))
     assert results["put"] == "ok", results
-    assert {results["get"], results["list"], results["delete"]}.isdisjoint({"ok"}), (
-        results
+    refused_ops = (
+        "get",
+        "list",
+        "delete",
+        "abort_multipart",
+        "snapshot_put",
+        "snapshot_get",
+        "snapshot_list",
+        "snapshot_delete",
     )
+    assert {results[op] for op in refused_ops}.isdisjoint({"ok"}), results
 
     # The writer key is generated once: a server-side no-op upgrade renders the live value back.
     writer_secret = required_value(integration_env.lifecycle, "dbBackupWriterSecret")
