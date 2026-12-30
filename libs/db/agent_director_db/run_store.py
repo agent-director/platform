@@ -1891,13 +1891,25 @@ def append_events(
     if validated_events:
         last_seq = validated_events[-1][0].seq
         events_t = RunEvent.__table__
-        stored_seq = int(
+        stats = (
             connection.execute(
-                select(func.coalesce(func.max(events_t.c.seq), 0)).where(
-                    events_t.c.run_id == run_row["id"]
-                )
-            ).scalar_one()
+                select(
+                    func.coalesce(func.max(events_t.c.seq), 0).label("max_seq"),
+                    func.count(events_t.c.seq)
+                    .filter(events_t.c.seq >= 1)
+                    .label("positive_count"),
+                ).where(events_t.c.run_id == run_row["id"])
+            )
+            .mappings()
+            .one()
         )
+        stored_seq = int(stats["max_seq"])
+        positive_count = int(stats["positive_count"])
+        if status == "succeeded" and positive_count != max(stored_seq, 0):
+            raise RunEventConflict(
+                "cannot mark run succeeded: stored event history has gaps "
+                f"({positive_count} of {max(stored_seq, 0)} events present)"
+            )
         new_events = _verify_and_split_events(
             connection, run_row["id"], stored_seq, validated_events
         )

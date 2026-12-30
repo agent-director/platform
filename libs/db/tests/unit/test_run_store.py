@@ -51,7 +51,7 @@ from agent_director_db.run_store import (
     list_runs,
     load_snapshot,
 )
-from agent_director_db.yamlio import ImportRejectCode, ImportRejected
+from agent_director_db.yamlio import ExportRefused, ImportRejectCode, ImportRejected
 from agent_director_db.yamlio.import_ import import_bundle
 from agent_director_db.yamlio.records import _canonical as validate_record_row
 from contracts.run_events import (
@@ -2205,6 +2205,134 @@ def test_append_events_rejects_gaps_and_gap_filling_for_forward_readers(
             assert [
                 e.seq for e in list_events(conn, seeder.project_id, run_id, after_seq=2)
             ] == [4]
+
+
+def test_append_events_refuses_succeeded_when_history_has_gap(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    run_id = identity.run_id
+    ev1 = RunEventRecord(
+        seq=1,
+        event_type=RunEventType.step_started,
+        node_key="step-1",
+        payload=StepStartedPayload(),
+    )
+    done4 = RunEventRecord(
+        seq=4,
+        event_type=RunEventType.run_succeeded,
+        payload=RUN_EVENT_PAYLOADS[RunEventType.run_succeeded](),
+    )
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, identity)
+            assert append_events(conn, run_id, [ev1], status="running") == Written(
+                inserted=1, last_seq=1
+            )
+        # Plant a gap [1, 3] (missing seq=2) via direct SQL.
+        with connect(migrated_db.owner) as owner:
+            owner.execute(
+                "INSERT INTO run_events (id, owner_id, project_id, run_id, seq,"
+                " event_type, node_key, payload) VALUES (%s, %s, %s, %s, %s, %s, %s, '{}'::jsonb)",
+                (
+                    make_id(prefix_for("run_events")),
+                    seeder.owner_id,
+                    seeder.project_id,
+                    run_id,
+                    3,
+                    RunEventType.step_started.value,
+                    "step-3",
+                ),
+            )
+
+        # Appending seq=4 (run.succeeded) with status='succeeded' is refused.
+        with eng.begin() as conn, pytest.raises(RunEventConflict, match="gaps"):
+            append_events(conn, run_id, [done4], status="succeeded")
+
+        with eng.connect() as conn:
+            run = get_run(conn, seeder.project_id, run_id)
+            assert run is not None
+            assert run.status == "running"
+            assert run.ended_at is None
+            assert [e.seq for e in list_events(conn, seeder.project_id, run_id)] == [
+                1,
+                3,
+            ]
+
+        # A gapped run can still be closed as failed.
+        with eng.begin() as conn:
+            assert close_run(conn, run_id, code=RunErrorCode.engine_error) is True
+        with eng.connect() as conn:
+            closed = get_run(conn, seeder.project_id, run_id)
+            assert closed is not None
+            assert closed.status == "failed"
+
+        # Replay-repair of an already-stored run.succeeded at seq=3 with a gap [1, 3] is also refused.
+        replay_gap = _make_identity(seeder)
+        done3 = RunEventRecord(
+            seq=3,
+            event_type=RunEventType.run_succeeded,
+            payload=RUN_EVENT_PAYLOADS[RunEventType.run_succeeded](),
+        )
+        with eng.begin() as conn:
+            ensure_run(conn, replay_gap)
+            append_events(conn, replay_gap.run_id, [ev1], status="running")
+        with connect(migrated_db.owner) as owner:
+            owner.execute(
+                "INSERT INTO run_events (id, owner_id, project_id, run_id, seq,"
+                " event_type, payload) VALUES (%s, %s, %s, %s, %s, %s, '{}'::jsonb)",
+                (
+                    make_id(prefix_for("run_events")),
+                    seeder.owner_id,
+                    seeder.project_id,
+                    replay_gap.run_id,
+                    3,
+                    RunEventType.run_succeeded.value,
+                ),
+            )
+        with eng.begin() as conn, pytest.raises(RunEventConflict, match="gaps"):
+            append_events(conn, replay_gap.run_id, [done3], status="succeeded")
+        with eng.connect() as conn:
+            still_open = get_run(conn, seeder.project_id, replay_gap.run_id)
+            assert still_open is not None
+            assert still_open.status == "running"
+
+
+@pytest.mark.parametrize("bad_seq", [0, -1])
+def test_export_records_refuses_run_event_with_non_positive_seq(
+    migrated_db: DbEnv, tmp_path: Path, bad_seq: int
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    with _worker_engine(migrated_db) as eng, eng.begin() as conn:
+        ensure_run(conn, identity)
+    with connect(migrated_db.owner) as owner:
+        owner.execute(
+            "INSERT INTO run_events (id, owner_id, project_id, run_id, seq,"
+            " event_type, payload) VALUES (%s, %s, %s, %s, %s, %s, '{}'::jsonb)",
+            (
+                make_id(prefix_for("run_events")),
+                seeder.owner_id,
+                seeder.project_id,
+                identity.run_id,
+                bad_seq,
+                RunEventType.step_started.value,
+            ),
+        )
+
+    signer = Signer(tmp_path)
+    app = app_engine(migrated_db)
+    try:
+        with pytest.raises(ExportRefused) as err:
+            export_signed(app, signer, tmp_path / "bundle", include_records=True)
+    finally:
+        app.dispose()
+    message = str(err.value)
+    assert "run_events" in message
+    assert "seq" in message
+    assert "pg_dump" in message
 
 
 def test_append_events_replaying_stored_terminal_event_repairs_open_run(
