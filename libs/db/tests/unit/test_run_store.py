@@ -1650,22 +1650,24 @@ def test_load_snapshot_handles_setup_restore_errors_and_invalidated_connection(
         assert not conn.invalidated
         assert (driver.autocommit, driver.isolation_level, driver.read_only) == before
 
-    # 2. Failure during finally restoration invalidates the connection so a
-    #    read-only connection is never returned to the pool.
-    with _worker_engine(migrated_db) as eng, eng.connect() as conn:
-        dbapi = cast("Any", conn.connection.dbapi_connection)
-        orig_rollback = dbapi.rollback
+    # 2. Failure (including BaseException such as asyncio.CancelledError) during
+    #    finally restoration invalidates the connection so a read-only connection
+    #    is never returned to the pool.
+    for exc_type in (RuntimeError, asyncio.CancelledError):
+        with _worker_engine(migrated_db) as eng, eng.connect() as conn:
+            dbapi = cast("Any", conn.connection.dbapi_connection)
+            orig_rollback = dbapi.rollback
 
-        def _boom_rollback() -> Any:
-            raise RuntimeError("rollback failed")
+            def _boom_rollback(err_cls: type[BaseException] = exc_type) -> Any:
+                raise err_cls("rollback failed")
 
-        dbapi.rollback = _boom_rollback
-        try:
-            with pytest.raises(RuntimeError, match="rollback failed"):
-                load_snapshot(conn, seeder.request(wf))
-        finally:
-            dbapi.rollback = orig_rollback
-        assert conn.invalidated
+            dbapi.rollback = _boom_rollback
+            try:
+                with pytest.raises(exc_type, match="rollback failed"):
+                    load_snapshot(conn, seeder.request(wf))
+            finally:
+                dbapi.rollback = orig_rollback
+            assert conn.invalidated
 
     # 3. Connection invalidated inside the snapshot transaction skips restore cleanly.
     with _worker_engine(migrated_db) as eng, eng.connect() as conn:
