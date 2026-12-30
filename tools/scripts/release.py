@@ -2571,6 +2571,51 @@ def _describe_missing_scan_images(images: Mapping[str, str]) -> str:
     return ", ".join(f"{name}: {state}" for name, state in images.items())
 
 
+def _resolve_main_scan_images(
+    source: GitCommit, sha: str, runner: Runner
+) -> tuple[list[ScanTarget], dict[str, str]]:
+    """Resolve every image defined at ``sha``, failing at once on wrong revision labels."""
+    targets: list[ScanTarget] = []
+    unusable: dict[str, str] = {}
+    for definition in images_at(source):
+        name = definition["name"]
+        state, digest = _lookup_digest(runner, name, sha)
+        if state != "found" or digest is None:
+            unusable[name] = state
+        else:
+            labels = image_labels(runner, name, digest)
+            if labels.get(REVISION_LABEL) != sha:
+                raise ReleaseError(
+                    f"{name}:{sha}: revision label is "
+                    f"{one_line(repr(labels.get(REVISION_LABEL)))}, expected {sha}"
+                )
+            targets.append(ScanTarget(name, digest, "main"))
+    return targets, unusable
+
+
+def _emit_main_scan_fallback(
+    head_sha: str,
+    sha: str,
+    steps: int,
+    skipped: Sequence[tuple[str, dict[str, str]]],
+    *,
+    annotate: bool,
+) -> None:
+    for skipped_sha, images in skipped:
+        print(
+            f"release: skipped {skipped_sha}: {_describe_missing_scan_images(images)}",
+            file=sys.stderr,
+        )
+    if steps > 0:
+        noun = "commit" if steps == 1 else "commits"
+        notice = (
+            f"main head {head_sha} had incomplete images; "
+            f"scanning {sha} ({steps} {noun} behind)"
+        )
+        prefix = "::warning::" if annotate else "release: "
+        print(f"{prefix}{notice}", file=sys.stderr)
+
+
 def main_scan_targets(
     root: Path, runner: Runner, *, annotate: bool = False
 ) -> list[ScanTarget]:
@@ -2590,36 +2635,9 @@ def main_scan_targets(
         source = GitCommit(root, sha)
         if steps > 0 and not source.glob("images/*/Dockerfile"):
             break
-        targets: list[ScanTarget] = []
-        unusable: dict[str, str] = {}
-        for definition in images_at(source):
-            name = definition["name"]
-            state, digest = _lookup_digest(runner, name, sha)
-            if state != "found" or digest is None:
-                unusable[name] = state
-            else:
-                labels = image_labels(runner, name, digest)
-                if labels.get(REVISION_LABEL) != sha:
-                    raise ReleaseError(
-                        f"{name}:{sha}: revision label is "
-                        f"{one_line(repr(labels.get(REVISION_LABEL)))}, expected {sha}"
-                    )
-                targets.append(ScanTarget(name, digest, "main"))
+        targets, unusable = _resolve_main_scan_images(source, sha, runner)
         if not unusable:
-            for skipped_sha, images in skipped:
-                print(
-                    f"release: skipped {skipped_sha}: "
-                    f"{_describe_missing_scan_images(images)}",
-                    file=sys.stderr,
-                )
-            if steps > 0:
-                noun = "commit" if steps == 1 else "commits"
-                notice = (
-                    f"main head {head_sha} had incomplete images; "
-                    f"scanning {sha} ({steps} {noun} behind)"
-                )
-                prefix = "::warning::" if annotate else "release: "
-                print(f"{prefix}{notice}", file=sys.stderr)
+            _emit_main_scan_fallback(head_sha, sha, steps, skipped, annotate=annotate)
             return targets
         skipped.append((sha, unusable))
     raise ReleaseError(
@@ -3242,7 +3260,6 @@ def command_build_status(args: argparse.Namespace, root: Path, runner: Runner) -
 
 
 def command_scan_targets(args: argparse.Namespace, root: Path, runner: Runner) -> int:
-    require_full_history(root)
     release = release_scan_targets(root, runner)
     version, release_targets = release if release else ("", [])
     targets = [

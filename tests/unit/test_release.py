@@ -8113,6 +8113,7 @@ def test_scan_targets_give_up_after_20_earlier_commits(
         "dial tcp: lookup ghcr.io: no such host\n",
         "Error: GET https://ghcr.io/v2/x: TOOMANYREQUESTS: rate limited\n",
         "HEAD request failed: HEAD x: DENIED: denied\nError: GET x: connection reset\n",
+        "Error: HEAD x: MANIFEST_UNKNOWN: manifest unknown\nError: GET x: DENIED: requested access is denied\n",
         "",
     ],
 )
@@ -8131,6 +8132,7 @@ def test_scan_targets_stop_at_once_on_registry_error_even_with_an_older_commit(
     code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
     assert (code, written) == (1, {})
     assert err.startswith("release: ") and err.count("\n") == 1
+    assert "no commit of main has a complete set of images" not in err
     assert runner.digest_lookups() == [first]
 
 
@@ -8207,31 +8209,30 @@ def test_scan_targets_refuse_a_no_tags_clone(
     assert runner.registry.calls == [] and runner.gh.calls == []
     with pytest.raises(release.ReleaseError, match="--no-tags"):
         release.release_scan_targets(clone, runner)
+    with pytest.raises(release.ReleaseError, match="--no-tags"):
+        release.main_scan_targets(clone, runner)
 
 
-@pytest.mark.parametrize(
-    "stderr",
-    [
-        "Error: GET x: UNAUTHORIZED: authentication required\n",
-        "Error: GET x: DENIED: denied\n",
-        "dial tcp: lookup ghcr.io: no such host\n",
-        "",
-    ],
-)
-def test_scan_targets_fail_on_any_registry_error_but_a_missing_manifest(
-    scan_repo: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    stderr: str,
+def test_require_full_history_checks_tag_opt_errors_and_allows_tags(
+    scan_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    sha = head(scan_repo)
-    runner = ScanRunner()
-    runner.publish_main(PLAN_NAMES, sha)
-    runner.registry.failures[f"{REGISTRY_PREFIX}/relay:{sha}"] = (1, stderr)
-    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
-    assert (code, written) == (1, {})
-    assert err.startswith("release: ") and err.count("\n") == 1
-    assert "no commit of main has a complete set of images" not in err
+    git(scan_repo, "config", "remote.origin.tagOpt", "--tags")
+    release.require_full_history(scan_repo)
+
+    real_run = subprocess.run
+
+    def fail_tag_opt(
+        args: Sequence[str], *pos: Any, **kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        if list(args[:3]) == ["git", "config", "--get"]:
+            return subprocess.CompletedProcess(
+                list(args), 2, b"", b"bad config file line 1"
+            )
+        return real_run(args, *pos, **kwargs)
+
+    monkeypatch.setattr(release.subprocess, "run", fail_tag_opt)
+    with pytest.raises(release.ReleaseError, match="git config failed"):
+        release.require_full_history(scan_repo)
 
 
 @pytest.mark.parametrize("digest", ["sha256:abc", image_digest("relay") + "\nx", ""])
