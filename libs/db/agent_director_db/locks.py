@@ -4,10 +4,10 @@ The runner holds a session-level ``pg_try_advisory_lock`` on the connection that
 runs its DDL, so the lock spans every transaction it opens and ends with the
 session. The importer holds a transaction-level ``pg_try_advisory_xact_lock``
 inside its apply transaction. An export and ``director-db backup dump`` hold it in
-shared mode, which excludes both. All use one key. Every session that takes the lock
-through this module asks the server to probe its client, so the lock of a node that is
-gone ends with the probes (``SERVER_KEEPALIVES``). The purge functions take the lock in
-SQL and set no probes.
+shared mode: readers run side by side and exclude the runner and the importer. All
+use one key. Every session that takes the lock through this module asks the server to
+probe its client, so the lock of a node that is gone ends with the probes
+(``SERVER_KEEPALIVES``). The purge functions take the lock in SQL and set no probes.
 
 The module also holds the retryable errors and ``transient_error``, which says
 whether a database error is one of them. It imports neither Alembic nor any
@@ -28,6 +28,9 @@ MIGRATION_LOCK_KEY = -5596775485050641786
 
 # int.from_bytes(sha256(b"agent-director:vikunja-provision")[:8], "big", signed=True)
 VIKUNJA_PROVISION_LOCK_KEY = -3090582583330774909
+
+# int.from_bytes(sha256(b"agent-director:restore-check")[:8], "big", signed=True)
+RESTORE_CHECK_LOCK_KEY = -1319024734187102123
 
 DEFAULT_POLL_INTERVAL_S = 2.0
 
@@ -272,6 +275,25 @@ def release_migration_shared_lock(conn: Connection) -> None:
     """Release the shared session lock that ``conn`` took."""
     conn.execute(
         text("SELECT pg_advisory_unlock_shared(:key)"), {"key": MIGRATION_LOCK_KEY}
+    )
+
+
+def acquire_restore_check_lock(
+    conn: Connection,
+    *,
+    timeout_s: float,
+    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+    deadline: float | None = None,
+) -> None:
+    """Take the session-level restore-check lock on the scratch database."""
+    _poll_for_lock(
+        conn,
+        "SELECT pg_try_advisory_lock(:key)",
+        timeout_s=timeout_s,
+        poll_interval_s=poll_interval_s,
+        deadline=deadline,
+        key=RESTORE_CHECK_LOCK_KEY,
+        label="restore-check lock",
     )
 
 
