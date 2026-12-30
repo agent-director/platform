@@ -1142,6 +1142,22 @@ def test_the_head_schema_keeps_every_platform_object_inside_public(
     )
 
 
+def test_run_process_replaces_non_utf8_bytes_on_stderr() -> None:
+    import sys
+
+    result = backup._run_process(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.buffer.write(b'err:\\xff\\xfe\\n')",
+        ],
+        timeout=10.0,
+    )
+    assert result.returncode == 0
+    assert result.stderr.startswith("err:")
+    assert "\ufffd" in result.stderr
+
+
 def test_the_outside_public_guard_detects_a_stray_schema_object(
     migrated_db: DbEnv,
 ) -> None:

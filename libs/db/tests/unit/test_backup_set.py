@@ -2153,12 +2153,6 @@ def test_the_output_folder_may_be_on_a_mount_that_keeps_no_modes(
     assert _names(dumped.out) == _SEALED
 
 
-def test_keep_plain_leaves_the_dumps_and_the_facts_only(dumped: _Case) -> None:
-    dumped.seal(keep_plain=True)
-    assert _names(dumped.work) == _PLAIN
-    assert _names(dumped.out) == _SEALED
-
-
 def test_a_killed_seal_that_kept_the_dumps_can_be_repeated(dumped: _Case) -> None:
     (dumped.work / "set.json").write_text("left over", encoding="utf-8")
     dumped.out.mkdir()

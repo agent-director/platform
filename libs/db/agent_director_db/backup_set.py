@@ -939,3 +939,11 @@ def seal_set(
         work_folder.discard()
         raise
     return manifest
+
+
+create_keepalive_engine = _create_engine
+dump_name = _dump_name
+limit_idle_session = _limit_idle_session
+open_own_directory = _open_own_directory
+read_facts = _read_facts
+regular_size = _regular_size

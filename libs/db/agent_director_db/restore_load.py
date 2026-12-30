@@ -25,17 +25,18 @@ from pathlib import Path
 from typing import Final
 
 from psycopg import sql
-from sqlalchemy import Connection
+from sqlalchemy import Connection, text
 
 from agent_director_db import backup, backup_set, digests, migrate
 from agent_director_db.backup_types import (
+    DEFAULT_BACKUP_LOCK_TIMEOUT_S,
     DEFAULT_CHECK_MAX_BYTES,
     DEFAULT_CHECK_TIMEOUT_S,
     RestoreLoadError,
     RestorePreflightError,
     RestoreVerificationError,
 )
-from agent_director_db.locks import acquire_restore_check_lock
+from agent_director_db.locks import RESTORE_CHECK_LOCK_KEY, acquire_restore_check_lock
 from agent_director_db.termination import write_termination_message
 
 SCRATCH_DATABASE: Final = "restore_check"
@@ -44,33 +45,91 @@ CHECK_RECORD_PREFIX: Final = "agent-director restore-check v1 "
 _CHECK_RECORD_PATTERN: Final = re.compile(
     r"^agent-director restore-check v1 "
     r"status=ok "
-    r"checked_at=(?P<checked_at>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z) "
-    r"taken_at=(?P<taken_at>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z) "
-    r"databases=(?P<databases>[a-z0-9_,]+)$"
+    r"checked_at=(?P<checked_at>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z) "
+    r"taken_at=(?P<taken_at>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z) "
+    r"databases=(?P<databases>[a-z0-9_]+(?:,[a-z0-9_]+)*)$"
 )
 
 ARCHIVE_ENTRIES_TO_SKIP: Final = re.compile(
-    r" SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public"
-    r"| EXTENSION - | COMMENT - EXTENSION "
+    r"^\d+;\s+\d+\s+\d+\s+(?:"
+    r"SCHEMA - public(?: |$)"
+    r"|COMMENT - SCHEMA public(?: |$)"
+    r"|ACL - SCHEMA public(?: |$)"
+    r"|EXTENSION - "
+    r"|COMMENT - EXTENSION "
+    r")"
 )
+
+_ALLOWED_PG_VARS: Final = frozenset(
+    {
+        "PGHOST",
+        "PGPORT",
+        "PGUSER",
+        "PGPASSWORD",
+        "PGDATABASE",
+        "PGSSLMODE",
+        "PGSSLROOTCERT",
+        "PGCONNECT_TIMEOUT",
+    }
+)
+_FORBIDDEN_PG_VARS: Final = frozenset(
+    {
+        "PGHOSTADDR",
+        "PGSERVICE",
+        "PGSERVICEFILE",
+        "PGOPTIONS",
+        "PGPASSFILE",
+    }
+)
+_CONNINFO_PREFIXES: Final = ("postgresql://", "postgres://")
 
 _RESTORE_LIST_FILE: Final = "restore.list"
 CHECK_PLAIN_FILES: Final = (*backup_set.PLAIN_FILES, _RESTORE_LIST_FILE)
 _PRIVATE_FILE: Final = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 _CLEANUP_CONNECT_TIMEOUT: Final = "5"
+_CLEANUP_LOCK_TIMEOUT: Final = "10s"
+_CLEANUP_STATEMENT_TIMEOUT: Final = "30s"
 
 _logger = logging.getLogger("agent_director_db.restore_load")
+
+
+def _pg_restore_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    """Build a sanitized ``PG*`` environment matching ``engine.database_url``."""
+    forbidden = sorted(name for name in _FORBIDDEN_PG_VARS if environ.get(name))
+    if forbidden:
+        raise RestorePreflightError(
+            f"refusing to run pg_restore with unsupported libpq variable(s): "
+            f"{', '.join(forbidden)}"
+        )
+    filtered = {
+        name: value
+        for name, value in environ.items()
+        if name == "PATH" or name in _ALLOWED_PG_VARS
+    }
+    return backup.child_environment(filtered)
+
+
+def _validate_target_database_name(database: str) -> None:
+    if (
+        not database
+        or "=" in database
+        or any(ch.isspace() for ch in database)
+        or database.startswith(_CONNINFO_PREFIXES)
+    ):
+        raise RestorePreflightError(
+            f"refusing target database name {database!r}: looks like a libpq conninfo string"
+        )
 
 
 def _pg_restore_major(
     pg_restore: str, environ: Mapping[str, str], budget: backup.Budget
 ) -> int:
-    version = backup._run_tool(
+    version = backup.run_tool(
         [pg_restore, "--version"], "pg_restore --version", environ, budget
     )
     if version.returncode != 0:
         raise RestorePreflightError("pg_restore --version failed")
-    return backup._major(version.stdout, "pg_restore")
+    return backup.parse_major(version.stdout, "pg_restore")
 
 
 def filter_archive_listing(listing: str) -> list[str]:
@@ -113,15 +172,18 @@ def load(
     """Load ``archive`` into the empty, non-superuser database behind ``connection``.
 
     ``environ`` provides the ``PG*`` variables and ``PATH`` for ``pg_restore``; its
-    ``PGDATABASE`` and ``PGUSER`` must match ``connection``. With ``privileges=False``,
-    ``pg_restore`` receives ``--no-privileges`` so another role (such as
-    ``restore_check``) can load a dump that sets default privileges for ``platform``.
-    ``--create``, ``--clean`` and ``--role`` are never passed.
+    ``PGDATABASE`` and ``PGUSER`` must match ``connection``, and libpq redirect
+    variables (such as ``PGHOSTADDR`` or ``PGSERVICE``) are refused. With
+    ``privileges=False``, ``pg_restore`` receives ``--no-privileges`` so another role
+    (such as ``restore_check``) can load a dump that sets default privileges for
+    ``platform``. ``--create``, ``--clean`` and ``--role`` are never passed.
     """
     if not archive.is_file():
         raise RestorePreflightError(
             f"archive {archive} does not exist or is not a file"
         )
+
+    restore_env = _pg_restore_environment(environ)
 
     row = connection.exec_driver_sql(
         "SELECT current_setting('is_superuser') = 'on' "
@@ -138,10 +200,14 @@ def load(
         raise RestorePreflightError(
             "refusing to restore as a superuser; connect as an ordinary database owner"
         )
-    if environ.get("PGDATABASE") != current_db or environ.get("PGUSER") != session_user:
+    if (
+        restore_env.get("PGDATABASE") != current_db
+        or restore_env.get("PGUSER") != session_user
+    ):
         raise RestorePreflightError(
             "PGDATABASE and PGUSER must match the target database connection"
         )
+    _validate_target_database_name(current_db)
 
     existing = migrate.foreign_objects(connection, ignore=())
     if existing:
@@ -152,8 +218,8 @@ def load(
         )
 
     effective_budget = budget or backup.Budget(DEFAULT_CHECK_TIMEOUT_S)
-    pg_restore = backup.resolve_tool("pg_restore", environ.get("PATH"))
-    client_major = _pg_restore_major(pg_restore, environ, effective_budget)
+    pg_restore = backup.resolve_tool("pg_restore", restore_env.get("PATH"))
+    client_major = _pg_restore_major(pg_restore, restore_env, effective_budget)
     server_major = server_num // 10000
     if client_major < server_major:
         raise RestorePreflightError(
@@ -161,16 +227,16 @@ def load(
             "it cannot load this dump"
         )
 
-    listing = backup._run_tool(
+    listing = backup.run_tool(
         [pg_restore, "-l", str(archive)],
         "pg_restore --list",
-        environ,
+        restore_env,
         effective_budget,
     )
     if listing.returncode != 0:
         raise RestoreLoadError(
             f"pg_restore --list exited {listing.returncode}: "
-            f"{backup._first_line(listing.stderr)}"
+            f"{backup.first_line(listing.stderr)}"
         )
 
     kept = filter_archive_listing(listing.stdout)
@@ -192,11 +258,11 @@ def load(
         if not privileges:
             argv.append("--no-privileges")
         argv += ["-d", current_db, str(archive)]
-        result = backup._run_tool(argv, "pg_restore", environ, effective_budget)
+        result = backup.run_tool(argv, "pg_restore", restore_env, effective_budget)
         if result.returncode != 0:
             raise RestoreLoadError(
                 f"pg_restore exited {result.returncode}: "
-                f"{backup._first_line(result.stderr)}"
+                f"{backup.first_line(result.stderr)}"
             )
     finally:
         if folder is not None:
@@ -232,7 +298,10 @@ class RestoreCheckRecord:
 
 
 def _format_utc(moment: datetime) -> str:
-    return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    if moment.tzinfo is None:
+        raise ValueError("restore-check timestamps must be timezone-aware")
+    utc = moment.astimezone(UTC).replace(tzinfo=None)
+    return f"{utc.isoformat(timespec='microseconds')}Z"
 
 
 def render_check_record(record: RestoreCheckRecord) -> str:
@@ -252,11 +321,24 @@ def parse_check_record(comment: str | None) -> RestoreCheckRecord | None:
     match = _CHECK_RECORD_PATTERN.fullmatch(comment)
     if match is None:
         return None
-    return RestoreCheckRecord(
-        checked_at=datetime.fromisoformat(match.group("checked_at")),
-        taken_at=datetime.fromisoformat(match.group("taken_at")),
-        databases=tuple(match.group("databases").split(",")),
-    )
+    databases = tuple(match.group("databases").split(","))
+    if (
+        len(set(databases)) != len(databases)
+        or any(name not in backup_set.DATABASE_NAMES for name in databases)
+        or list(databases) != sorted(databases)
+    ):
+        return None
+    try:
+        record = RestoreCheckRecord(
+            checked_at=datetime.fromisoformat(match.group("checked_at")).astimezone(
+                UTC
+            ),
+            taken_at=datetime.fromisoformat(match.group("taken_at")).astimezone(UTC),
+            databases=databases,
+        )
+        return record if render_check_record(record) == comment else None
+    except (ValueError, OverflowError):
+        return None
 
 
 def read_last_check(
@@ -267,7 +349,7 @@ def read_last_check(
     Works from any database and any role on the same PostgreSQL server without
     connecting to ``restore_check``.
     """
-    comment = digests._run(
+    comment = digests.run_sql(
         connection,
         sql.SQL(
             "SELECT shobj_description(oid, 'pg_database') "
@@ -277,18 +359,23 @@ def read_last_check(
     return parse_check_record(str(comment) if comment is not None else None)
 
 
+def _set_database_comment(
+    connection: Connection, database: str, comment: str | None
+) -> None:
+    value = sql.SQL("NULL") if comment is None else sql.Literal(comment)
+    digests.run_sql(
+        connection,
+        sql.SQL("COMMENT ON DATABASE {} IS {}").format(sql.Identifier(database), value),
+    )
+
+
 def _record_check_success(
     connection: Connection,
     database: str,
     record: RestoreCheckRecord,
 ) -> str:
     rendered = render_check_record(record)
-    digests._run(
-        connection,
-        sql.SQL("COMMENT ON DATABASE {} IS {}").format(
-            sql.Identifier(database), sql.Literal(rendered)
-        ),
-    )
+    _set_database_comment(connection, database, rendered)
     return rendered
 
 
@@ -296,7 +383,7 @@ def _verify_scratch_database(
     connection: Connection,
     environ: Mapping[str, str],
     facts: backup_set.SetFacts | None = None,
-) -> tuple[str, str]:
+) -> tuple[str, str, str | None]:
     expected_db, expected_user = _validate_scratch_env(environ)
     row = connection.exec_driver_sql(
         "SELECT current_database(), session_user, current_user, "
@@ -359,18 +446,18 @@ def _verify_scratch_database(
             f"refusing to touch database {current_db!r}: it carries a database mark "
             "or foreign comment"
         )
-    return current_db, current_user
+    return current_db, current_user, comment
 
 
 def _empty_scratch(connection: Connection, role: str) -> None:
-    digests._run(
+    digests.run_sql(
         connection,
         sql.SQL("DROP OWNED BY {} CASCADE").format(sql.Identifier(role)),
     )
 
 
 def _revoke_public_access(connection: Connection, database: str) -> None:
-    digests._run(
+    digests.run_sql(
         connection,
         sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(
             sql.Identifier(database)
@@ -378,11 +465,26 @@ def _revoke_public_access(connection: Connection, database: str) -> None:
     )
 
 
-def cleanup_scratch(environ: Mapping[str, str]) -> None:
+def _try_acquire_restore_check_lock(connection: Connection) -> bool:
+    return bool(
+        connection.execute(
+            text("SELECT pg_try_advisory_lock(:key)"),
+            {"key": RESTORE_CHECK_LOCK_KEY},
+        ).scalar_one()
+    )
+
+
+def cleanup_scratch(
+    environ: Mapping[str, str],
+    *,
+    restore_comment: tuple[bool, str | None] = (False, None),
+) -> None:
     """Best-effort ``DROP OWNED BY <scratch_role> CASCADE`` after an interruption.
 
-    Re-verifies every scratch invariant before issuing ``DROP OWNED``, so it can
-    never touch a live database. Failures are logged and never mask the caller's exit.
+    Re-verifies every scratch invariant and acquires ``RESTORE_CHECK_LOCK_KEY``
+    non-blockingly before issuing ``DROP OWNED``, so it can never touch a live
+    database or wipe a concurrent restore check. Failures are logged and never
+    mask the caller's exit.
     """
     try:
         _validate_scratch_env(environ)
@@ -392,12 +494,27 @@ def cleanup_scratch(environ: Mapping[str, str]) -> None:
                 "PGCONNECT_TIMEOUT", _CLEANUP_CONNECT_TIMEOUT
             ),
         }
-        engine = backup_set._create_engine(cleanup_env)
+        engine = backup_set.create_keepalive_engine(cleanup_env)
         try:
             with engine.connect() as raw:
                 conn = raw.execution_options(isolation_level="AUTOCOMMIT")
-                _, current_user = _verify_scratch_database(conn, cleanup_env)
+                conn.exec_driver_sql(f"SET lock_timeout = '{_CLEANUP_LOCK_TIMEOUT}'")
+                conn.exec_driver_sql(
+                    f"SET statement_timeout = '{_CLEANUP_STATEMENT_TIMEOUT}'"
+                )
+                current_db, current_user, _ = _verify_scratch_database(
+                    conn, cleanup_env
+                )
+                if not _try_acquire_restore_check_lock(conn):
+                    _logger.warning(
+                        "skipping scratch cleanup: another restore check holds the lock"
+                    )
+                    return
                 _empty_scratch(conn, current_user)
+                _revoke_public_access(conn, current_db)
+                should_restore, previous_comment = restore_comment
+                if should_restore:
+                    _set_database_comment(conn, current_db, previous_comment)
         finally:
             engine.dispose()
     except Exception as exc:  # noqa: BLE001 - cleanup must not mask a signal or error
@@ -409,9 +526,10 @@ def check_set(
     folder: backup_set.Folder,
     *,
     max_bytes: int = DEFAULT_CHECK_MAX_BYTES,
-    lock_timeout_s: float = 300.0,
+    lock_timeout_s: float = DEFAULT_BACKUP_LOCK_TIMEOUT_S,
     timeout_s: float = DEFAULT_CHECK_TIMEOUT_S,
     on_scratch_locked: Callable[[], None] | None = None,
+    on_scratch_cleaned: Callable[[], None] | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> dict[backup_set.DatabaseName, digests.DatabaseDigests]:
     """Restore every dump in ``folder`` into the scratch database and verify its digests.
@@ -423,17 +541,19 @@ def check_set(
     if max_bytes <= 0:
         raise RestorePreflightError("--max-bytes must be a positive integer")
 
-    folder.hold(CHECK_PLAIN_FILES, opener=backup_set._open_own_directory)
-    scratch_locked = False
+    folder.hold(CHECK_PLAIN_FILES, opener=backup_set.open_own_directory)
+    scratch_dirty = False
     engine = None
     active_conn: Connection | None = None
+    scratch_db: str | None = None
     scratch_user: str | None = None
+    previous_comment: str | None = None
     try:
         _validate_scratch_env(environ)
         backup.resolve_tool("pg_restore", environ.get("PATH"))
-        facts, _ = backup_set._read_facts(folder)
+        facts, _ = backup_set.read_facts(folder)
         for name, db_facts in facts.databases.items():
-            dump_size = backup_set._regular_size(folder, backup_set._dump_name(name))
+            dump_size = backup_set.regular_size(folder, backup_set.dump_name(name))
             largest = max(db_facts.database_bytes, dump_size)
             if largest > max_bytes:
                 raise RestorePreflightError(
@@ -441,23 +561,29 @@ def check_set(
                     f"({max_bytes}); raise --max-bytes if the volume has room"
                 )
 
-        engine = backup_set._create_engine(environ)
+        engine = backup_set.create_keepalive_engine(environ)
         checked: dict[backup_set.DatabaseName, digests.DatabaseDigests] = {}
         with engine.connect() as raw:
             conn = raw.execution_options(isolation_level="AUTOCOMMIT")
             active_conn = conn
-            backup_set._limit_idle_session(conn)
-            current_db, current_user = _verify_scratch_database(conn, environ, facts)
+            backup_set.limit_idle_session(conn)
+            current_db, current_user, previous_comment = _verify_scratch_database(
+                conn, environ, facts
+            )
+            scratch_db = current_db
             scratch_user = current_user
             acquire_restore_check_lock(conn, timeout_s=lock_timeout_s)
-            scratch_locked = True
             if on_scratch_locked is not None:
                 on_scratch_locked()
             budget = backup.Budget(timeout_s)
             _revoke_public_access(conn, current_db)
             for name, expected in facts.databases.items():
                 _empty_scratch(conn, current_user)
-                archive = folder.path / backup_set._dump_name(name)
+                archive = folder.path / backup_set.dump_name(name)
+                scratch_dirty = True
+                # ``pg_restore`` runs in a separate subprocess connection for up to
+                # ``timeout_s`` while this autocommit connection holds the advisory lock.
+                conn.exec_driver_sql("SET idle_session_timeout = '0'")
                 load(
                     archive,
                     conn,
@@ -466,6 +592,7 @@ def check_set(
                     budget=budget,
                     folder=folder,
                 )
+                backup_set.limit_idle_session(conn)
                 actual = digests.snapshot_digests(
                     conn,
                     lock_timeout_s=lock_timeout_s,
@@ -473,10 +600,14 @@ def check_set(
                 )
                 differences = digests.compare(expected, actual)
                 _empty_scratch(conn, current_user)
+                _revoke_public_access(conn, current_db)
                 if differences:
+                    _set_database_comment(conn, current_db, previous_comment)
+                    scratch_dirty = False
                     raise RestoreVerificationError(
                         f"{name} backup failed restore check: " + "; ".join(differences)
                     )
+                scratch_dirty = False
                 checked[name] = actual
             record = RestoreCheckRecord(
                 checked_at=clock(),
@@ -486,21 +617,31 @@ def check_set(
             rendered = _record_check_success(conn, current_db, record)
             write_termination_message(rendered)
             active_conn = None
+            if on_scratch_cleaned is not None:
+                on_scratch_cleaned()
         engine.dispose()
         engine = None
         folder.clear()
         return checked
     except BaseException:
-        if scratch_locked and scratch_user is not None:
+        if scratch_dirty and scratch_user is not None and scratch_db is not None:
             cleaned = False
             if active_conn is not None and not active_conn.invalidated:
                 try:
                     _empty_scratch(active_conn, scratch_user)
+                    _revoke_public_access(active_conn, scratch_db)
+                    _set_database_comment(active_conn, scratch_db, previous_comment)
                     cleaned = True
                 except Exception:  # noqa: BLE001 - fall back to fresh connection
                     cleaned = False
+            if engine is not None:
+                with contextlib.suppress(Exception):
+                    engine.dispose()
+                engine = None
             if not cleaned:
-                cleanup_scratch(environ)
+                cleanup_scratch(environ, restore_comment=(True, previous_comment))
+        if on_scratch_cleaned is not None:
+            on_scratch_cleaned()
         if engine is not None:
             with contextlib.suppress(Exception):
                 engine.dispose()

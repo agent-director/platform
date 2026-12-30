@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 DEFAULT_DUMP_TIMEOUT_S = 600.0
+DEFAULT_BACKUP_LOCK_TIMEOUT_S = 300
 DEFAULT_CHECK_TIMEOUT_S = 1200.0
 DEFAULT_CHECK_MAX_BYTES = 2 * 1024**3
 DEFAULT_VIKUNJA_DATABASE = "vikunja"

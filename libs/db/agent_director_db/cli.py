@@ -27,6 +27,7 @@ from sqlalchemy.exc import DBAPIError
 
 from agent_director_db import migrate, vikunja
 from agent_director_db.backup_types import (
+    DEFAULT_BACKUP_LOCK_TIMEOUT_S,
     DEFAULT_CHECK_MAX_BYTES,
     DEFAULT_CHECK_TIMEOUT_S,
     DEFAULT_DUMP_TIMEOUT_S,
@@ -43,7 +44,6 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_TEMPFAIL = 75
 DEFAULT_LOCK_TIMEOUT_S = 120
-DEFAULT_BACKUP_LOCK_TIMEOUT_S = 300
 
 _VERSION_COLUMN_LENGTH = 32
 _REVISION_NUMBER = re.compile(r"^(\d{4})_")
@@ -58,6 +58,14 @@ def _configure_logging() -> None:
         format="level=%(levelname)s logger=%(name)s msg=%(message)r",
         force=True,
     )
+
+
+def _write_stderr(text: str) -> None:
+    try:
+        sys.stderr.write(text)
+        sys.stderr.flush()
+    except OSError:
+        pass
 
 
 def _settle_stderr() -> None:
@@ -254,7 +262,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             raise ExportRefused(
                 "--include-records needs --i-understand-records-contain-sensitive-data"
             )
-        sys.stderr.write(RECORDS_WARNING)
+        _write_stderr(RECORDS_WARNING)
     engine = create_sync(os.environ)
     try:
         digest = export_definitions(
@@ -300,7 +308,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         )
         return EXIT_ERROR
     if not keys_file:
-        sys.stderr.write(
+        _write_stderr(
             "note: no trusted keys were given; the signature was not checked\n"
         )
     if args.offline:
@@ -499,16 +507,20 @@ def _cmd_backup_seal(args: argparse.Namespace) -> int:
 def _cmd_backup_check(args: argparse.Namespace) -> int:
     from agent_director_db import backup_set, restore_load
 
-    scratch_locked = False
+    scratch_needs_cleanup = False
 
     def mark_locked() -> None:
-        nonlocal scratch_locked
-        scratch_locked = True
+        nonlocal scratch_needs_cleanup
+        scratch_needs_cleanup = True
+
+    def mark_cleaned() -> None:
+        nonlocal scratch_needs_cleanup
+        scratch_needs_cleanup = False
 
     with backup_set.Folder(args.work) as work:
 
         def cleanup() -> None:
-            if scratch_locked:
+            if scratch_needs_cleanup:
                 restore_load.cleanup_scratch(os.environ)
             work.discard()
 
@@ -520,6 +532,7 @@ def _cmd_backup_check(args: argparse.Namespace) -> int:
                 lock_timeout_s=args.lock_timeout,
                 timeout_s=args.timeout,
                 on_scratch_locked=mark_locked,
+                on_scratch_cleaned=mark_cleaned,
             ),
             cleanup=cleanup,
         )

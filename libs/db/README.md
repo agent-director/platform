@@ -32,7 +32,7 @@
 | `agent_director_db/migrate.py` | The advisory-lock runner (`upgrade`), `SchemaAheadError` and the head helpers |
 | `agent_director_db/database_mark.py` | Reads and writes the mark that tells a restored database from the original (see "The mark of a database") |
 | `agent_director_db/runtime_grants.py` | The check of what each runtime role holds and of the triggers of every append-only and delete-guarded table, `RuntimeGrantsError`, `ProtectionTriggerError` and `repair_statements` |
-| `agent_director_db/locks.py` | `MIGRATION_LOCK_KEY`, `VIKUNJA_PROVISION_LOCK_KEY`, the exclusive, transaction-level and shared acquire helpers, and the retryable `LockTimeout`, `LockConflict` and `DatabaseUnavailable` |
+| `agent_director_db/locks.py` | `MIGRATION_LOCK_KEY`, `VIKUNJA_PROVISION_LOCK_KEY`, `RESTORE_CHECK_LOCK_KEY`, the exclusive, transaction-level and shared acquire helpers, and the retryable `LockTimeout`, `LockConflict` and `DatabaseUnavailable` |
 | `agent_director_db/termination.py` | Appends a line to the container's termination message (`/dev/termination-log`), and turns Ctrl-C, `SIGHUP`, `SIGQUIT` and `SIGTERM` into an exit that cleans up; importable without the `ops` extra |
 | `agent_director_db/first_run.py` | The first-run records restore behind `director-db first-run-restore` (see "First-run records restore") |
 | `agent_director_db/backup_types.py` | Dependency-free `BackupReceipt`, `BackupHook`, `LazyBackupHook`, `NoBackupConfigured` and the error classes of a backup |
@@ -518,7 +518,7 @@ director-db backup check --work DIR [--max-bytes BYTES] [--lock-timeout SECONDS]
 
 | Setting | Meaning |
 |---|---|
-| `PG*` | Server, TLS settings, scratch database (`restore_check`) and its non-superuser owner role (`restore_check`). Any live database name, live role, superuser/privileged role, or database carrying an `agent-director v1` mark is refused before any DDL runs |
+| `PG*` | Server, TLS settings, scratch database (`restore_check` or `restore_check_<suffix>`) and its non-superuser owner role (`restore_check` or `restore_check_<suffix>`). Any live database name, live role, superuser/privileged role, or database carrying an `agent-director v1` mark is refused before any DDL runs |
 | `--work DIR` | Private folder written by `backup dump` and kept by `backup seal --keep-plain`. Plain files are deleted on success, error and signal interruption |
 | `--max-bytes BYTES` | Default `2147483648` (2 GiB). Refuses a database or dump above this size so the scratch copy does not fill the shared database volume |
 | `--lock-timeout SECONDS` | Default `300`. How long to wait on the scratch database's session advisory lock (`RESTORE_CHECK_LOCK_KEY`); exits `75` on expiry |

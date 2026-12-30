@@ -472,6 +472,11 @@ def _run_tool(
         ) from None
 
 
+first_line = _first_line
+parse_major = _major
+run_tool = _run_tool
+
+
 def scratch_limit(environ: Mapping[str, str], directory: Path) -> int:
     """How many bytes ``directory`` may take: the configured limit, or its free space."""
     raw = environ.get(SCRATCH_LIMIT_VARIABLE, "")

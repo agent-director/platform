@@ -123,6 +123,7 @@ def test_heads_and_help_open_no_database_connection() -> None:
         ["backup", "--help"],
         ["backup", "dump", "--help"],
         ["backup", "seal", "--help"],
+        ["backup", "check", "--help"],
         ["vikunja", "--help"],
         ["vikunja", "prepare", "--help"],
         ["vikunja", "provision", "--help"],
@@ -351,6 +352,7 @@ def test_heads_and_help_never_create_an_engine(
         ["backup", "--help"],
         ["backup", "dump", "--help"],
         ["backup", "seal", "--help"],
+        ["backup", "check", "--help"],
         ["vikunja", "--help"],
         ["vikunja", "prepare", "--help"],
         ["vikunja", "provision", "--help"],
@@ -585,3 +587,93 @@ def test_backup_dump_with_an_unreachable_database_exits_75(
     assert result.returncode == 75
     assert "retry the backup dump" in result.stderr
     assert SENTINEL not in result.stdout + result.stderr
+
+
+def test_backup_check_with_an_unreachable_database_exits_75(
+    fresh_db: DbEnv, pg_server: PgServer, tmp_path: Path
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir(mode=0o700)
+    (work / "facts.json").write_text(
+        '{"version":1,"installation":"home","system_identifier":"1",'
+        '"taken_at":"2026-12-30T00:00:00Z","platform_release":"1.2.3",'
+        '"postgresql_version_num":180000,'
+        '"databases":{"platform":{"revision":"0001_baseline","database_bytes":10,'
+        '"tables":{},"sequences":{}}}}',
+        encoding="utf-8",
+    )
+    (work / "platform.dump").write_bytes(b"PGDMP")
+    env = {
+        **_with_sentinel(fresh_db.owner),
+        "PGDATABASE": "restore_check",
+        "PGUSER": "restore_check",
+        "PATH": f"{pg_server.bin_dir}{os.pathsep}{os.defpath}",
+        "PGPORT": "1",
+    }
+    result = _run(["backup", "check", "--work", str(work)], env)
+    assert result.returncode == 75
+    assert "retry the backup check" in result.stderr
+    assert SENTINEL not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_exit"),
+    [
+        (LockTimeout("waiting for restore-check lock"), 75),
+    ],
+)
+def test_backup_check_maps_lock_timeout_to_exit_75(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    exc: Exception,
+    expected_exit: int,
+) -> None:
+    from agent_director_db import restore_load
+
+    def fail(*_: object, **__: object) -> object:
+        raise exc
+
+    monkeypatch.setattr(restore_load, "check_set", fail)
+    assert cli.main(["backup", "check", "--work", str(tmp_path)]) == expected_exit
+
+
+def test_backup_check_maps_restore_and_timeout_errors_to_exit_1(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from agent_director_db import restore_load
+    from agent_director_db.backup_types import (
+        BackupTimeoutError,
+        RestoreLoadError,
+        RestorePreflightError,
+        RestoreVerificationError,
+    )
+
+    for exc in (
+        RestorePreflightError("bad target"),
+        RestoreLoadError("corrupt dump"),
+        RestoreVerificationError("table mismatch"),
+        BackupTimeoutError("budget exhausted"),
+    ):
+
+        def _raise(*_: object, _exc: Exception = exc, **__: object) -> object:
+            raise _exc
+
+        monkeypatch.setattr(restore_load, "check_set", _raise)
+        assert cli.main(["backup", "check", "--work", str(tmp_path)]) == 1
+
+
+def test_write_stderr_suppresses_broken_pipe() -> None:
+    script = (
+        "import os; "
+        "from agent_director_db import cli; "
+        "os.close(2); "
+        "cli._write_stderr('notice\\n'); "
+        "cli._settle_stderr()"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0

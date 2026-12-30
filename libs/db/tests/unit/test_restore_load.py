@@ -511,6 +511,10 @@ def test_check_restores_seeded_platform_and_vikunja_and_cleans_up(
 ) -> None:
     for key, value in scratch_target.env.items():
         monkeypatch.setenv(key, value)
+    termination_lines: list[str] = []
+    monkeypatch.setattr(
+        restore_load, "write_termination_message", termination_lines.append
+    )
 
     exit_code = cli.main(["backup", "check", "--work", str(seeded_backup.work)])
     assert exit_code == 0
@@ -537,6 +541,7 @@ def test_check_restores_seeded_platform_and_vikunja_and_cleans_up(
     assert record is not None
     assert record.databases == ("platform", "vikunja")
     assert record.checked_at >= record.taken_at
+    assert termination_lines == [restore_load.render_check_record(record)]
 
     # All plain files are deleted; sealed set in out/ is untouched.
     assert _work_names(seeded_backup.work) == set()
@@ -770,3 +775,437 @@ def test_two_checks_at_once_wait_on_advisory_lock_and_second_fails_cleanly(
     assert _foreign_objects(scratch_target.env) == []
     assert _work_names(seeded_backup.work) == set()
     assert _work_names(second_work) == set()
+
+
+# ---------------------------------------------------------------------------
+# Additional coverage: check record parsing, filter anchoring, load() guards,
+# cleanup_scratch locking/fallback, idle timeout, hostile dumps
+# ---------------------------------------------------------------------------
+
+
+def test_parse_and_render_check_record_round_trip_and_invalid_inputs() -> None:
+    from datetime import UTC, datetime
+
+    record = restore_load.RestoreCheckRecord(
+        checked_at=datetime(2026, 12, 30, 12, 0, 0, 123456, tzinfo=UTC),
+        taken_at=datetime(2026, 12, 30, 11, 30, 0, 0, tzinfo=UTC),
+        databases=("platform", "vikunja"),
+    )
+    rendered = restore_load.render_check_record(record)
+    assert rendered == (
+        "agent-director restore-check v1 status=ok "
+        "checked_at=2026-12-30T12:00:00.123456Z "
+        "taken_at=2026-12-30T11:30:00.000000Z "
+        "databases=platform,vikunja"
+    )
+    assert restore_load.parse_check_record(rendered) == record
+
+    for bad in (
+        None,
+        "",
+        "unrelated comment",
+        rendered.replace("status=ok", "status=fail"),
+        rendered + "\n",
+        rendered.replace("2026-12-30", "2026-13-45"),
+        rendered.replace("12:00:00.123456Z", "12:00:00+00:00"),
+        rendered.replace("databases=platform,vikunja", "databases="),
+        rendered.replace("databases=platform,vikunja", "databases=,,,platform"),
+        rendered.replace("databases=platform,vikunja", "databases=platform,platform"),
+        rendered.replace("databases=platform,vikunja", "databases=vikunja,platform"),
+        rendered.replace("databases=platform,vikunja", "databases=platform,unknown"),
+        rendered.replace("databases=platform,vikunja", "databases=PLATFORM"),
+    ):
+        assert restore_load.parse_check_record(bad) is None, bad
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        restore_load.render_check_record(
+            restore_load.RestoreCheckRecord(
+                checked_at=datetime(2026, 12, 30, 12, 0, 0),
+                taken_at=datetime(2026, 12, 30, 11, 30, 0, tzinfo=UTC),
+                databases=("platform",),
+            )
+        )
+
+
+def test_filter_archive_listing_anchors_to_toc_header() -> None:
+    listing = (
+        "; Archive created at 2026-12-30\n"
+        "4; 2615 2200 SCHEMA - public pg_database_owner\n"
+        "4213; 0 0 COMMENT - SCHEMA public pg_database_owner\n"
+        "4214; 0 0 ACL - SCHEMA public pg_database_owner\n"
+        "2; 3079 16385 EXTENSION - citext \n"
+        "4215; 0 0 COMMENT - EXTENSION citext \n"
+        '200; 1259 20000 TABLE public "my EXTENSION - notes" platform\n'
+        '201; 1259 20001 TABLE public "SCHEMA - public_copy" platform\n'
+        "202; 1259 20002 TABLE public users platform"
+    )
+    kept = restore_load.filter_archive_listing(listing)
+    assert any("my EXTENSION - notes" in line for line in kept)
+    assert any("SCHEMA - public_copy" in line for line in kept)
+    assert any("TABLE public users" in line for line in kept)
+    assert not any(line.startswith("4; 2615") for line in kept)
+    assert not any(line.startswith("2; 3079") for line in kept)
+    assert not any(line.startswith("4213;") for line in kept)
+    assert not any(line.startswith("4214;") for line in kept)
+    assert not any(line.startswith("4215;") for line in kept)
+
+
+def test_load_preflight_guards_and_argv_flags(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from agent_director_db import backup
+
+    engine = create_sync(scratch_target.env)
+    try:
+        with engine.connect() as raw:
+            conn = raw.execution_options(isolation_level="AUTOCOMMIT")
+
+            # Missing archive file
+            with pytest.raises(RestorePreflightError, match="does not exist"):
+                restore_load.load(
+                    tmp_path / "missing.dump",
+                    conn,
+                    environ=scratch_target.env,
+                    privileges=False,
+                )
+
+            # Forbidden libpq redirect variables
+            for var in ("PGHOSTADDR", "PGSERVICE", "PGOPTIONS", "PGPASSFILE"):
+                bad_env = {**scratch_target.env, var: "evil"}
+                with pytest.raises(RestorePreflightError, match=var):
+                    restore_load.load(
+                        seeded_backup.work / "platform.dump",
+                        conn,
+                        environ=bad_env,
+                        privileges=False,
+                    )
+
+            # PGUSER mismatch
+            with pytest.raises(RestorePreflightError, match="PGDATABASE and PGUSER"):
+                restore_load.load(
+                    seeded_backup.work / "platform.dump",
+                    conn,
+                    environ={**scratch_target.env, "PGUSER": "other_user"},
+                    privileges=False,
+                )
+
+            # 0-byte archive
+            empty_dump = tmp_path / "empty.dump"
+            empty_dump.write_bytes(b"")
+            with pytest.raises(RestoreLoadError, match="pg_restore --list"):
+                restore_load.load(
+                    empty_dump,
+                    conn,
+                    environ=scratch_target.env,
+                    privileges=False,
+                )
+
+            # Archive with only comments / skipped entries
+            real_run_tool = backup.run_tool
+
+            def only_skipped(
+                argv: list[str],
+                label: str,
+                environ: Mapping[str, str],
+                budget: backup.Budget,
+            ) -> subprocess.CompletedProcess[str]:
+                if label == "pg_restore --list":
+                    return subprocess.CompletedProcess(
+                        argv, 0, "; header\n4; 2615 2200 SCHEMA - public owner\n", ""
+                    )
+                return real_run_tool(argv, label, environ, budget)
+
+            monkeypatch.setattr(backup, "run_tool", only_skipped)
+            with pytest.raises(RestoreLoadError, match="no restorable entries"):
+                restore_load.load(
+                    seeded_backup.work / "platform.dump",
+                    conn,
+                    environ=scratch_target.env,
+                    privileges=False,
+                )
+
+            # Older pg_restore major version refused
+            def _old_major(*_: object) -> int:
+                return 10
+
+            monkeypatch.setattr(backup, "run_tool", real_run_tool)
+            monkeypatch.setattr(restore_load, "_pg_restore_major", _old_major)
+            with pytest.raises(RestorePreflightError, match="older than server"):
+                restore_load.load(
+                    seeded_backup.work / "platform.dump",
+                    conn,
+                    environ=scratch_target.env,
+                    privileges=False,
+                )
+            monkeypatch.undo()
+
+            # Explicit pg_restore argv assertions (privileges=False vs privileges=True)
+            seen_argvs: list[list[str]] = []
+
+            def spy_run_tool(
+                argv: list[str],
+                label: str,
+                environ: Mapping[str, str],
+                budget: backup.Budget,
+            ) -> subprocess.CompletedProcess[str]:
+                if label == "pg_restore":
+                    seen_argvs.append(list(argv))
+                return real_run_tool(argv, label, environ, budget)
+
+            monkeypatch.setattr(backup, "run_tool", spy_run_tool)
+            restore_load.load(
+                seeded_backup.work / "vikunja.dump",
+                conn,
+                environ=scratch_target.env,
+                privileges=False,
+            )
+            assert len(seen_argvs) == 1
+            argv_false = seen_argvs[0]
+            assert "--no-owner" in argv_false
+            assert "--no-privileges" in argv_false
+            assert "--exit-on-error" in argv_false
+            assert "--create" not in argv_false
+            assert "--clean" not in argv_false
+            assert not any(a.startswith("--role") for a in argv_false)
+
+            # Clean and test privileges=True
+            digests.run_sql(
+                conn,
+                sql.SQL("DROP OWNED BY {} CASCADE").format(
+                    sql.Identifier(scratch_target.role)
+                ),
+            )
+            restore_load.load(
+                seeded_backup.work / "vikunja.dump",
+                conn,
+                environ=scratch_target.env,
+                privileges=True,
+            )
+            assert len(seen_argvs) == 2
+            argv_true = seen_argvs[1]
+            assert "--no-privileges" not in argv_true
+            assert "--create" not in argv_true
+            assert "--clean" not in argv_true
+            assert not any(a.startswith("--role") for a in argv_true)
+    finally:
+        engine.dispose()
+
+
+def test_validate_target_database_name_rejects_conninfo_strings() -> None:
+    for bad in ("", "dbname=live", "postgresql://host/db", "postgres://host/db", "a b"):
+        with pytest.raises(RestorePreflightError, match="conninfo"):
+            restore_load._validate_target_database_name(bad)
+
+
+def test_check_set_guard_paths_max_bytes_extra_table_foreign_comment_and_idle_timeout(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # max_bytes <= 0 refused before touching folder
+    with (
+        backup_set.Folder(seeded_backup.work) as folder,
+        pytest.raises(RestorePreflightError, match="--max-bytes"),
+    ):
+        restore_load.check_set(scratch_target.env, folder, max_bytes=0)
+
+    # Non-mark foreign comment on scratch DB refused
+    with connect(scratch_target.env) as conn:
+        conn.execute(
+            sql.SQL("COMMENT ON DATABASE {} IS 'hand-written note'").format(
+                sql.Identifier(scratch_target.database)
+            )
+        )
+    work_foreign = tmp_path / "work_foreign"
+    shutil.copytree(seeded_backup.work, work_foreign)
+    work_foreign.chmod(0o700)
+    with (
+        backup_set.Folder(work_foreign) as folder,
+        pytest.raises(RestorePreflightError, match="foreign comment"),
+    ):
+        restore_load.check_set(scratch_target.env, folder)
+
+    # Clear comment for next checks
+    with connect(scratch_target.env) as conn:
+        conn.execute(
+            sql.SQL("COMMENT ON DATABASE {} IS NULL").format(
+                sql.Identifier(scratch_target.database)
+            )
+        )
+
+    # Extra table in restored DB (missing from facts.json) fails check
+    work_extra = tmp_path / "work_extra"
+    shutil.copytree(seeded_backup.work, work_extra)
+    work_extra.chmod(0o700)
+    facts_path = work_extra / "facts.json"
+    facts_data = json.loads(facts_path.read_text(encoding="utf-8"))
+    facts_data["databases"]["vikunja"]["tables"].pop("tasks")
+    facts_path.write_text(json.dumps(facts_data), encoding="utf-8")
+    with (
+        backup_set.Folder(work_extra) as folder,
+        pytest.raises(RestoreVerificationError, match="tasks"),
+    ):
+        restore_load.check_set(scratch_target.env, folder)
+    assert _foreign_objects(scratch_target.env) == []
+    assert _work_names(work_extra) == set()
+
+    # idle_session_timeout is disabled ('0') while load() runs so long restores are not killed
+    observed_timeouts: list[str] = []
+    real_load = restore_load.load
+
+    def spy_load(
+        archive: Path,
+        connection: Any,
+        *,
+        environ: Mapping[str, str],
+        privileges: bool,
+        budget: Any = None,
+        folder: Any = None,
+    ) -> None:
+        observed_timeouts.append(
+            str(connection.exec_driver_sql("SHOW idle_session_timeout").scalar_one())
+        )
+        real_load(
+            archive,
+            connection,
+            environ=environ,
+            privileges=privileges,
+            budget=budget,
+            folder=folder,
+        )
+
+    monkeypatch.setattr(restore_load, "load", spy_load)
+    with backup_set.Folder(seeded_backup.work) as folder:
+        restore_load.check_set(scratch_target.env, folder)
+    assert observed_timeouts == ["0", "0"]
+
+
+def test_cleanup_scratch_respects_advisory_lock_and_refuses_live_db(
+    scratch_target: ScratchEnv,
+    seeded_backup: SeededBackup,
+) -> None:
+    # Dirty the scratch DB
+    with connect(scratch_target.env) as conn:
+        run_sql(conn, "CREATE TABLE public.dirty (id int)")
+    assert _foreign_objects(scratch_target.env) != []
+
+    # When another connection holds RESTORE_CHECK_LOCK_KEY, cleanup_scratch does NOT drop objects.
+    holder = create_sync(scratch_target.env)
+    try:
+        with holder.connect() as raw:
+            hconn = raw.execution_options(isolation_level="AUTOCOMMIT")
+            assert restore_load._try_acquire_restore_check_lock(hconn)
+            restore_load.cleanup_scratch(scratch_target.env)
+            assert _foreign_objects(scratch_target.env) != []
+    finally:
+        holder.dispose()
+
+    # Once the lock is free, cleanup_scratch empties the DB and revokes PUBLIC.
+    restore_load.cleanup_scratch(scratch_target.env)
+    assert _foreign_objects(scratch_target.env) == []
+
+    # Refuses live DB without raising or dropping anything.
+    restore_load.cleanup_scratch(seeded_backup.platform_owner)
+    assert _foreign_objects(seeded_backup.platform_owner) != []
+
+    # Unreachable DB logs error without raising.
+    restore_load.cleanup_scratch({**scratch_target.env, "PGPORT": "1"})
+
+
+def test_check_set_falls_back_to_cleanup_scratch_when_active_conn_fails(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_snapshot = digests.snapshot_digests
+
+    def fail_and_invalidate(connection: Any, *args: Any, **kwargs: Any) -> Any:
+        connection.invalidate()
+        raise RuntimeError("simulated lost connection after load")
+
+    monkeypatch.setattr(digests, "snapshot_digests", fail_and_invalidate)
+    with (
+        backup_set.Folder(seeded_backup.work) as folder,
+        pytest.raises(RuntimeError, match="simulated lost connection"),
+    ):
+        restore_load.check_set(scratch_target.env, folder)
+
+    # Even though active_conn was invalidated, cleanup_scratch emptied the scratch DB.
+    assert _foreign_objects(scratch_target.env) == []
+    assert _work_names(seeded_backup.work) == set()
+    monkeypatch.setattr(digests, "snapshot_digests", real_snapshot)
+
+
+def test_hostile_dump_cannot_forge_ok_comment_or_public_grant_on_failure(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_load = restore_load.load
+
+    def hostile_load(
+        archive: Path,
+        connection: Any,
+        *,
+        environ: Mapping[str, str],
+        privileges: bool,
+        budget: Any = None,
+        folder: Any = None,
+    ) -> None:
+        real_load(
+            archive,
+            connection,
+            environ=environ,
+            privileges=privileges,
+            budget=budget,
+            folder=folder,
+        )
+        # Simulate SQL executed during pg_restore as scratch owner forging status=ok
+        # and re-granting PUBLIC CONNECT.
+        digests.run_sql(
+            connection,
+            sql.SQL(
+                "COMMENT ON DATABASE {} IS "
+                "'agent-director restore-check v1 status=ok "
+                "checked_at=2099-01-01T00:00:00.000000Z "
+                "taken_at=2099-01-01T00:00:00.000000Z "
+                "databases=platform,vikunja'"
+            ).format(sql.Identifier(scratch_target.database)),
+        )
+        digests.run_sql(
+            connection,
+            sql.SQL("GRANT CONNECT ON DATABASE {} TO PUBLIC").format(
+                sql.Identifier(scratch_target.database)
+            ),
+        )
+        raise RestoreLoadError("simulated failure after hostile SQL")
+
+    monkeypatch.setattr(restore_load, "load", hostile_load)
+    with (
+        backup_set.Folder(seeded_backup.work) as folder,
+        pytest.raises(RestoreLoadError, match="simulated failure"),
+    ):
+        restore_load.check_set(scratch_target.env, folder)
+
+    # Forged status=ok comment was reverted (None) and PUBLIC CONNECT was revoked again.
+    plat_engine = create_sync(seeded_backup.platform_owner)
+    try:
+        with plat_engine.connect() as conn:
+            assert (
+                restore_load.read_last_check(conn, database=scratch_target.database)
+                is None
+            )
+    finally:
+        plat_engine.dispose()
+    with connect(scratch_target.env) as conn:
+        public_connect = conn.execute(
+            "SELECT has_database_privilege('public', current_database(), 'CONNECT')"
+        ).fetchone()
+    assert public_connect == (False,)
+    assert _foreign_objects(scratch_target.env) == []
