@@ -488,6 +488,39 @@
         "typescript"
       ],
       "allowedVersions": "<6"
+    },
+    {
+      "description": [
+        "Quay does not reliably expose release timestamps via the Docker registry API, and MINC tags carry an -okd-scos(.ec).N-amd64 suffix that default Docker versioning cannot order."
+      ],
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchFileNames": [
+        "tools/scripts/microshift.sh"
+      ],
+      "matchPackageNames": [
+        "quay.io/minc-org/minc"
+      ],
+      "minimumReleaseAgeBehaviour": "timestamp-optional",
+      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-okd-scos\\.(?:ec\\.)?(?<build>\\d+)-amd64$",
+      "groupName": "microshift-ci"
+    },
+    {
+      "description": [
+        "Keep the disposable CI MicroShift local-path-provisioner and busybox helper image pins grouped with the MicroShift CI helper."
+      ],
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchFileNames": [
+        "tools/scripts/microshift.sh"
+      ],
+      "matchPackageNames": [
+        "docker.io/rancher/local-path-provisioner",
+        "docker.io/library/busybox"
+      ],
+      "groupName": "microshift-ci"
     }
   ],
   "customManagers": [
@@ -585,6 +618,19 @@
       ],
       "datasourceTemplate": "docker",
       "autoReplaceStringTemplate": "- repository: {{{depName}}}\n    version: \"{{{newValue}}}\"\n    digest: {{{newDigest}}}"
+    },
+    {
+      "description": [
+        "Digest-pinned container images used by the weekly MicroShift CI helper (MINC runtime and disposable local-path storage provisioner)."
+      ],
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^tools/scripts/microshift\\.sh$/"
+      ],
+      "matchStrings": [
+        "(?:MINC_IMAGE_AMD64|LOCAL_PATH_PROVISIONER_IMAGE|LOCAL_PATH_HELPER_IMAGE)=\"(?<depName>[^:@\"\\s]+):(?<currentValue>[^@\"\\s]+)@(?<currentDigest>sha256:[0-9a-f]{64})\""
+      ],
+      "datasourceTemplate": "docker"
     }
   ]
 }
