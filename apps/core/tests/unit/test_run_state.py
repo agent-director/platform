@@ -1121,6 +1121,10 @@ class TestRunObjects:
         with Stubber(s3), pytest.raises(ObjectIntegrityError):
             await objects.get(traversal_ref, "run-1")
 
+        # put() validates ObjectRef (e.g. >1024-char key) before issuing put_object.
+        with Stubber(s3), pytest.raises(ValueError):
+            await objects.put("run-1", "a" * 1000, b"x")
+
         # Oversized S3 body in get() raises ObjectIntegrityError and closes stream.
         spy = _ClosingSpy(b"X" * (64 + objects_mod._MAX_ENVELOPE_OVERHEAD + 1))
         ok_ref = ObjectRef(key="runs/run-1/out-1", mac=ring.mac(b"x"), size=1)

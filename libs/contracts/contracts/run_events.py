@@ -31,6 +31,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializeAsAny,
     StringConstraints,
     model_validator,
 )
@@ -900,7 +901,7 @@ class RunEventRecord(GuardedModel):
     seq: _Positive
     event_type: RunEventType
     node_key: NodePath | None = None
-    payload: _EventPayload
+    payload: SerializeAsAny[_EventPayload]
     payload_object_key: str | None = None
 
     @model_validator(mode="before")

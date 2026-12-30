@@ -2798,6 +2798,11 @@ def test_run_event_record_accepts_every_event_type_and_rejects_model_construct(
     )
     assert record.event_type is event_type
     assert record.seq == 1
+    assert run_events.RunEventRecord.model_validate(record.model_dump()) == record
+    assert (
+        run_events.RunEventRecord.model_validate_json(record.model_dump_json())
+        == record
+    )
 
     # Also accepts raw dict payload (e.g. JSON deserialization).
     from_dict = run_events.RunEventRecord.model_validate(
