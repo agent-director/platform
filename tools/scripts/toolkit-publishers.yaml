@@ -1,0 +1,9 @@
+publishers:
+  - repositories:
+      - ghcr.io/agent-director/toolkit-core-mcp
+    trust:
+      verified:
+        repository: agent-director/toolkit-core
+        signer_workflow: agent-director/toolkit-core/.github/workflows/ci.yml
+        source_ref_pattern: ^refs/tags/v[0-9]+[.][0-9]+[.][0-9]+$
+        trigger: push

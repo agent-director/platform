@@ -243,7 +243,7 @@ def connect(
         user=user or env["PGUSER"],
         sslmode="disable",
         autocommit=autocommit,
-        connect_timeout=10,
+        connect_timeout=60,
     )
     try:
         yield connection

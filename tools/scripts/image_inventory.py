@@ -38,6 +38,7 @@ SEGMENT = r"[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*"
 REPOSITORY = re.compile(rf"{HOST}(?:/{SEGMENT})+")
 VERSION = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 GITHUB_REPOSITORY = r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}(?:/|\Z))[A-Za-z0-9._-]+"
 PUBLISHER = re.compile(GITHUB_REPOSITORY)
 SIGNER_WORKFLOW = re.compile(
@@ -499,7 +500,12 @@ def attestation_argv(repository: str, digest: str, trust: Verified) -> list[str]
 
 
 def evidence_problem(
-    result: object, repository: str, digest: str, trust: Verified
+    result: object,
+    repository: str,
+    digest: str,
+    trust: Verified,
+    *,
+    source_commit: str | None = None,
 ) -> str | None:
     """Why this result does not prove that the publisher built the image, or None.
 
@@ -544,11 +550,20 @@ def evidence_problem(
     if not matches:
         expected = trust.source_ref or trust.source_ref_pattern
         return f"its source ref is {ref!r}, not {expected!r}"
+    if source_commit is not None:
+        found_commit = lookup(certificate, "sourceRepositoryDigest")
+        if found_commit != source_commit:
+            return f"its source commit is {found_commit!r}, not {source_commit!r}"
     return None
 
 
 def verify_evidence(
-    repository: str, digest: str, trust: Verified, runner: Runner
+    repository: str,
+    digest: str,
+    trust: Verified,
+    runner: Runner,
+    *,
+    source_commit: str | None = None,
 ) -> str:
     """Require one result that passes every check, and return its source ref."""
     image = f"{repository}@{digest}"
@@ -559,7 +574,9 @@ def verify_evidence(
         raise InventoryError(f"{image}: gh found no attestation")
     problems: list[str] = []
     for result in results:
-        problem = evidence_problem(result, repository, digest, trust)
+        problem = evidence_problem(
+            result, repository, digest, trust, source_commit=source_commit
+        )
         if problem is None:
             return str(
                 lookup(
@@ -585,10 +602,21 @@ def scan_gate(image: str, runner: Runner) -> None:
         raise InventoryError(f"{image}: the image scan failed or found a vulnerability")
 
 
-def verify_publisher(image: str, file: Path, scan: bool, runner: Runner) -> int:
+def verify_publisher(
+    image: str,
+    file: Path,
+    scan: bool,
+    runner: Runner,
+    *,
+    source_commit: str | None = None,
+) -> int:
     repository, _, digest = image.partition("@")
     if not (REPOSITORY.fullmatch(repository) and DIGEST.fullmatch(digest)):
         raise InventoryError(f"{image!r} is not <repository>@sha256:<digest>")
+    if source_commit is not None and COMMIT.fullmatch(source_commit) is None:
+        raise InventoryError(
+            "--source-commit must be a 40- or 64-character lowercase hex commit id"
+        )
     for publisher in parse_publishers(file.read_bytes().decode("utf-8"), file.name):
         if repository in publisher.repositories:
             trust = publisher.trust
@@ -596,13 +624,18 @@ def verify_publisher(image: str, file: Path, scan: bool, runner: Runner) -> int:
     else:
         raise InventoryError(f"{file.name}: no publisher lists {repository}")
     if isinstance(trust, Verified):
-        ref = verify_evidence(repository, digest, trust, runner)
+        ref = verify_evidence(
+            repository, digest, trust, runner, source_commit=source_commit
+        )
         answer = {
             "image": image,
             "status": "verified",
             "publisher": trust.repository,
             "source_ref": ref,
         }
+        if source_commit is not None:
+            answer["signer_workflow"] = trust.signer_workflow
+            answer["source_commit"] = source_commit
         code = 0
     else:
         answer = {"image": image, "status": "exception", "reason": trust.reason}
@@ -1064,6 +1097,11 @@ def main(
     verifying.add_argument("--image", required=True, metavar="REPOSITORY@DIGEST")
     verifying.add_argument("--publishers", required=True, type=Path, metavar="FILE")
     verifying.add_argument(
+        "--source-commit",
+        metavar="SHA",
+        help="require the attestation to name this commit",
+    )
+    verifying.add_argument(
         "--scan", action="store_true", help="also run the image scan gate"
     )
     reviewing = commands.add_parser(
@@ -1075,7 +1113,13 @@ def main(
     args = parser.parse_args(argv)
     try:
         if args.command == "verify-publisher":
-            return verify_publisher(args.image, args.publishers, args.scan, runner)
+            return verify_publisher(
+                args.image,
+                args.publishers,
+                args.scan,
+                runner,
+                source_commit=args.source_commit,
+            )
         if args.command == "review-exceptions":
             day_of_review = today or datetime.now(UTC).date()
             images = load_inventory(inventory)

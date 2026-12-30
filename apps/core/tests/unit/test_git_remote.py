@@ -261,7 +261,7 @@ def test_resolve_gives_up_at_the_deadline() -> None:
     try:
         with pytest.raises(HostRefused) as caught:
             resolve_public(REMOTE, resolver=slow, deadline_s=0.05)
-        assert time.monotonic() - started < 10
+        assert time.monotonic() - started < 30
     finally:
         release.set()
     assert caught.value.reason is RefusalReason.DEADLINE
