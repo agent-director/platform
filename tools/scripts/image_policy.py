@@ -22,6 +22,7 @@ import importlib.util
 import io
 import json
 import math
+import os
 import re
 import shlex
 import shutil
@@ -672,17 +673,21 @@ class ImagesModule(Protocol):
     def image_definitions(self, root: Path) -> list[dict[str, str]]: ...
 
 
-@functools.cache
-def images_module() -> ImagesModule:
-    # Loaded by path, as release.py does: `import images` fails under pytest.
+def _load_sibling_module(module_name: str, filename: str) -> Any:
+    # Loaded by path, as release.py does: bare sibling imports fail under pytest.
     spec = importlib.util.spec_from_file_location(
-        "images", Path(__file__).with_name("images.py")
+        module_name, Path(__file__).with_name(filename)
     )
     if spec is None or spec.loader is None:
-        raise ImagePolicyError("cannot load images.py")
+        raise ImagePolicyError(f"cannot load {filename}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return cast(ImagesModule, module)
+    return module
+
+
+@functools.cache
+def images_module() -> ImagesModule:
+    return cast(ImagesModule, _load_sibling_module("images", "images.py"))
 
 
 def first_party_references(tag: str, root: Path = ROOT) -> list[str]:
@@ -1755,7 +1760,7 @@ def policy_status(cluster: Cluster, release: str, *, kind: bool, today: date) ->
 
 # approve
 
-APPROVE_COMMAND_TIMEOUT = 120.0
+APPROVE_COMMAND_TIMEOUT = 30.0
 TRANSPORT_RETRIES = 3
 TRANSPORT_RETRY_PAUSE = 2.0
 TRANSPORT_ERROR = re.compile(
@@ -1774,8 +1779,10 @@ DEFAULT_PLATFORM_RELEASE = "platform"
 DEFAULT_SUBSTRATE_RELEASE = "agent-substrate"
 DEFAULT_PLATFORM_NAMESPACE = "platform"
 DEFAULT_SUBSTRATE_NAMESPACE = "agent-substrate"
-INVENTORY_RELPATH = "charts/image-policy/files/third-party-images.yaml"
-OPERATOR_VALUES_RELPATH = "charts/postgres-operator-values.yaml"
+INVENTORY_SUBPATH = Path("image-policy") / "files" / "third-party-images.yaml"
+INVENTORY_RELPATH = f"charts/{INVENTORY_SUBPATH.as_posix()}"
+OPERATOR_VALUES_FILENAME = "postgres-operator-values.yaml"
+CANONICAL_REPOSITORY = "agent-director/platform"
 
 
 class ToolRunner(Protocol):
@@ -1834,27 +1841,27 @@ class InventoryModule(Protocol):
 
 @functools.cache
 def release_module() -> ReleaseModule:
-    # Loaded by path, as images.py is: `import release` fails under pytest.
-    spec = importlib.util.spec_from_file_location(
-        "release", Path(__file__).with_name("release.py")
-    )
-    if spec is None or spec.loader is None:
-        raise ImagePolicyError("cannot load release.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return cast(ReleaseModule, module)
+    return cast(ReleaseModule, _load_sibling_module("release", "release.py"))
 
 
 @functools.cache
 def inventory_module() -> InventoryModule:
-    spec = importlib.util.spec_from_file_location(
-        "image_inventory", Path(__file__).with_name("image_inventory.py")
+    return cast(
+        InventoryModule,
+        _load_sibling_module("image_inventory", "image_inventory.py"),
     )
-    if spec is None or spec.loader is None:
-        raise ImagePolicyError("cannot load image_inventory.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return cast(InventoryModule, module)
+
+
+def _run_checked(
+    argv: Sequence[str], *, label: str, runner: Runner, timeout: float
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return runner(argv, stdin=None, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ImagePolicyError(f"{label} timed out") from None
+    except OSError as error:
+        reason = error.strerror or type(error).__name__
+        raise ImagePolicyError(f"{label} could not run: {reason}") from None
 
 
 def is_transport_error(stderr: str) -> bool:
@@ -1904,33 +1911,21 @@ def check_logins(runner: Runner) -> None:
 
     Never quotes ``crane auth get`` stdout in an error, because it carries credentials.
     """
-    try:
-        gh = runner(
-            ["gh", "auth", "status", "--hostname", "github.com", "--active"],
-            stdin=None,
-            timeout=COMMAND_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired:
-        raise ImagePolicyError("gh auth status timed out") from None
-    except OSError as error:
-        reason = error.strerror or type(error).__name__
-        raise ImagePolicyError(f"gh auth status could not run: {reason}") from None
+    gh = _run_checked(
+        ["gh", "auth", "status", "--hostname", "github.com", "--active"],
+        label="gh auth status",
+        runner=runner,
+        timeout=COMMAND_TIMEOUT,
+    )
     if gh.returncode != 0:
         raise ImagePolicyError("gh is not logged in to github.com; run `gh auth login`")
 
-    try:
-        crane = runner(
-            ["crane", "auth", "get", "ghcr.io"],
-            stdin=None,
-            timeout=COMMAND_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired:
-        raise ImagePolicyError("crane auth get ghcr.io timed out") from None
-    except OSError as error:
-        reason = error.strerror or type(error).__name__
-        raise ImagePolicyError(
-            f"crane auth get ghcr.io could not run: {reason}"
-        ) from None
+    crane = _run_checked(
+        ["crane", "auth", "get", "ghcr.io"],
+        label="crane auth get ghcr.io",
+        runner=runner,
+        timeout=COMMAND_TIMEOUT,
+    )
     if crane.returncode != 0:
         raise ImagePolicyError(
             "not logged in to ghcr.io; run `crane auth login ghcr.io`"
@@ -1947,6 +1942,42 @@ def check_logins(runner: Runner) -> None:
         raise ImagePolicyError(
             "not logged in to ghcr.io (no credentials stored); run `crane auth login ghcr.io`"
         )
+
+
+def is_newest_published_release(
+    root: Path, version: str, tool_runner: ToolRunner
+) -> bool:
+    """True when no local release tag or published GitHub Release is newer than ``version``."""
+    rel = release_module()
+    target = rel.parse_version(version)
+    if not rel.is_newest_release(root, version):
+        return False
+    result = tool_runner(
+        [
+            "gh",
+            "api",
+            "--paginate",
+            f"repos/{CANONICAL_REPOSITORY}/releases",
+            "--jq",
+            ".[] | select(.draft == false and .prerelease == false) | .tag_name",
+        ]
+    )
+    if result.returncode != 0:
+        err = squeeze(result.stderr)[:DETAIL_LIMIT] or "no output"
+        raise ImagePolicyError(
+            f"cannot list published releases in {CANONICAL_REPOSITORY}: {err}"
+        )
+    for raw_tag in result.stdout.splitlines():
+        tag = raw_tag.strip()
+        if not tag.startswith("v"):
+            continue
+        try:
+            published = rel.parse_version(tag[1:])
+        except ValueError:
+            continue
+        if published > target:
+            return False
+    return True
 
 
 def export_charts(root: Path, commit: str, version: str, dest: Path) -> Path:
@@ -2032,7 +2063,7 @@ def first_party_overrides(
 
 def operator_values_images(charts_dir: Path) -> set[str]:
     """The Postgres operator and Spilo images from ``charts/postgres-operator-values.yaml``."""
-    path = charts_dir / "postgres-operator-values.yaml"
+    path = charts_dir / OPERATOR_VALUES_FILENAME
     if not path.is_file():
         return set()
     try:
@@ -2074,19 +2105,16 @@ def render_chart(
     argv = ["helm", "template", release, str(chart_dir), "--namespace", namespace]
     for path in values_files:
         argv.extend(["-f", str(path)])
-    try:
-        result = runner(argv, stdin=None, timeout=APPROVE_COMMAND_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        raise ImagePolicyError(f"helm template {chart_dir.name} timed out") from None
-    except OSError as error:
-        reason = error.strerror or type(error).__name__
-        raise ImagePolicyError(
-            f"helm template {chart_dir.name} could not run: {reason}"
-        ) from None
+    result = _run_checked(
+        argv,
+        label=f"helm template {chart_dir.name}",
+        runner=runner,
+        timeout=APPROVE_COMMAND_TIMEOUT,
+    )
     if result.returncode != 0:
-        raise ImagePolicyError(
-            f"helm template {chart_dir.name} failed: {detail(result)}"
-        )
+        # Never fall back to stdout, which can hold rendered Kubernetes Secrets.
+        err = squeeze(result.stderr)[:DETAIL_LIMIT] or "no output"
+        raise ImagePolicyError(f"helm template {chart_dir.name} failed: {err}")
     return load_documents(result.stdout)
 
 
@@ -2095,6 +2123,17 @@ def format_date_range(values: Sequence[str]) -> str:
     if not ordered:
         return "none"
     return ordered[0] if len(ordered) == 1 else f"{ordered[0]} .. {ordered[-1]}"
+
+
+@dataclass(frozen=True)
+class ChartTargets:
+    platform_release: str
+    substrate_release: str
+    platform_namespace: str
+    substrate_namespace: str
+    operator_namespace: str
+    platform_values: tuple[Path, ...]
+    substrate_values: tuple[Path, ...]
 
 
 @dataclass(frozen=True)
@@ -2111,6 +2150,42 @@ class VerifiedRelease:
     unused_first_party: tuple[str, ...]
 
 
+def _verify_third_party_inventory(
+    charts_dir: Path,
+    version: str,
+    commit: str,
+    tool_runner: ToolRunner,
+    progress: Callable[[str], None],
+) -> tuple[str, ...]:
+    inv = inventory_module()
+    inv_path = charts_dir / INVENTORY_SUBPATH
+    if not inv_path.is_file():
+        raise ImagePolicyError(
+            f"release {version} ({commit[:12]}) lacks {INVENTORY_RELPATH}"
+        )
+    try:
+        inventory_entries = inv.parse_inventory(
+            inv_path.read_text(encoding="utf-8"), INVENTORY_RELPATH
+        )
+    except ValueError as error:
+        raise ImagePolicyError(f"release {version}: {error}") from None
+
+    inventory_approved: list[str] = []
+    for entry in inventory_entries:
+        if entry.scope == "test":
+            continue
+        if isinstance(entry.trust, inv.Verified):
+            progress(f"  verifying third-party {entry.name}...")
+            try:
+                inv.verify_evidence(
+                    entry.repository, entry.digest, entry.trust, tool_runner
+                )
+            except ValueError as error:
+                raise ImagePolicyError(f"release {version}: {error}") from None
+        inventory_approved.append(entry.name)
+    return tuple(sorted(set(inventory_approved)))
+
+
 def verify_release_version(
     *,
     root: Path,
@@ -2122,7 +2197,6 @@ def verify_release_version(
 ) -> VerifiedRelease:
     """Resolve, export, and verify every first-party and verified third-party image of ``version``."""
     rel = release_module()
-    inv = inventory_module()
     try:
         commit = rel.released_commit(version, tool_runner)
     except ValueError as error:
@@ -2150,31 +2224,9 @@ def verify_release_version(
         except ValueError as error:
             raise ImagePolicyError(f"release {version}: {error}") from None
 
-    inv_path = charts_dir / "image-policy" / "files" / "third-party-images.yaml"
-    if not inv_path.is_file():
-        raise ImagePolicyError(
-            f"release {version} ({commit[:12]}) lacks {INVENTORY_RELPATH}"
-        )
-    try:
-        inventory_entries = inv.parse_inventory(
-            inv_path.read_text(encoding="utf-8"), INVENTORY_RELPATH
-        )
-    except ValueError as error:
-        raise ImagePolicyError(f"release {version}: {error}") from None
-
-    inventory_approved: list[str] = []
-    for entry in inventory_entries:
-        if entry.scope == "test":
-            continue
-        if isinstance(entry.trust, inv.Verified):
-            progress(f"  verifying third-party {entry.name}...")
-            try:
-                inv.verify_evidence(
-                    entry.repository, entry.digest, entry.trust, tool_runner
-                )
-            except ValueError as error:
-                raise ImagePolicyError(f"release {version}: {error}") from None
-        inventory_approved.append(entry.name)
+    inventory_approved = _verify_third_party_inventory(
+        charts_dir, version, commit, tool_runner, progress
+    )
 
     digests = {image.name: image.digest for image in plan}
     platform_overrides, platform_used = first_party_overrides(
@@ -2202,7 +2254,7 @@ def verify_release_version(
         charts_dir=charts_dir,
         digests=digests,
         evidence=tuple(evidence),
-        inventory_approved=tuple(sorted(set(inventory_approved))),
+        inventory_approved=inventory_approved,
         platform_overrides=platform_overrides,
         substrate_overrides=substrate_overrides,
         used_first_party=used_refs,
@@ -2217,234 +2269,153 @@ def warn_cluster_status(
     today: date,
     progress: Callable[[str], None],
 ) -> None:
-    """Run ``policy_status`` before approving and warn loudly on report mode or overdue entries."""
+    """Run ``policy_status`` before approving and warn loudly on any live policy issue."""
     report = policy_status(cluster, release, kind=False, today=today)
     if report.code == NOT_ENFORCING:
         progress(
             f"WARNING: live image policy is NOT ENFORCING (status exit {NOT_ENFORCING}): "
             f"{report.lines[0] if report.lines else 'no details'}"
         )
-    elif report.code == KIND_ONLY:
+    if report.kind_only:
         progress(
             f"WARNING: live image policy has kind-only switches enabled (status exit {KIND_ONLY})"
         )
     for line in report.lines:
-        if line.startswith("PROBLEM: OVERDUE"):
+        if line.startswith(("PROBLEM:", "unfinished deploy:")):
             progress(f"WARNING: {line}")
 
 
-def approve(
-    *,
-    version: str,
-    out: Path,
-    also: str | None = None,
-    cluster: Cluster | None = None,
-    release: str = "image-policy",
-    platform_values: Sequence[Path] = (),
-    substrate_values: Sequence[Path] = (),
-    platform_namespace: str = DEFAULT_PLATFORM_NAMESPACE,
-    substrate_namespace: str = DEFAULT_SUBSTRATE_NAMESPACE,
-    operator_namespace: str | None = None,
-    platform_release: str = DEFAULT_PLATFORM_RELEASE,
-    substrate_release: str = DEFAULT_SUBSTRATE_RELEASE,
-    allow_older: bool = False,
-    root: Path = ROOT,
-    runner: Runner = run_tool,
-    sleep: Callable[[float], None] = time.sleep,
-    today: Callable[[], date] = utc_today,
-    progress: Callable[[str], None] | None = None,
-) -> list[str]:
-    """Verify a released version's signed evidence and write its approval bundle to ``out``.
-
-    Writes nothing to ``out`` unless every check succeeds.
-    """
-    say = (
-        progress
-        if progress is not None
-        else (lambda line: print(line, file=sys.stderr))
-    )
-    op_namespace = (
-        operator_namespace if operator_namespace is not None else platform_namespace
-    )
-
-    rel = release_module()
-    try:
-        rel.parse_version(version)
-        if also is not None:
-            rel.parse_version(also)
-    except ValueError as error:
-        raise ImagePolicyError(str(error)) from None
-    if also is not None and also == version:
-        raise ImagePolicyError("--also must name a different version than --version")
-
+def _validate_output_dir(out: Path) -> None:
+    if out.is_symlink():
+        raise ImagePolicyError(f"{out} is a symlink; pass a new or empty directory")
     if out.exists():
         if not out.is_dir():
             raise ImagePolicyError(f"{out} exists and is not a directory")
         if any(out.iterdir()):
             raise ImagePolicyError(f"{out} is not empty; pass a new or empty directory")
 
-    for values_file in (*platform_values, *substrate_values):
-        if not values_file.is_file():
-            raise ImagePolicyError(f"values file does not exist: {values_file}")
 
-    check_logins(runner)
+def _write_json_values(path: Path, data: Any) -> Path:
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return path
 
-    if cluster is not None:
-        warn_cluster_status(cluster, release, today=today(), progress=say)
 
-    try:
-        main_ref = rel.canonical_main(root)
-        head_sha = rel.commit_of(root, main_ref)
-        chain = rel.first_parent(root, head_sha)
-        newest = rel.is_newest_release(root, version)
-    except ValueError as error:
-        raise ImagePolicyError(str(error)) from None
-
-    if not newest and not allow_older:
-        raise ImagePolicyError(
-            f"release {version} is not the newest release tag; pass --allow-older to approve it"
-        )
-
-    tool_runner = make_retrying_runner(runner, sleep=sleep)
-
-    with tempfile.TemporaryDirectory(prefix="image-policy-approve-") as temp:
-        stage = Path(temp)
-        primary = verify_release_version(
-            root=root,
-            version=version,
-            chain=chain,
-            dest=stage / "primary",
-            tool_runner=tool_runner,
-            progress=say,
-        )
-        secondary: VerifiedRelease | None = None
-        if also is not None:
-            secondary = verify_release_version(
-                root=root,
-                version=also,
-                chain=chain,
-                dest=stage / "also",
-                tool_runner=tool_runner,
-                progress=say,
-            )
-
-        def write_json(path: Path, data: Any) -> Path:
-            path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-            return path
-
-        primary_platform_file = write_json(
-            stage / "platform.values.yaml", primary.platform_overrides
-        )
-        primary_substrate_file = write_json(
-            stage / "agent-substrate.values.yaml", primary.substrate_overrides
-        )
-
-        # Render the exported charts with the operator's values files and generated digests.
-        all_docs: list[Manifest] = []
-        primary_docs = [
-            *render_chart(
-                primary.charts_dir / "platform",
-                platform_release,
-                platform_namespace,
-                [*platform_values, primary_platform_file],
-                runner,
-            ),
-            *render_chart(
-                primary.charts_dir / "agent-substrate",
-                substrate_release,
-                substrate_namespace,
-                [*substrate_values, primary_substrate_file],
-                runner,
-            ),
-        ]
-        all_docs.extend(primary_docs)
-        all_workload_images = workload_images(primary_docs) | operator_values_images(
-            primary.charts_dir
-        )
-
-        if secondary is not None:
-            also_platform_file = write_json(
-                stage / "also-platform.values.yaml", secondary.platform_overrides
-            )
-            also_substrate_file = write_json(
-                stage / "also-agent-substrate.values.yaml",
-                secondary.substrate_overrides,
-            )
-            also_docs = [
-                *render_chart(
-                    secondary.charts_dir / "platform",
-                    platform_release,
-                    platform_namespace,
-                    [*platform_values, also_platform_file],
-                    runner,
-                ),
-                *render_chart(
-                    secondary.charts_dir / "agent-substrate",
-                    substrate_release,
-                    substrate_namespace,
-                    [*substrate_values, also_substrate_file],
-                    runner,
-                ),
-            ]
-            all_docs.extend(also_docs)
-            all_workload_images |= workload_images(also_docs) | operator_values_images(
-                secondary.charts_dir
-            )
-
-        namespaces = workload_namespaces(
-            all_docs,
-            platform_namespace=platform_namespace,
-            substrate_namespace=substrate_namespace,
-            operator_namespace=op_namespace,
-            defaults=chart_namespaces(primary.charts_dir / "image-policy"),
-        )
-
-        current_set = set(primary.used_first_party) | set(primary.inventory_approved)
-        previous_images: list[str] = (
-            sorted(
-                (set(secondary.used_first_party) | set(secondary.inventory_approved))
-                - current_set
-            )
-            if secondary is not None
-            else []
-        )
-
-        policy_values = {
-            "firstPartyImages": list(primary.used_first_party),
-            "namespaces": namespaces,
-            "previousImages": previous_images,
-        }
-        policy_values_file = write_json(
-            stage / "image-policy.values.yaml", policy_values
-        )
-
-        rendered_policy_docs = render_chart(
-            primary.charts_dir / "image-policy",
-            release,
-            "image-policy",
-            [policy_values_file],
+def _render_release_workloads(
+    verified: VerifiedRelease,
+    stage: Path,
+    prefix: str,
+    targets: ChartTargets,
+    runner: Runner,
+) -> tuple[Path, Path, list[Manifest], set[str]]:
+    platform_file = _write_json_values(
+        stage / f"{prefix}platform.values.yaml", verified.platform_overrides
+    )
+    substrate_file = _write_json_values(
+        stage / f"{prefix}agent-substrate.values.yaml", verified.substrate_overrides
+    )
+    docs = [
+        *render_chart(
+            verified.charts_dir / "platform",
+            targets.platform_release,
+            targets.platform_namespace,
+            [*targets.platform_values, platform_file],
             runner,
+        ),
+        *render_chart(
+            verified.charts_dir / "agent-substrate",
+            targets.substrate_release,
+            targets.substrate_namespace,
+            [*targets.substrate_values, substrate_file],
+            runner,
+        ),
+    ]
+    images = workload_images(docs) | operator_values_images(verified.charts_dir)
+    return platform_file, substrate_file, docs, images
+
+
+def _verify_rendered_policy(
+    policy_obj: Manifest,
+    binding_obj: Manifest,
+    release: str,
+    *,
+    expected_approved: set[str],
+    all_workload_images: set[str],
+) -> Policy:
+    rendered_policy = parse_policy(policy_obj, binding_obj, release)
+    if not rendered_policy.enforcing:
+        raise ImagePolicyError(
+            f"rendered policy {rendered_policy.name} is not enforcing"
         )
-        policy_obj, binding_obj = rendered_pair(rendered_policy_docs, release)
-        rendered_policy = parse_policy(policy_obj, binding_obj, release)
-        if not rendered_policy.enforcing:
-            raise ImagePolicyError(
-                f"rendered policy {rendered_policy.name} is not enforcing"
-            )
-        missing = sorted(all_workload_images - set(rendered_policy.approved))
-        if missing:
-            raise ImagePolicyError(
-                "the rendered policy would refuse these chart images: "
-                f"{', '.join(missing)}"
-            )
+    if (
+        annotation_of(policy_obj, "image-policy-allows-tags") != "false"
+        or annotation_of(policy_obj, "image-policy-includes-test-images") != "false"
+    ):
+        raise ImagePolicyError(
+            f"rendered policy {rendered_policy.name} has kind-only switches enabled"
+        )
+    tag_refs = [img for img in rendered_policy.approved if is_tag_reference(img)]
+    if tag_refs:
+        raise ImagePolicyError(
+            "rendered policy contains non-digest image references: "
+            f"{', '.join(tag_refs)}"
+        )
+    rendered_set = set(rendered_policy.approved)
+    missing = sorted(all_workload_images - rendered_set)
+    if missing:
+        raise ImagePolicyError(
+            f"the rendered policy would refuse these chart images: {', '.join(missing)}"
+        )
+    unexpected = sorted(rendered_set - expected_approved)
+    if unexpected:
+        raise ImagePolicyError(
+            f"rendered policy contains unverified images: {', '.join(unexpected)}"
+        )
+    omitted = sorted(expected_approved - rendered_set)
+    if omitted:
+        raise ImagePolicyError(
+            f"rendered policy omitted verified images: {', '.join(omitted)}"
+        )
+    return rendered_policy
 
-        # Everything verified: write the output directory.
-        out.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(primary.charts_dir, out / "charts")
-        shutil.copyfile(policy_values_file, out / "image-policy.values.yaml")
-        shutil.copyfile(primary_platform_file, out / "platform.values.yaml")
-        shutil.copyfile(primary_substrate_file, out / "agent-substrate.values.yaml")
 
+def _publish_output_bundle(
+    out: Path,
+    *,
+    charts_dir: Path,
+    policy_values_file: Path,
+    platform_values_file: Path,
+    substrate_values_file: Path,
+) -> None:
+    if out.is_symlink():
+        raise ImagePolicyError(f"{out} is a symlink; pass a new or empty directory")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    bundle = Path(tempfile.mkdtemp(dir=out.parent, prefix=f".{out.name}.tmp-"))
+    try:
+        shutil.copytree(charts_dir, bundle / "charts")
+        shutil.copyfile(policy_values_file, bundle / "image-policy.values.yaml")
+        shutil.copyfile(platform_values_file, bundle / "platform.values.yaml")
+        shutil.copyfile(substrate_values_file, bundle / "agent-substrate.values.yaml")
+        try:
+            os.rename(bundle, out)
+        except OSError as error:
+            reason = error.strerror or type(error).__name__
+            raise ImagePolicyError(
+                f"cannot publish output directory {out}: {reason}"
+            ) from None
+    except BaseException:
+        shutil.rmtree(bundle, ignore_errors=True)
+        raise
+
+
+def _format_approval_summary(
+    *,
+    primary: VerifiedRelease,
+    secondary: VerifiedRelease | None,
+    rendered_policy: Policy,
+    previous_images: Sequence[str],
+    namespaces: Sequence[str],
+    out: Path,
+) -> list[str]:
     lines = [
         f"approved release {primary.version} ({primary.commit[:12]})",
     ]
@@ -2473,6 +2444,180 @@ def approve(
         f"{out / 'agent-substrate.values.yaml'}, {out / 'charts'}"
     )
     return lines
+
+
+def approve(
+    *,
+    version: str,
+    out: Path,
+    also: str | None = None,
+    cluster: Cluster | None = None,
+    release: str = "image-policy",
+    platform_values: Sequence[Path] = (),
+    substrate_values: Sequence[Path] = (),
+    platform_namespace: str = DEFAULT_PLATFORM_NAMESPACE,
+    substrate_namespace: str = DEFAULT_SUBSTRATE_NAMESPACE,
+    operator_namespace: str | None = None,
+    platform_release: str = DEFAULT_PLATFORM_RELEASE,
+    substrate_release: str = DEFAULT_SUBSTRATE_RELEASE,
+    allow_older: bool = False,
+    root: Path = ROOT,
+    runner: Runner = run_tool,
+    sleep: Callable[[float], None] = time.sleep,
+    today: Callable[[], date] = utc_today,
+    progress: Callable[[str], None] | None = None,
+) -> list[str]:
+    """Verify a released version's signed evidence and write its approval bundle to ``out``.
+
+    Writes nothing to ``out`` unless every check succeeds, and publishes atomically.
+    """
+    say = (
+        progress
+        if progress is not None
+        else (lambda line: print(line, file=sys.stderr))
+    )
+    targets = ChartTargets(
+        platform_release=platform_release,
+        substrate_release=substrate_release,
+        platform_namespace=platform_namespace,
+        substrate_namespace=substrate_namespace,
+        operator_namespace=(
+            operator_namespace if operator_namespace is not None else platform_namespace
+        ),
+        platform_values=tuple(platform_values),
+        substrate_values=tuple(substrate_values),
+    )
+
+    rel = release_module()
+    try:
+        rel.parse_version(version)
+        if also is not None:
+            rel.parse_version(also)
+    except ValueError as error:
+        raise ImagePolicyError(str(error)) from None
+    if also is not None and also == version:
+        raise ImagePolicyError("--also must name a different version than --version")
+
+    _validate_output_dir(out)
+    for values_file in (*targets.platform_values, *targets.substrate_values):
+        if not values_file.is_file():
+            raise ImagePolicyError(f"values file does not exist: {values_file}")
+
+    check_logins(runner)
+
+    if cluster is not None:
+        warn_cluster_status(cluster, release, today=today(), progress=say)
+
+    try:
+        main_ref = rel.canonical_main(root)
+        head_sha = rel.commit_of(root, main_ref)
+        chain = rel.first_parent(root, head_sha)
+    except ValueError as error:
+        raise ImagePolicyError(str(error)) from None
+
+    tool_runner = make_retrying_runner(runner, sleep=sleep)
+    if not allow_older:
+        try:
+            newest = is_newest_published_release(root, version, tool_runner)
+        except ValueError as error:
+            raise ImagePolicyError(str(error)) from None
+        if not newest:
+            raise ImagePolicyError(
+                f"release {version} is not the newest published release; pass --allow-older to approve it"
+            )
+
+    with tempfile.TemporaryDirectory(prefix="image-policy-approve-") as temp:
+        stage = Path(temp)
+        primary = verify_release_version(
+            root=root,
+            version=version,
+            chain=chain,
+            dest=stage / "primary",
+            tool_runner=tool_runner,
+            progress=say,
+        )
+        secondary: VerifiedRelease | None = None
+        if also is not None:
+            secondary = verify_release_version(
+                root=root,
+                version=also,
+                chain=chain,
+                dest=stage / "also",
+                tool_runner=tool_runner,
+                progress=say,
+            )
+
+        primary_platform_file, primary_substrate_file, all_docs, all_workload_images = (
+            _render_release_workloads(primary, stage, "", targets, runner)
+        )
+        if secondary is not None:
+            _, _, also_docs, also_images = _render_release_workloads(
+                secondary, stage, "also-", targets, runner
+            )
+            all_docs.extend(also_docs)
+            all_workload_images |= also_images
+
+        namespaces = workload_namespaces(
+            all_docs,
+            platform_namespace=targets.platform_namespace,
+            substrate_namespace=targets.substrate_namespace,
+            operator_namespace=targets.operator_namespace,
+            defaults=chart_namespaces(primary.charts_dir / "image-policy"),
+        )
+
+        current_set = set(primary.used_first_party) | set(primary.inventory_approved)
+        previous_images: list[str] = (
+            sorted(
+                (set(secondary.used_first_party) | set(secondary.inventory_approved))
+                - current_set
+            )
+            if secondary is not None
+            else []
+        )
+
+        policy_values = {
+            "allowTagReferences": False,
+            "includeTestImages": False,
+            "firstPartyImages": list(primary.used_first_party),
+            "namespaces": namespaces,
+            "previousImages": previous_images,
+        }
+        policy_values_file = _write_json_values(
+            stage / "image-policy.values.yaml", policy_values
+        )
+
+        rendered_policy_docs = render_chart(
+            primary.charts_dir / "image-policy",
+            release,
+            "image-policy",
+            [policy_values_file],
+            runner,
+        )
+        policy_obj, binding_obj = rendered_pair(rendered_policy_docs, release)
+        rendered_policy = _verify_rendered_policy(
+            policy_obj,
+            binding_obj,
+            release,
+            expected_approved=current_set | set(previous_images),
+            all_workload_images=all_workload_images,
+        )
+
+        _publish_output_bundle(
+            out,
+            charts_dir=primary.charts_dir,
+            policy_values_file=policy_values_file,
+            platform_values_file=primary_platform_file,
+            substrate_values_file=primary_substrate_file,
+        )
+
+    return _format_approval_summary(
+        primary=primary,
+        secondary=secondary,
+        rendered_policy=rendered_policy,
+        previous_images=previous_images,
+        namespaces=namespaces,
+        out=out,
+    )
 
 
 # Commands

@@ -1,7 +1,7 @@
 # ADR 010: Image Admission Control
 
 ## Status
-Accepted. Implemented and unit-tested across the build pipeline, release verification, third-party inventory, `charts/image-policy`, `charts/postgres-operator-rbac`, kind integration enforcement tests, and `tools/scripts/image_policy.py approve`. Behaviour on the production single-node OpenShift cluster is confirmed at first install time.
+Accepted. Implemented and unit-tested across the build pipeline, release verification, third-party inventory, `charts/image-policy`, `charts/postgres-operator-rbac`, kind integration enforcement tests, and `tools/scripts/image_policy.py approve`. Behaviour on the production single-node OpenShift cluster has not been run yet and will be confirmed at first install time.
 
 ## Context
 The platform builds and signs its own images on `main` (ADR 009) and deploys third-party infrastructure images (PostgreSQL/Spilo, Temporal, RustFS, Langfuse, aws-cli, minio-client). Without cluster-side admission enforcement, any pod spec or controller in a covered namespace can start an unsigned, unverified, or mutated image.
@@ -47,11 +47,11 @@ Validation on kind 1.35.8 and 1.37 established:
 - Native `ValidatingAdmissionPolicy` refuses unlisted images, wrong digests, tag-only references, same digest under another registry, unapproved init/ephemeral containers, unapproved image volumes, and image swaps on running pods, while allowing label-only updates and scaling to 200 approved images and 20 containers.
 - A new policy takes ~1–2 seconds to activate after `helm upgrade` returns; `wait-active` probes each covered namespace with server-side dry runs (5 consecutive rounds over at least 5 seconds) to prove activation.
 - ConfigMap parameters suffered a "no params found" failure after delete/recreate cycles; inline lists have no such state.
-- Single-node OpenShift inherits no webhook outage mode because evaluation runs inside the API server, and `openshift-*` namespaces are untouched because the binding selects only listed namespaces (confirmed on site at first install).
+- Single-node OpenShift inherits no webhook outage mode because evaluation runs inside the API server, and `openshift-*` namespaces are untouched because the binding selects only listed namespaces (not yet run; to be confirmed on site at first install).
 - Manual `kubectl patch` of `validationActions` breaks Helm server-side apply ownership; patching to `["Audit"]` and immediately running `helm upgrade` repairs ownership cleanly.
 - Postgres operator v2.0.3 boots PostgreSQL 18 cleanly under namespaced RBAC.
 
-## Rejected Options
+## Rejected options
 - **Kyverno 1.20.0:** adds a cluster service, 22 CRDs, and 8 fixable HIGH findings; refuses first-party pods when down; always contacts Sigstore's TUF server; allowed an unsigned image volume through; cannot verify kind-loaded local images; still does not see sandbox images.
 - **Sigstore `policy-controller` 0.13.1 / 0.15.1:** 4 CRITICAL / 64 HIGH fixable findings (2 / 61 in 0.15.1), slow release cadence, and accepted a signed image copied under another first-party name in the tested policy.
 - **Ratify:** Sigstore bundle support was still an open PR (#3060).
@@ -59,11 +59,8 @@ Validation on kind 1.35.8 and 1.37 established:
 - **Policy inside `charts/platform`:** an unapproved pod in the same release started before the newly created policy became active.
 - **ConfigMap parameter (`paramKind`):** failed closed with "no params found" during delete/recreate cycles.
 
-## Accepted Limits
-- **Not covered:** images pulled directly by Agent Substrate's `atelet` for sandboxes (validated by digest in Substrate's API, not Kubernetes pod admission), `oc debug node`, static pods, images pulled by CSI drivers from volume attributes, and pods already running before the policy is installed (`status` lists them).
+## Consequences
+- **Accepted limits — not covered:** images pulled directly by Agent Substrate's `atelet` for sandboxes (validated by digest in Substrate's API, not Kubernetes pod admission), `oc debug node`, static pods, images pulled by CSI drivers from volume attributes, and pods already running before the policy is installed (`status` lists them).
 - **RBAC is the trust boundary:** Kubernetes does not let an admission policy guard `ValidatingAdmissionPolicy` objects themselves. Uninstalling the release or rolling back to a report-mode revision ends enforcement.
 - **Kind tag mode:** `allowTagReferences: true` is restricted to kind (`values-kind.yaml`); `status` exits 4 if it is enabled without `--kind`.
-
-## When to Revisit
-- A second person or automated system gains rights to modify the policy and requires independent cryptographic verification at admission time rather than at approval time.
-- The cluster must admit images dynamically that no operator approved in advance.
+- **When to revisit:** revisit this decision if a second person or automated system gains rights to modify the policy and requires independent cryptographic verification at admission time rather than at approval time, or if the cluster must admit images dynamically that no operator approved in advance.

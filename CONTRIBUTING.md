@@ -486,9 +486,12 @@ Production clusters admit images by digest only. Before installing, upgrading or
    ```sh
    mise exec -- helm --kube-context <cluster> upgrade --install postgres-operator-rbac <dir>/charts/postgres-operator-rbac \
      --namespace platform --set watchedNamespace=platform
-   mise exec -- helm show crds postgres-operator/postgres-operator --version 2.0.3 \
+   mise exec -- helm show crds postgres-operator \
+     --repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator \
+     --version 2.0.3 \
      | kubectl --context <cluster> apply --server-side --force-conflicts -f -
-   mise exec -- helm --kube-context <cluster> upgrade --install postgres-operator postgres-operator/postgres-operator \
+   mise exec -- helm --kube-context <cluster> upgrade --install postgres-operator postgres-operator \
+     --repo https://opensource.zalando.com/postgres-operator/charts/postgres-operator \
      --version 2.0.3 --namespace platform \
      -f <dir>/charts/postgres-operator-values.yaml \
      --set configKubernetes.watched_namespace=platform
