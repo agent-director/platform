@@ -4737,9 +4737,7 @@ def test_rustfs_serves_tls_only_and_clients_trust_the_ca(chart_dir: str) -> None
                 for value in env.values()
                 if isinstance(value, str) and "-rustfs." in value
             ]
-            assert all(
-                value.startswith("https://") or "@" in value for value in endpoints
-            )
+            assert all(value.startswith("https://") for value in endpoints)
             if client["name"] in {"create-bucket", "db-migrate"}:
                 assert env["AWS_CA_BUNDLE"] == "/etc/rustfs-ca/ca.crt"
             if client["name"].startswith("rc-"):

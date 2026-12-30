@@ -1074,7 +1074,9 @@ print("RESULT " + json.dumps(results))
         "snapshot_list",
         "snapshot_delete",
     )
-    assert {results[op] for op in refused_ops}.isdisjoint({"ok"}), results
+    assert {op: results[op] for op in refused_ops} == dict.fromkeys(
+        refused_ops, "AccessDenied"
+    ), results
 
     # The writer key is generated once: a server-side no-op upgrade renders the live value back.
     writer_secret = required_value(integration_env.lifecycle, "dbBackupWriterSecret")
