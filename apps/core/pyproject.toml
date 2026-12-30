@@ -5,6 +5,7 @@ description = "Agent Control Plane Core Runtime"
 requires-python = ">=3.11"
 dependencies = [
     "agent-director-contracts",
+    "agent-director-db",
     "pydantic==2.14.4",
     "temporalio",
     "fastapi",
@@ -20,6 +21,7 @@ director = "director.main:main"
 
 [tool.uv.sources]
 agent-director-contracts = { workspace = true }
+agent-director-db = { workspace = true }
 
 [build-system]
 requires = ["hatchling"]

@@ -7,6 +7,7 @@ import signal
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -18,12 +19,16 @@ from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 from typing_extensions import override
 
+from agent_director_db.engine import create_async
+from orchestrator import temporal_worker
 from orchestrator.failures import WITHHOLDING_DATA_CONVERTER
 from orchestrator.temporal_worker import (
+    DB_POOL_SIZE,
     AgentWorkflow,
     CIPipelineWorkflow,
     JobInput,
     PMStandupWorkflow,
+    SchemaGate,
     WorkerSettings,
     connect_with_retry,
     execute_block,
@@ -911,10 +916,14 @@ def test_worker_settings_read_schema_head_file() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("schema_ready", [True, False])
 async def test_main_gates_worker_on_schema_head_file(
-    tmp_path: Path, schema_ready: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, schema_ready: bool
 ) -> None:
     head_file = tmp_path / "db_schema_head"
     head_file.write_text("0001_initial\n", encoding="ascii")
+    monkeypatch.setenv("PGHOST", "db.platform.svc")
+    monkeypatch.setenv("PGUSER", "platform_worker")
+    monkeypatch.setenv("PGDATABASE", "platform")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     settings = WorkerSettings(
         temporal_url="temporal.test:7233", health_port=8089, schema_head_file=head_file
     )
@@ -924,6 +933,7 @@ async def test_main_gates_worker_on_schema_head_file(
     # Set when the worker runs, and when the gate waits for its next check.
     reached = worker.started
     stopping: list[asyncio.Task[None]] = []
+    disposed_engines: list[Any] = []
 
     def pause(_low: float, _high: float) -> float:
         reached.set()
@@ -941,7 +951,31 @@ async def test_main_gates_worker_on_schema_head_file(
     async def bind_health(*args: object, **kwargs: object) -> asyncio.Server:
         return await real_start_server(empty_health_connection, "127.0.0.1", 0)
 
+    created_engines: list[Any] = []
+    real_create_async = create_async
+
+    def tracked_create_async(environ: Any, *, pool_size: int = DB_POOL_SIZE) -> Any:
+        assert pool_size == 5
+        engine = real_create_async(environ, pool_size=pool_size)
+        created_engines.append(engine)
+        return engine
+
+    from agent_director_db.engine import AsyncEngine
+
+    real_dispose = AsyncEngine.dispose
+
+    async def record_dispose(self: Any, close: bool = True) -> None:
+        if self in created_engines:
+            disposed_engines.append(self)
+        await real_dispose(self, close=close)
+
+    monkeypatch.setattr(AsyncEngine, "dispose", record_dispose)
+
     with (
+        patch(
+            "orchestrator.temporal_worker.create_async",
+            side_effect=tracked_create_async,
+        ),
         patch(
             "orchestrator.temporal_worker.Client.connect", new_callable=AsyncMock
         ) as connect,
@@ -950,7 +984,7 @@ async def test_main_gates_worker_on_schema_head_file(
             "orchestrator.temporal_worker.asyncio.start_server", new_callable=AsyncMock
         ) as bind,
         patch(
-            "orchestrator.temporal_worker.schema_at_head",
+            "orchestrator.temporal_worker.at_head",
             new=AsyncMock(return_value=schema_ready),
         ) as check,
         patch("orchestrator.temporal_worker.random.uniform", side_effect=pause),
@@ -962,11 +996,142 @@ async def test_main_gates_worker_on_schema_head_file(
         await asyncio.wait_for(main(settings), HANG_LIMIT_S)
         for task in stopping:
             await task
+    assert len(created_engines) == 1
+    assert disposed_engines == created_engines
     assert check.await_count >= 1
     assert check.await_args is not None
-    assert check.await_args.kwargs == {"head_file": head_file}
+    assert check.await_args.args == (created_engines[0], "0001_initial")
     assert worker.validation_started.is_set() is schema_ready
     assert worker.shutdown_calls == (1 if schema_ready else 0)
+
+
+@pytest.mark.asyncio
+async def test_main_rejects_missing_pg_config_before_connecting_to_temporal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    head_file = tmp_path / "db_schema_head"
+    head_file.write_text("0001_initial\n", encoding="ascii")
+    for var in ("PGHOST", "PGUSER", "PGDATABASE", "DATABASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    with (
+        patch(
+            "orchestrator.temporal_worker.Client.connect", new_callable=AsyncMock
+        ) as connect,
+        pytest.raises(ValueError, match="PGHOST"),
+    ):
+        await main(
+            WorkerSettings(
+                temporal_url="temporal.test:7233", schema_head_file=head_file
+            )
+        )
+    connect.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_schema_gate_caches_true_only_and_logs_mismatch_once_per_change(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    head_file = tmp_path / "db_schema_head"
+    head_file.write_text("0001_initial\n", encoding="ascii")
+    now = [100.0]
+    monkeypatch.setattr(temporal_worker.time, "monotonic", lambda: now[0])
+    caplog.set_level(logging.WARNING, logger="orchestrator.temporal_worker")
+    engine = Mock()
+    gate = SchemaGate(engine, head_file)
+
+    with patch(
+        "orchestrator.temporal_worker.at_head", new=AsyncMock(return_value=False)
+    ) as check:
+        assert await gate.check() is False
+        assert await gate.check() is False
+        assert check.await_count == 2
+        assert len(caplog.records) == 1
+        assert "0001_initial" in caplog.records[0].getMessage()
+
+    caplog.clear()
+    with patch(
+        "orchestrator.temporal_worker.at_head", new=AsyncMock(return_value=True)
+    ) as check:
+        assert await gate.check() is True
+        now[0] += temporal_worker.SCHEMA_TRUE_CACHE_SECONDS - 1
+        assert await gate.check() is True
+        assert check.await_count == 1
+        now[0] += 2
+        assert await gate.check() is True
+        assert check.await_count == 2
+        assert caplog.records == []
+
+    # After a match, a new mismatch logs again.
+    gate.clear_cache()
+    with patch(
+        "orchestrator.temporal_worker.at_head", new=AsyncMock(return_value=False)
+    ):
+        assert await gate.check() is False
+        assert len(caplog.records) == 1
+
+
+@pytest.mark.asyncio
+async def test_schema_gate_fails_closed_on_error_timeout_and_bad_head_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    head_file = tmp_path / "db_schema_head"
+    head_file.write_text("0001_initial\n", encoding="ascii")
+    caplog.set_level(logging.WARNING, logger="orchestrator.temporal_worker")
+    engine = Mock()
+
+    # Error message with host and secret must not leak into logs.
+    gate = SchemaGate(engine, head_file)
+    with patch(
+        "orchestrator.temporal_worker.at_head",
+        new=AsyncMock(side_effect=RuntimeError("db.platform.svc SENTINEL")),
+    ):
+        assert await gate.check() is False
+    assert "RuntimeError" in caplog.text
+    assert "SENTINEL" not in caplog.text
+    assert "db.platform.svc" not in caplog.text
+
+    # Timeout fails closed.
+    async def hang(*_args: object, **_kwargs: object) -> bool:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    timed_gate = SchemaGate(engine, head_file, timeout_seconds=0.01)
+    with patch("orchestrator.temporal_worker.at_head", side_effect=hang):
+        assert await timed_gate.check() is False
+
+    # Missing or empty head file fails closed without querying the engine.
+    with patch("orchestrator.temporal_worker.at_head", new=AsyncMock()) as check:
+        assert await SchemaGate(engine, tmp_path / "absent").check() is False
+        empty = tmp_path / "empty"
+        empty.write_text("\n", encoding="ascii")
+        assert await SchemaGate(engine, empty).check() is False
+        check.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_schema_gate_reads_head_from_migrated_db_as_worker(
+    migrated_db: Any, tmp_path: Path
+) -> None:
+    shipped = (
+        (Path(__file__).resolve().parents[4] / "libs/db/agent_director_db/SCHEMA_HEAD")
+        .read_text(encoding="ascii")
+        .strip()
+    )
+    head_file = tmp_path / "db_schema_head"
+    head_file.write_text(f"{shipped}\n", encoding="ascii")
+
+    engine = create_async(migrated_db.worker, pool_size=DB_POOL_SIZE)
+    try:
+        gate = SchemaGate(engine, head_file)
+        assert await gate.check() is True
+
+        wrong_file = tmp_path / "wrong_head"
+        wrong_file.write_text("0000_wrong\n", encoding="ascii")
+        assert await SchemaGate(engine, wrong_file).check() is False
+    finally:
+        await engine.dispose()
 
 
 @workflow.defn(name="AgentWorkflow", sandboxed=True)

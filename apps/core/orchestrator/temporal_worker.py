@@ -16,6 +16,7 @@ with workflow.unsafe.imports_passed_through():
     import os
     import random
     import signal
+    import time
     from pathlib import Path
     from urllib.parse import urlsplit
 
@@ -23,11 +24,11 @@ with workflow.unsafe.imports_passed_through():
     from temporalio.client import Client
     from temporalio.worker import Worker
 
+    from agent_director_db.engine import AsyncEngine, at_head, create_async
     from orchestrator.failures import (
         WITHHOLDING_DATA_CONVERTER,
         withhold_failures_from_log,
     )
-    from orchestrator.schema_gate import schema_at_head
     from temporal_access import tls_from_environment
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,9 @@ HEALTH_HEADER_LIMIT_BYTES = 4096
 CONNECT_LIMIT_SECONDS = 90.0
 CONNECT_ATTEMPT_SECONDS = 10.0
 CONNECT_TCP_TIMEOUT = timedelta(seconds=5)
+SCHEMA_CHECK_TIMEOUT_SECONDS = 3.0
+SCHEMA_TRUE_CACHE_SECONDS = 10.0
+DB_POOL_SIZE = 5
 
 
 @dataclass
@@ -370,7 +374,66 @@ async def run_worker(
                 await worker_task
 
 
-async def serve(client: Client, settings: WorkerSettings, stop: asyncio.Event) -> None:
+class SchemaGate:
+    """Fail-closed, cached check that ``alembic_version`` matches a head file.
+
+    Caches a ``True`` result for ``true_cache_seconds`` so readiness probes do not
+    query the database on every call. Logs one warning per mismatch until the
+    database matches or the expected revision changes, and never logs connection
+    details.
+    """
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        head_file: Path,
+        *,
+        timeout_seconds: float = SCHEMA_CHECK_TIMEOUT_SECONDS,
+        true_cache_seconds: float = SCHEMA_TRUE_CACHE_SECONDS,
+    ) -> None:
+        self._engine = engine
+        self._head_file = head_file
+        self._timeout_seconds = timeout_seconds
+        self._true_cache_seconds = true_cache_seconds
+        self._true_until = 0.0
+        self._reported_mismatch: str | None = None
+
+    def clear_cache(self) -> None:
+        self._true_until = 0.0
+        self._reported_mismatch = None
+
+    async def check(self) -> bool:
+        if time.monotonic() < self._true_until:
+            return True
+        try:
+            expected = self._head_file.read_text(encoding="ascii").strip()
+            if not expected:
+                return False
+            async with asyncio.timeout(self._timeout_seconds):
+                matched = await at_head(self._engine, expected)
+        except Exception as exc:  # noqa: BLE001 -- the gate must fail closed on any error
+            logger.warning("schema head check failed: %s", type(exc).__name__)
+            return False
+        if not matched:
+            if expected != self._reported_mismatch:
+                logger.warning(
+                    "schema revision mismatch: the database is not at expected %s",
+                    expected,
+                )
+                self._reported_mismatch = expected
+            return False
+        self._reported_mismatch = None
+        self._true_until = time.monotonic() + self._true_cache_seconds
+        return True
+
+
+async def serve(
+    client: Client,
+    settings: WorkerSettings,
+    stop: asyncio.Event,
+    *,
+    db_engine: AsyncEngine | None = None,
+) -> None:
     """Run the worker and its health server on ``client`` until ``stop`` is set."""
     worker = Worker(
         client,
@@ -380,11 +443,19 @@ async def serve(client: Client, settings: WorkerSettings, stop: asyncio.Event) -
     )
     head_file = settings.schema_head_file
     schema_open = head_file is None
+    owned_engine: AsyncEngine | None = None
+    if head_file is not None and db_engine is None:
+        owned_engine = create_async(os.environ, pool_size=DB_POOL_SIZE)
+        db_engine = owned_engine
+
+    schema_gate = (
+        SchemaGate(db_engine, head_file)
+        if head_file is not None and db_engine is not None
+        else None
+    )
 
     async def check_schema() -> bool:
-        return head_file is None or await schema_at_head(
-            os.environ, head_file=head_file
-        )
+        return schema_gate is None or await schema_gate.check()
 
     async def gate() -> bool:
         nonlocal schema_open
@@ -403,17 +474,21 @@ async def serve(client: Client, settings: WorkerSettings, stop: asyncio.Event) -
             check_schema=check_schema,
         )
 
-    await run_worker(
-        worker,
-        stop,
-        asyncio.start_server(
-            handle_health,
-            host="0.0.0.0",
-            port=settings.health_port,
-            limit=HEALTH_HEADER_LIMIT_BYTES,
-        ),
-        None if head_file is None else gate,
-    )
+    try:
+        await run_worker(
+            worker,
+            stop,
+            asyncio.start_server(
+                handle_health,
+                host="0.0.0.0",
+                port=settings.health_port,
+                limit=HEALTH_HEADER_LIMIT_BYTES,
+            ),
+            None if head_file is None else gate,
+        )
+    finally:
+        if owned_engine is not None:
+            await owned_engine.dispose()
 
 
 async def main(settings: WorkerSettings | None = None) -> None:
@@ -431,6 +506,11 @@ async def main(settings: WorkerSettings | None = None) -> None:
             "connecting to Temporal at %s with a client certificate",
             settings.temporal_url,
         )
+    db_engine = (
+        create_async(os.environ, pool_size=DB_POOL_SIZE)
+        if settings.schema_head_file is not None
+        else None
+    )
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for stop_signal in (signal.SIGINT, signal.SIGTERM):
@@ -450,10 +530,12 @@ async def main(settings: WorkerSettings | None = None) -> None:
             stop,
         )
         if client is not None:
-            await serve(client, settings, stop)
+            await serve(client, settings, stop, db_engine=db_engine)
     finally:
         for stop_signal in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(stop_signal)
+        if db_engine is not None:
+            await db_engine.dispose()
 
 
 if __name__ == "__main__":

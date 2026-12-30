@@ -2063,6 +2063,7 @@ ACCEPTED_BOUNDARY_VALUES: list[Any] = [
             "rustfs.enabled": False,
             "dbMigrator.enabled": False,
             "vikunja.enabled": False,
+            "workers.enabled": False,
             "rustfs.snapshotBucket": "",
             "rustfs.bucketInit.region": "eu-west-1",
         },
@@ -3062,6 +3063,7 @@ def test_rustfs_bucket_init_omitted_when_rustfs_disabled(chart_dir: str) -> None
             "rustfs.enabled": False,
             "dbMigrator.enabled": False,
             "vikunja.enabled": False,
+            "workers.enabled": False,
         },
     )
     jobs = [
@@ -3680,6 +3682,7 @@ def test_substrate_validation_rejects_ate_system_namespace(chart_dir: str) -> No
 
 OWNER_CREDENTIAL = f"platform.{RELEASE}-db.credentials.postgresql.acid.zalan.do"
 APP_CREDENTIAL = f"platform-app.{RELEASE}-db.credentials.postgresql.acid.zalan.do"
+WORKER_CREDENTIAL = f"platform-worker.{RELEASE}-db.credentials.postgresql.acid.zalan.do"
 PROBE_CREDENTIAL = f"platform-probe.{RELEASE}-db.credentials.postgresql.acid.zalan.do"
 ROOT_SECRET = f"{FULLNAME}-rustfs-auth"
 WRITER_SECRET = f"{FULLNAME}-db-backup-writer"
@@ -3907,9 +3910,12 @@ def test_unified_api_main_container_holds_no_database_or_rustfs_credential(
         for name in names
         if name.startswith(("PG", "AWS_", "DB_BACKUP_")) or name == "DATABASE_URL"
     ]
-    assert not {OWNER_CREDENTIAL, APP_CREDENTIAL, PROBE_CREDENTIAL} & (
-        secret_names_referenced(main)
-    )
+    assert not {
+        OWNER_CREDENTIAL,
+        APP_CREDENTIAL,
+        WORKER_CREDENTIAL,
+        PROBE_CREDENTIAL,
+    } & (secret_names_referenced(main))
     assert not {ROOT_SECRET, WRITER_SECRET} & secret_names_referenced(main)
     assert {mount["name"] for mount in main["volumeMounts"]} == {
         "tmp",
@@ -4195,9 +4201,13 @@ def test_an_enabled_first_run_restore_runs_after_the_migrator_with_the_app_crede
         for name in environment(main)
         if name.startswith(("PG", "AWS_", "DB_BACKUP_"))
     ]
-    assert not {OWNER_CREDENTIAL, APP_CREDENTIAL, PROBE_CREDENTIAL, WRITER_SECRET} & (
-        secret_names_referenced(main)
-    )
+    assert not {
+        OWNER_CREDENTIAL,
+        APP_CREDENTIAL,
+        WORKER_CREDENTIAL,
+        PROBE_CREDENTIAL,
+        WRITER_SECRET,
+    } & (secret_names_referenced(main))
     assert {mount["name"] for mount in main["volumeMounts"]} == {
         "tmp",
         "admin-allowlist",
@@ -4325,7 +4335,7 @@ def test_an_enabled_restore_needs_a_full_lowercase_manifest_digest(
 def test_first_run_restore_needs_the_migrator(chart_dir: str) -> None:
     error = render_error(
         Path(chart_dir),
-        {**restore_settings(), "dbMigrator.enabled": False},
+        {**restore_settings(), "dbMigrator.enabled": False, "workers.enabled": False},
         json_settings={f"{RESTORE}.trustedKeys": [RESTORE_KEY]},
         string_settings=restore_strings(),
         without_recipients=True,
@@ -4434,6 +4444,7 @@ def test_migrator_validation_allows_the_budget_limit_and_a_disabled_migrator(
         {
             "dbMigrator.enabled": False,
             "vikunja.enabled": False,
+            "workers.enabled": False,
             "unifiedApi.replicaCount": 2,
         },
         without_recipients=True,
@@ -4457,7 +4468,11 @@ def test_recipient_schema_rules(chart_dir: str) -> None:
     assert SCHEMA_ERROR in render_error(chart, {"dbMigrator.lockTimeoutSeconds": "abc"})
     render(
         chart,
-        {"dbMigrator.enabled": False, "vikunja.enabled": False},
+        {
+            "dbMigrator.enabled": False,
+            "vikunja.enabled": False,
+            "workers.enabled": False,
+        },
         json_settings={"dbMigrator.backupEncryption.recipients": []},
         without_recipients=True,
     )
@@ -5153,7 +5168,12 @@ def test_unified_api_egress_to_rustfs_exists_only_with_the_migrator(
     assert egress_ports_to(enabled, rustfs_labels) == {9000}
     disabled = resource(
         render(
-            Path(chart_dir), {"dbMigrator.enabled": False, "vikunja.enabled": False}
+            Path(chart_dir),
+            {
+                "dbMigrator.enabled": False,
+                "vikunja.enabled": False,
+                "workers.enabled": False,
+            },
         ),
         "NetworkPolicy",
         name,
@@ -5161,7 +5181,7 @@ def test_unified_api_egress_to_rustfs_exists_only_with_the_migrator(
     assert egress_ports_to(disabled, rustfs_labels) == set()
 
 
-def test_workers_read_schema_head_as_the_probe_role(chart_dir: str) -> None:
+def test_workers_connect_to_database_as_the_worker_role(chart_dir: str) -> None:
     documents = render(Path(chart_dir))
     pod = resource(documents, "Deployment", workload("workers"))["spec"]["template"][
         "spec"
@@ -5174,9 +5194,9 @@ def test_workers_read_schema_head_as_the_probe_role(chart_dir: str) -> None:
     assert env["PGSSLMODE"] == "verify-full"
     assert env["PGCHANNELBINDING"] == "require"
     assert env["PGSSLROOTCERT"] == "/etc/db-trust/ca.crt"
-    assert env["PGUSER"]["secretKeyRef"]["name"] == PROBE_CREDENTIAL
-    assert env["PGPASSWORD"]["secretKeyRef"]["name"] == PROBE_CREDENTIAL
-    assert secret_names_referenced(container) == {PROBE_CREDENTIAL}
+    assert env["PGUSER"]["secretKeyRef"]["name"] == WORKER_CREDENTIAL
+    assert env["PGPASSWORD"]["secretKeyRef"]["name"] == WORKER_CREDENTIAL
+    assert secret_names_referenced(container) == {WORKER_CREDENTIAL}
     assert "DATABASE_URL" not in env
     assert not [name for name in env if name.startswith(("AWS_", "DB_BACKUP_"))]
     assert any(
@@ -5189,19 +5209,29 @@ def test_workers_read_schema_head_as_the_probe_role(chart_dir: str) -> None:
     assert egress_ports_to(policy, DATABASE_SELECTOR) == {5432}
 
 
-def test_workers_have_no_database_access_without_the_migrator(chart_dir: str) -> None:
-    documents = render(
+def test_workers_require_the_migrator(chart_dir: str) -> None:
+    error = render_error(
         Path(chart_dir), {"dbMigrator.enabled": False, "vikunja.enabled": False}
     )
-    pod = resource(documents, "Deployment", workload("workers"))["spec"]["template"][
-        "spec"
-    ]
-    container = pod["containers"][0]
-    env = environment(container)
-    assert "DB_SCHEMA_HEAD_FILE" not in env and "PGUSER" not in env
-    assert "timeoutSeconds" not in container["readinessProbe"]
-    policy = resource(documents, "NetworkPolicy", f"{FULLNAME}-workers-netpol")
-    assert egress_ports_to(policy, DATABASE_SELECTOR) == set()
+    assert "workers.enabled requires dbMigrator.enabled=true" in error
+    assert "workers.enabled=false" in error
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "database.appUser",
+        "database.workerUser",
+        "database.probeUser",
+        "database.substrateUser",
+    ],
+)
+def test_database_role_named_null_renders_as_string_key(
+    chart_dir: str, field: str
+) -> None:
+    documents = render(Path(chart_dir), string_settings={field: "null"})
+    users = resource(documents, "postgresql", f"{RELEASE}-db")["spec"]["users"]
+    assert "null" in users and users["null"] == []
 
 
 def i16_profiles(chart: Path) -> dict[str, list[Manifest]]:
@@ -6387,16 +6417,25 @@ def test_rustfs_admits_the_vikunja_pod_and_no_policy_selects_postgres(
 
 
 def test_vikunja_requires_the_migrator_and_names_the_way_out(chart_dir: str) -> None:
-    error = render_error(Path(chart_dir), {"dbMigrator.enabled": False})
+    error = render_error(
+        Path(chart_dir), {"dbMigrator.enabled": False, "workers.enabled": False}
+    )
     assert "vikunja.enabled requires dbMigrator.enabled=true" in error
     assert "vikunja.enabled=false" in error
     # Earlier messages still win.
     error = render_error(Path(chart_dir), {"rustfs.enabled": False})
     assert "dbMigrator.enabled requires rustfs.enabled=true" in error
-    both_off = {"dbMigrator.enabled": False, "vikunja.enabled": False}
-    render(Path(chart_dir), both_off, without_recipients=True)
+    all_off = {
+        "dbMigrator.enabled": False,
+        "vikunja.enabled": False,
+        "workers.enabled": False,
+    }
+    render(Path(chart_dir), all_off, without_recipients=True)
     advice = (Path(chart_dir) / "templates/rustfs-secret.yaml").read_text()
-    assert "dbMigrator.enabled=false and vikunja.enabled=false" in advice
+    assert (
+        "dbMigrator.enabled=false, vikunja.enabled=false and workers.enabled=false"
+        in advice
+    )
 
 
 @pytest.mark.parametrize(

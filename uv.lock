@@ -91,6 +91,7 @@ version = "0.0.0"
 source = { editable = "apps/core" }
 dependencies = [
     { name = "agent-director-contracts" },
+    { name = "agent-director-db" },
     { name = "cachetools" },
     { name = "fastapi" },
     { name = "httpx" },
@@ -104,6 +105,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "agent-director-contracts", editable = "libs/contracts" },
+    { name = "agent-director-db", editable = "libs/db" },
     { name = "cachetools", specifier = "==8.0.5" },
     { name = "fastapi" },
     { name = "httpx" },

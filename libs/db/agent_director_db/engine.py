@@ -91,9 +91,12 @@ def database_url(environ: Mapping[str, str]) -> URL:
     )
 
 
-def create_async(environ: Mapping[str, str]) -> AsyncEngine:
+def create_async(environ: Mapping[str, str], *, pool_size: int = 5) -> AsyncEngine:
     return create_async_engine(
-        database_url(environ), pool_pre_ping=True, hide_parameters=True
+        database_url(environ),
+        pool_size=pool_size,
+        pool_pre_ping=True,
+        hide_parameters=True,
     )
 
 
@@ -114,6 +117,27 @@ def require_head(engine: Engine, expected_rev: str) -> bool:
         with engine.connect() as connection:
             rows = connection.execute(
                 text("SELECT version_num FROM alembic_version")
+            ).all()
+    except ProgrammingError as exc:
+        if isinstance(exc.orig, psycopg.errors.UndefinedTable):
+            return False
+        raise
+    return [row[0] for row in rows] == [expected_rev]
+
+
+async def at_head(engine: AsyncEngine, expected_rev: str) -> bool:
+    """Return whether ``alembic_version`` holds exactly ``expected_rev``.
+
+    Async counterpart to ``require_head``. A missing ``alembic_version`` table
+    means the schema is not migrated, so it reports False; any other error,
+    including a privilege failure or a connection error, propagates to the caller.
+    """
+    try:
+        async with engine.connect() as connection:
+            rows = (
+                await connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                )
             ).all()
     except ProgrammingError as exc:
         if isinstance(exc.orig, psycopg.errors.UndefinedTable):

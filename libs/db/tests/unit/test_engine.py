@@ -9,6 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from agent_director_db.engine import (
+    at_head,
     create_async,
     create_sync,
     database_url,
@@ -144,6 +145,9 @@ def test_engines_ping_and_hide_parameters() -> None:
     assert engine.hide_parameters is True
     async_engine = create_async(BASE_ENV)
     assert async_engine.sync_engine.hide_parameters is True
+    assert cast(Any, async_engine.sync_engine.pool).size() == 5
+    custom = create_async(BASE_ENV, pool_size=3)
+    assert cast(Any, custom.sync_engine.pool).size() == 3
 
 
 def test_fixture_server_runs_postgresql_18(db_env: Any, pg_server: Any) -> None:
@@ -162,7 +166,7 @@ def test_fixture_server_runs_postgresql_18(db_env: Any, pg_server: Any) -> None:
     engine.dispose()
 
 
-@pytest.mark.parametrize("role", ["app", "probe"])
+@pytest.mark.parametrize("role", ["app", "worker", "probe"])
 def test_fixture_roles_are_unprivileged(db_env: Any, role: str) -> None:
     env: Mapping[str, str] = getattr(db_env, role)
     engine = create_sync(env)
@@ -247,6 +251,77 @@ def test_require_head_propagates_connection_errors() -> None:
     )
     with pytest.raises(OperationalError):
         require_head(engine, "abc123")
+
+
+@pytest.mark.asyncio
+async def test_at_head_reports_missing_table_match_mismatch_and_multiple_rows(
+    db_env: Any,
+) -> None:
+    owner = create_sync(db_env.owner)
+    async_engine = create_async(db_env.owner)
+    try:
+        assert await at_head(async_engine, "abc123") is False
+        with owner.begin() as connection:
+            connection.execute(
+                text("CREATE TABLE alembic_version (version_num varchar(32) NOT NULL)")
+            )
+        try:
+            assert await at_head(async_engine, "abc123") is False
+            with owner.begin() as connection:
+                connection.execute(
+                    text("INSERT INTO alembic_version VALUES ('abc123')")
+                )
+            assert await at_head(async_engine, "abc123") is True
+            assert await at_head(async_engine, "other") is False
+            with owner.begin() as connection:
+                connection.execute(text("INSERT INTO alembic_version VALUES ('other')"))
+            assert await at_head(async_engine, "abc123") is False
+        finally:
+            with owner.begin() as connection:
+                connection.execute(text("DROP TABLE alembic_version"))
+    finally:
+        await async_engine.dispose()
+        owner.dispose()
+
+
+@pytest.mark.asyncio
+async def test_at_head_propagates_privilege_errors(db_env: Any) -> None:
+    owner = create_sync(db_env.owner)
+    worker = create_async(db_env.worker)
+    try:
+        with owner.begin() as connection:
+            connection.execute(
+                text("CREATE TABLE alembic_version (version_num varchar(32) NOT NULL)")
+            )
+        try:
+            with pytest.raises(ProgrammingError) as excinfo:
+                await at_head(worker, "abc123")
+            assert not isinstance(excinfo.value.orig, psycopg.errors.UndefinedTable)
+        finally:
+            with owner.begin() as connection:
+                connection.execute(text("DROP TABLE alembic_version"))
+    finally:
+        await worker.dispose()
+        owner.dispose()
+
+
+@pytest.mark.asyncio
+async def test_at_head_propagates_connection_errors() -> None:
+    engine = create_async(
+        {
+            "PGHOST": "127.0.0.1",
+            "PGPORT": "1",
+            "PGUSER": "u",
+            "PGDATABASE": "d",
+            "PGSSLMODE": "disable",
+            "PGCONNECT_TIMEOUT": "2",
+        }
+    )
+    try:
+        with pytest.raises(OperationalError):
+            await at_head(engine, "abc123")
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.parametrize("name", ["PGHOST", "PGUSER", "PGDATABASE"])

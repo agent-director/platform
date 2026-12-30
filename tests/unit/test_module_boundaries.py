@@ -274,6 +274,37 @@ def test_workspace_packages_only_import_declared_dependencies() -> None:
                 )
 
 
+def test_orchestrator_uses_db_base_dependencies_only_never_ops() -> None:
+    core_manifest = tomllib.loads((REPO_ROOT / "apps/core/pyproject.toml").read_text())
+    db_deps = [
+        dep
+        for dep in core_manifest["project"].get("dependencies", [])
+        if _normalize_dist_name(dep) == "agent-director-db"
+    ]
+    assert db_deps == ["agent-director-db"], (
+        f"apps/core must depend on agent-director-db without [ops] extra, got {db_deps}"
+    )
+
+    db_manifest = tomllib.loads((REPO_ROOT / "libs/db/pyproject.toml").read_text())
+    ops_dists = {
+        _normalize_dist_name(dep)
+        for dep in db_manifest["project"]
+        .get("optional-dependencies", {})
+        .get("ops", [])
+    }
+    dist_map = _dist_to_top_level_modules()
+    ops_modules = {mod for dist in ops_dists for mod in dist_map.get(dist, set())}
+    assert ops_modules, "Expected [ops] modules from libs/db/pyproject.toml"
+
+    files = _python_files_under("apps/core/orchestrator")
+    assert files, "Expected Python files in apps/core/orchestrator"
+    for py_file in files:
+        overlap = _imported_top_level_modules(py_file) & ops_modules
+        assert not overlap, (
+            f"{py_file.relative_to(REPO_ROOT)} imports forbidden [ops] modules {overlap}"
+        )
+
+
 def test_nx_project_graph_enforces_layered_dependency_boundaries() -> None:
     project_files = {
         "contracts": REPO_ROOT / "libs/contracts/project.json",
@@ -299,7 +330,9 @@ def test_nx_project_graph_enforces_layered_dependency_boundaries() -> None:
         "typecheck",
         "test",
     }
-    for app_name in ("core", "sandbox-exec", "ui"):
+    assert projects["core"].get("implicitDependencies") == ["contracts", "db"]
+    assert set(projects["core"]["targets"]) >= {"lint", "typecheck", "test"}
+    for app_name in ("sandbox-exec", "ui"):
         assert projects[app_name].get("implicitDependencies") == ["contracts"]
         assert set(projects[app_name]["targets"]) >= {"lint", "typecheck", "test"}
 
