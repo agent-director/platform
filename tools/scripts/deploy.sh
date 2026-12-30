@@ -645,13 +645,17 @@ deploy_values_has_kube_api_field() {
     run uv run --locked --no-sync python -c '
 import sys, yaml
 with open(sys.argv[1], encoding="utf-8") as handle:
-    data = yaml.safe_load(handle) or {}
-section = (data.get("networkPolicy") or {}).get("kubeApiServer") or {}
+    docs = [d for d in yaml.safe_load_all(handle) if isinstance(d, dict)]
 field = sys.argv[2]
-val = section.get(field)
-if field == "cidrs":
-    sys.exit(0 if isinstance(val, list) and len(val) > 0 else 1)
-sys.exit(0 if val is not None else 1)
+for data in docs:
+    section = (data.get("networkPolicy") or {}).get("kubeApiServer") or {}
+    val = section.get(field)
+    if field == "cidrs":
+        if isinstance(val, list) and len(val) > 0:
+            sys.exit(0)
+    elif val is not None:
+        sys.exit(0)
+sys.exit(1)
 ' "$DEPLOY_VALUES" "$1"
 }
 
@@ -677,13 +681,20 @@ build_platform_options() {
         [[ "$recipient" =~ ^age1[0-9a-z]{58}$ ]] || fail 'Could not derive the kind backup recipient.'
         platform_args+=(--set-json "dbMigrator.backupEncryption.recipients=[\"$recipient\"]")
     fi
-    if [[ "$PROFILE" == full ]] && ! deploy_values_has_kube_api_field cidrs; then
-        local kube_api_endpoints kube_api_cidrs kube_api_port
-        kube_api_endpoints=$(kube_api_server_endpoints)
-        IFS=$'\t' read -r kube_api_cidrs kube_api_port <<< "$kube_api_endpoints"
-        platform_args+=(--set-json "networkPolicy.kubeApiServer.cidrs=$kube_api_cidrs")
-        if [[ "$kube_api_port" != 6443 ]] && ! deploy_values_has_kube_api_field port; then
-            platform_args+=(--set "networkPolicy.kubeApiServer.port=$kube_api_port")
+    if [[ "$PROFILE" == full ]]; then
+        local has_cidrs=false has_port=false
+        if deploy_values_has_kube_api_field cidrs; then has_cidrs=true; fi
+        if deploy_values_has_kube_api_field port; then has_port=true; fi
+        if [[ "$has_cidrs" == false || "$has_port" == false ]]; then
+            local kube_api_endpoints kube_api_cidrs kube_api_port
+            kube_api_endpoints=$(kube_api_server_endpoints)
+            IFS=$'\t' read -r kube_api_cidrs kube_api_port <<< "$kube_api_endpoints"
+            if [[ "$has_cidrs" == false ]]; then
+                platform_args+=(--set-json "networkPolicy.kubeApiServer.cidrs=$kube_api_cidrs")
+            fi
+            if [[ "$has_port" == false && "$kube_api_port" != 6443 ]]; then
+                platform_args+=(--set "networkPolicy.kubeApiServer.port=$kube_api_port")
+            fi
         fi
     fi
     if [[ -n "${DEPLOY_VALUES:-}" ]]; then platform_args+=(-f "$DEPLOY_VALUES"); fi

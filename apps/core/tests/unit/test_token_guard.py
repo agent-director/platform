@@ -2102,6 +2102,12 @@ def test_probe_server_accepts_ipv6_connections_when_bound_dual_stack(
     """Default 0.0.0.0 bind serves IPv6 loopback too so IPv6-only pods pass kubelet probes."""
     if not socket.has_ipv6:
         pytest.skip("IPv6 not supported in this Python build")
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            probe.bind(("::", 0))
+    except OSError:
+        pytest.skip("IPv6 dual-stack sockets are unavailable in this runtime")
     cfg = GuardConfig(
         audience="platform-temporal-frontend.platform.svc/rule-check",
         policy="platform-temporal-tokens-abcd",

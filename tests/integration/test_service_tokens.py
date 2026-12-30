@@ -908,7 +908,7 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
 
         # 5. Kill the guard process -> guard restarts, pod becomes ready again, main container is NOT restarted.
         before_restarts = _guard_restart_count(_pod_json(contract, ns, "guard-pod"))
-        contract.kubectl(
+        kill_res = contract.kubectl(
             "exec",
             "-n",
             ns,
@@ -920,6 +920,9 @@ def test_token_guard_fails_closed_and_recovers_on_rule_and_crash_events(
             "-c",
             "import os, signal; os.kill(1, signal.SIGTERM)",
             check=False,
+        )
+        assert kill_res.returncode in (0, 137, 143), (
+            f"SIGTERM delivery failed (rc={kill_res.returncode}): {kill_res.stderr}"
         )
         _wait_for(
             lambda: _guard_restarted_and_ready(

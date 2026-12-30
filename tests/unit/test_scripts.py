@@ -4569,10 +4569,20 @@ def test_deploy_respects_kube_api_server_cidrs_in_deploy_values(
 ) -> None:
     override = tmp_path / "override.yaml"
     override.write_text(
-        "networkPolicy:\n  kubeApiServer:\n    cidrs:\n      - 10.20.30.40/32\n",
+        "---\nnetworkPolicy:\n  kubeApiServer:\n    cidrs:\n      - 10.20.30.40/32\n---\n",
         encoding="utf-8",
     )
     harness.env["DEPLOY_VALUES"] = str(override)
+    harness.env["FAKE_KUBE_API_ENDPOINTSLICES"] = json.dumps(
+        {
+            "items": [
+                {
+                    "ports": [{"name": "https", "port": 443, "protocol": "TCP"}],
+                    "endpoints": [{"addresses": ["10.0.0.1"]}],
+                }
+            ]
+        }
+    )
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode == 0, result.stderr
     platform_upgrades = [
@@ -4582,6 +4592,7 @@ def test_deploy_respects_kube_api_server_cidrs_in_deploy_values(
     ]
     assert len(platform_upgrades) == 1
     assert "networkPolicy.kubeApiServer.cidrs=" not in platform_upgrades[0]
+    assert "networkPolicy.kubeApiServer.port=443" in platform_upgrades[0]
     assert f"-f {override}" in platform_upgrades[0]
 
 
