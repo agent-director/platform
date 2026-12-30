@@ -2596,7 +2596,6 @@ def _resolve_main_scan_images(
 def _emit_main_scan_fallback(
     head_sha: str,
     sha: str,
-    steps: int,
     skipped: Sequence[tuple[str, dict[str, str]]],
     *,
     annotate: bool,
@@ -2606,7 +2605,8 @@ def _emit_main_scan_fallback(
             f"release: skipped {skipped_sha}: {_describe_missing_scan_images(images)}",
             file=sys.stderr,
         )
-    if steps > 0:
+    if skipped:
+        steps = len(skipped)
         noun = "commit" if steps == 1 else "commits"
         notice = (
             f"main head {head_sha} had incomplete images; "
@@ -2637,7 +2637,7 @@ def main_scan_targets(
             break
         targets, unusable = _resolve_main_scan_images(source, sha, runner)
         if not unusable:
-            _emit_main_scan_fallback(head_sha, sha, steps, skipped, annotate=annotate)
+            _emit_main_scan_fallback(head_sha, sha, skipped, annotate=annotate)
             return targets
         skipped.append((sha, unusable))
     raise ReleaseError(
