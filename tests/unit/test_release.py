@@ -7940,18 +7940,16 @@ def test_scan_targets_fall_back_when_main_head_has_no_images(
 
 
 @pytest.mark.parametrize(
-    ("expected_state", "stderr"),
+    "stderr",
     [
-        ("not found", "Error: GET x: MANIFEST_UNKNOWN: manifest unknown\n"),
-        ("not found", "Error: GET x: NAME_UNKNOWN: repository name not known\n"),
-        ("denied", "Error: GET x: DENIED: requested access is denied\n"),
+        "Error: GET x: MANIFEST_UNKNOWN: manifest unknown\n",
+        "Error: GET x: NAME_UNKNOWN: repository name not known\n",
     ],
 )
 def test_scan_targets_fall_back_when_a_new_image_has_never_been_built(
     scan_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    expected_state: str,
     stderr: str,
 ) -> None:
     earlier = head(scan_repo)
@@ -7970,11 +7968,34 @@ def test_scan_targets_fall_back_when_a_new_image_has_never_been_built(
             for name in PLAN_NAMES
         ]
     }
-    assert f"skipped {later}: brand-new: {expected_state}" in err
+    assert f"skipped {later}: brand-new: not found" in err
     assert (
         f"::warning::main head {later} had incomplete images; "
         f"scanning {earlier} (1 commit behind)"
     ) in err
+
+
+def test_scan_targets_stop_at_once_on_denied_new_image(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    earlier = head(scan_repo)
+    write(scan_repo, "images/brand-new/Dockerfile", DOCKERFILE)
+    git(scan_repo, "add", "images/brand-new/Dockerfile")
+    later = advance_main(scan_repo, "feat: adds a new image")
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, earlier, per_commit=True)
+    runner.publish_main(PLAN_NAMES, later, per_commit=True)
+    runner.registry.failures[f"{REGISTRY_PREFIX}/brand-new:{later}"] = (
+        1,
+        "Error: GET x: DENIED: requested access is denied\n",
+    )
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert (code, written) == (1, {})
+    assert err.startswith("release: ") and err.count("\n") == 1
+    assert "DENIED" in err
+    assert "no commit of main has a complete set of images" not in err
 
 
 def test_scan_targets_fail_when_main_head_is_partial_and_no_earlier_commit_is_complete(
@@ -8086,6 +8107,7 @@ def test_scan_targets_give_up_after_20_earlier_commits(
 @pytest.mark.parametrize(
     "stderr",
     [
+        "Error: GET https://ghcr.io/v2/x: DENIED: requested access is denied\n",
         "Error: GET https://ghcr.io/v2/x: UNAUTHORIZED: authentication required\n",
         "Error: GET https://ghcr.io/v2/x: unexpected status code 503\n",
         "dial tcp: lookup ghcr.io: no such host\n",
@@ -8112,6 +8134,47 @@ def test_scan_targets_stop_at_once_on_registry_error_even_with_an_older_commit(
     assert runner.digest_lookups() == [first]
 
 
+@pytest.mark.parametrize("how", ["wrong", "missing"])
+def test_scan_targets_reject_main_image_with_wrong_revision_label(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    how: str,
+) -> None:
+    earlier = head(scan_repo)
+    later = advance_main(scan_repo, "fix: head")
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, earlier, per_commit=True)
+    runner.publish_main(PLAN_NAMES, later, per_commit=True)
+    stale_digest = image_digest(f"relay@{later}")
+    if how == "wrong":
+        runner.registry.labels[stale_digest] = labels_for("relay", earlier)
+    else:
+        runner.registry.labels[stale_digest] = {}
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert (code, written) == (1, {})
+    assert err.startswith("release: ") and "revision label" in err
+    assert "no commit of main has a complete set of images" not in err
+
+
+def test_scan_targets_reject_wrong_revision_label_even_on_partial_head(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    earlier = head(scan_repo)
+    later = advance_main(scan_repo, "fix: partial head with stale tag")
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, earlier, per_commit=True)
+    runner.publish_main(["relay"], later, per_commit=True)
+    runner.registry.labels[image_digest(f"relay@{later}")] = labels_for(
+        "relay", earlier
+    )
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert (code, written) == (1, {})
+    assert err.startswith("release: ") and "revision label" in err
+
+
 def test_scan_targets_refuse_a_shallow_clone(
     scan_repo: Path,
     tmp_path_factory: pytest.TempPathFactory,
@@ -8128,10 +8191,29 @@ def test_scan_targets_refuse_a_shallow_clone(
     assert runner.registry.calls == [] and runner.gh.calls == []
 
 
+def test_scan_targets_refuse_a_no_tags_clone(
+    scan_repo: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    git(scan_repo, "tag", "v0.0.1")
+    clone = tmp_path_factory.mktemp("no-tags") / "clone"
+    git(scan_repo, "clone", "-q", "--no-tags", f"file://{scan_repo}", str(clone))
+    runner = ScanRunner()
+    code, written, err = scan_outputs(clone, monkeypatch, capsys, runner)
+    assert (code, written) == (1, {})
+    assert "--no-tags" in err
+    assert runner.registry.calls == [] and runner.gh.calls == []
+    with pytest.raises(release.ReleaseError, match="--no-tags"):
+        release.release_scan_targets(clone, runner)
+
+
 @pytest.mark.parametrize(
     "stderr",
     [
         "Error: GET x: UNAUTHORIZED: authentication required\n",
+        "Error: GET x: DENIED: denied\n",
         "dial tcp: lookup ghcr.io: no such host\n",
         "",
     ],

@@ -151,10 +151,27 @@ def git(root: Path, *args: str) -> str:
 
 
 def require_full_history(root: Path) -> None:
-    """A shallow clone lacks release tags and commits, which would read as no release."""
+    """A shallow or tagless clone lacks release tags and commits, which would read as no release."""
     if git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
         raise ReleaseError(
             "this is a shallow clone; fetch the full history and the v* tags first"
+        )
+    tag_opt = subprocess.run(
+        ["git", "config", "--get", "remote.origin.tagOpt"],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    if tag_opt.returncode not in (0, 1):
+        detail = tag_opt.stderr.decode("utf-8", "replace").strip()
+        raise ReleaseError(f"git config failed: {detail}")
+    if (
+        tag_opt.returncode == 0
+        and tag_opt.stdout.decode("utf-8", "replace").strip() == "--no-tags"
+    ):
+        raise ReleaseError(
+            "this clone disables tag fetching (remote.origin.tagOpt=--no-tags); "
+            "fetch the full history and the v* tags first"
         )
 
 
@@ -1559,8 +1576,7 @@ MAX_BASE_STEPS = 20
 RELEASE_BASE_PATHS = ("charts", "libs/db/agent_director_db")
 CRANE_ERROR = re.compile(r"^Error: .*$", re.MULTILINE)
 CRANE_NOT_FOUND = re.compile(r": (MANIFEST_UNKNOWN|NAME_UNKNOWN)\b")
-CRANE_DENIED = re.compile(r": DENIED\b")
-CRANE_UNAUTHORIZED = re.compile(r": UNAUTHORIZED\b")
+CRANE_DENIED = re.compile(r": (DENIED|UNAUTHORIZED)\b")
 
 ImageState = Literal["found", "not found", "denied", "wrong revision"]
 
@@ -1574,16 +1590,17 @@ class UpgradeBase:
 
 
 def _lookup_digest(
-    runner: Runner, name: str, tag: str, *, allow_unauthorized: bool = False
+    runner: Runner, name: str, tag: str, *, allow_denied: bool = False
 ) -> tuple[Literal["found", "not found", "denied"], str | None]:
-    """Read ``name:<tag>`` from the registry, classifying missing and denied states.
+    """Read ``name:<tag>`` from the registry, classifying missing (and optionally denied) states.
 
-    Only the registry's own "not found" and "denied" codes are states (plus
-    "unauthorized" when ``allow_unauthorized`` is set, for unauthenticated callers
-    such as ``upgrade-base``). Any other failure, such as a timeout, a rate limit or
-    a server error, raises, because it says nothing about the image. A private package
-    and one that does not exist yet are both denied. crane retries a failed HEAD as a
-    GET and reports both; its last ``Error:`` line is the answer that counts.
+    Only the registry's own "not found" codes (``MANIFEST_UNKNOWN``, ``NAME_UNKNOWN``)
+    are states by default; ``DENIED`` and ``UNAUTHORIZED`` are treated as ``"denied"``
+    only when ``allow_denied`` is set (for unauthenticated callers such as
+    ``upgrade-base``). Any other failure, such as a timeout, a rate limit, a server
+    error, or a refused login on an authenticated scan, raises, because it says nothing
+    about whether the image exists. crane retries a failed HEAD as a GET and reports
+    both; its last ``Error:`` line is the answer that counts.
     """
     result = runner(["crane", "digest", f"{REGISTRY}/{name}:{tag}"])
     if result.returncode != 0:
@@ -1591,9 +1608,7 @@ def _lookup_digest(
         answer = errors[-1] if errors else ""
         if CRANE_NOT_FOUND.search(answer):
             return "not found", None
-        if CRANE_DENIED.search(answer) or (
-            allow_unauthorized and CRANE_UNAUTHORIZED.search(answer)
-        ):
+        if allow_denied and CRANE_DENIED.search(answer):
             return "denied", None
         raise ReleaseError(f"{name}:{tag}: {one_line(result.stderr.strip())}")
     digest = result.stdout.removesuffix("\n")
@@ -1606,7 +1621,7 @@ def _inspect_image(
     runner: Runner, name: str, tag: str, sha: str
 ) -> tuple[ImageState, str | None, dict[str, str] | None]:
     """Read ``name:<tag>`` from the registry and check its revision label against ``sha``."""
-    state, digest = _lookup_digest(runner, name, tag, allow_unauthorized=True)
+    state, digest = _lookup_digest(runner, name, tag, allow_denied=True)
     if state != "found" or digest is None:
         return state, None, None
     labels = image_labels(runner, name, digest)
@@ -2562,10 +2577,11 @@ def main_scan_targets(
     """The images of the newest first-parent commit of main with every image published.
 
     Starts at main's head and steps back at most ``MAX_BASE_STEPS`` commits when a build
-    is still running or a newly added image has not been published yet. Any other
-    registry error (including ``UNAUTHORIZED``) fails at once, and if no commit in that
-    window has a complete set of images, the command fails rather than silently scanning
-    a partial or empty set.
+    is still running or a newly added image has not been published yet. Every found image
+    must carry a revision label matching that commit. Any other registry error (including
+    ``DENIED`` and ``UNAUTHORIZED``) or a mismatched revision label fails at once, and if
+    no commit in that window has a complete set of images, the command fails rather than
+    silently scanning a partial or empty set.
     """
     require_full_history(root)
     head_sha = commit_of(root, MAIN_REF)
@@ -2582,6 +2598,12 @@ def main_scan_targets(
             if state != "found" or digest is None:
                 unusable[name] = state
             else:
+                labels = image_labels(runner, name, digest)
+                if labels.get(REVISION_LABEL) != sha:
+                    raise ReleaseError(
+                        f"{name}:{sha}: revision label is "
+                        f"{one_line(repr(labels.get(REVISION_LABEL)))}, expected {sha}"
+                    )
                 targets.append(ScanTarget(name, digest, "main"))
         if not unusable:
             for skipped_sha, images in skipped:
@@ -2618,6 +2640,7 @@ def release_scan_targets(
     The images are those of the tag's commit, and each digest passes the checks promote
     makes, so a tag that was moved cannot send an unrelated image to the scan.
     """
+    require_full_history(root)
     tags = version_tags(root)
     if not tags:
         return None
