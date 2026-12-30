@@ -1162,8 +1162,12 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     assert "^default" in nx_cfg["targetDefaults"]["typecheck"]["inputs"]
     assert "^default" in nx_cfg["targetDefaults"]["test"]["inputs"]
     python_ws = nx_cfg["namedInputs"]["pythonWorkspace"]
-    assert "!{workspaceRoot}/libs/db/**/*.md" in python_ws
-    assert "!{workspaceRoot}/libs/contracts/**/*.md" in python_ws
+    assert python_ws.index("!{workspaceRoot}/libs/db/**/*.md") > python_ws.index(
+        "{workspaceRoot}/libs/db/**/*"
+    )
+    assert python_ws.index("!{workspaceRoot}/libs/contracts/**/*.md") > python_ws.index(
+        "{workspaceRoot}/libs/contracts/**/*"
+    )
 
     default_test_inputs = nx_cfg["targetDefaults"]["test"]["inputs"]
     contracts_proj = json.loads((ROOT / "libs/contracts/project.json").read_text())
