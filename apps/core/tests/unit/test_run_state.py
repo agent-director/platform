@@ -84,6 +84,15 @@ def _make_s3_client() -> Any:
     )
 
 
+def _unchecked_ref(key: str, mac: str, size: int) -> ObjectRef:
+    """Build an ObjectRef bypassing __init__ validation to test RunObjects.get guards."""
+    ref = object.__new__(ObjectRef)
+    object.__setattr__(ref, "key", key)
+    object.__setattr__(ref, "mac", mac)
+    object.__setattr__(ref, "size", size)
+    return ref
+
+
 # Module-scoped Temporal definitions (temporalio rejects function-local classes).
 
 
@@ -1106,7 +1115,7 @@ class TestRunObjects:
             await objects.get(too_big_ref, "run-1")
 
         # Path traversal under a valid prefix fails closed before any S3 call.
-        traversal_ref = ObjectRef(
+        traversal_ref = _unchecked_ref(
             key="runs/run-1/../run-2/out-1", mac=ring.mac(b"x"), size=1
         )
         with Stubber(s3), pytest.raises(ObjectIntegrityError):
@@ -1743,7 +1752,7 @@ class TestEdgeCasesAndHardening:
 
         objects = RunObjects(s3, "run-state", ring, initial_backoff=0.001)
         # Negative ObjectRef.size rejected before S3 call.
-        neg_ref = ObjectRef(key="runs/run-1/out-1", mac=ring.mac(b"x"), size=-1)
+        neg_ref = _unchecked_ref(key="runs/run-1/out-1", mac=ring.mac(b"x"), size=-1)
         with Stubber(s3), pytest.raises(ObjectIntegrityError):
             await objects.get(neg_ref, "run-1")
 
