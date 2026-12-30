@@ -40,17 +40,14 @@ check_scan_log() {
         return 1
     }
     matched="$(grep -aE "$tab(WARN|ERROR)$tab|${tab}DEBUG$tab(\[[^]]*\] )?(Walk error|Analysis error)" "$1")" || match_rc=$?
-    if [ "$match_rc" -gt 1 ]; then
+    if [[ "$match_rc" -gt 1 ]]; then
         printf 'scan-local: failed to inspect Trivy log (grep exit %d)\n' "$match_rc" >&2
         return 1
     fi
-    if [ "$match_rc" -eq 0 ]; then
-        trouble="$(printf '%s\n' "$matched" | grep -avF \
-            -e "${tab}Using severities from other vendors" \
-            -e "${tab}[secret] The size of the scanned file is too large." \
-            -e "${tab}Third-party SBOM may lead to inaccurate vulnerability detection" \
-            -e "${tab}Recommend using Trivy to generate SBOMs")" || filter_rc=$?
-        if [ "$filter_rc" -gt 1 ]; then
+    if [[ "$match_rc" -eq 0 ]]; then
+        trouble="$(printf '%s\n' "$matched" | grep -avE \
+            "^[^${tab}]+${tab}WARN${tab}(Using severities from other vendors|\[secret\] The size of the scanned file is too large\.|Third-party SBOM may lead to inaccurate vulnerability detection|Recommend using Trivy to generate SBOMs)")" || filter_rc=$?
+        if [[ "$filter_rc" -gt 1 ]]; then
             printf 'scan-local: failed to filter Trivy log (grep exit %d)\n' "$filter_rc" >&2
             return 1
         fi
@@ -86,6 +83,9 @@ check_scan_settings
 secret_rules=""
 scan_log=""
 trap 'rm -f -- "$secret_rules" "$scan_log"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # macOS replaces only trailing X characters, so the names have no suffix.
 secret_rules="$(mktemp "${TMPDIR:-/tmp}/scan-local-secrets.XXXXXXXX")"
 scan_log="$(mktemp "${TMPDIR:-/tmp}/scan-local-log.XXXXXXXX")"

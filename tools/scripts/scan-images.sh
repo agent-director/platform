@@ -139,9 +139,8 @@ check_scan_log() {
     matched="$(grep -aE "$tab(WARN|ERROR)$tab|${tab}DEBUG$tab(\[[^]]*\] )?(Walk error|Analysis error)" "$1")" || match_rc=$?
     [[ "$match_rc" -le 1 ]] || scan_error "failed to inspect Trivy log (grep exit $match_rc)"
     if [[ "$match_rc" -eq 0 ]]; then
-        trouble="$(printf '%s\n' "$matched" | grep -avF \
-            -e "${tab}Using severities from other vendors" \
-            -e "${tab}[secret] The size of the scanned file is too large.")" || filter_rc=$?
+        trouble="$(printf '%s\n' "$matched" | grep -avE \
+            "^[^${tab}]+${tab}WARN${tab}(Using severities from other vendors|\[secret\] The size of the scanned file is too large\.)")" || filter_rc=$?
         [[ "$filter_rc" -le 1 ]] || scan_error "failed to filter Trivy log (grep exit $filter_rc)"
     fi
     [[ -z "$trouble" ]] || {
@@ -265,7 +264,7 @@ scan_image() {
         --scanners vuln,secret --secret-config "$secret_rules" --pkg-types os,library \
         --severity HIGH,CRITICAL --exit-code 0 --format json --output "$full_report" "$image_ref" \
         2> "$scan_log" || scan_status=$?
-    grep -v $'\tDEBUG\t' "$scan_log" >&2 || true
+    grep -av $'\tDEBUG\t' "$scan_log" >&2 || true
     [[ "$scan_status" -eq 0 ]] || exit "$scan_status"
     check_scan_log "$scan_log"
 

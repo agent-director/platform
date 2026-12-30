@@ -1,7 +1,6 @@
 """The image scan of a generated toolkit leaves nothing out without saying so."""
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -11,7 +10,7 @@ from typing import Any, NamedTuple
 import pytest
 import yaml
 
-from tests.unit.test_toolkit_template import ROOT, TEMPLATE
+from tests.unit.test_toolkit_template import COPIER_CONFIG, ROOT, TEMPLATE
 
 RULES = "trivy-image-secrets.yaml"
 STARTED = "T\tDEBUG\tstarted\n"
@@ -71,18 +70,12 @@ class Toolkit:
     ) -> Scan:
         calls = self.base / "calls"
         calls.unlink(missing_ok=True)
-        inherited = {
-            name: value
-            for name, value in os.environ.items()
-            if not name.startswith("TRIVY_")
-            and name not in {"NO_COLOR", "BASH_ENV", "ENV"}
-        }
         proc = subprocess.run(
             ["/bin/bash", script or str(self.root / "scripts/scan-local.sh"), *images],
             cwd=cwd or self.root,
             env={
-                **inherited,
                 "PATH": f"{self.bin}:/usr/bin:/bin",
+                "HOME": str(self.base),
                 "TMPDIR": str(self.temp),
                 "FAKE_CALLS": str(calls),
                 "FAKE_LOGS": json.dumps(logs or {}),
@@ -143,26 +136,53 @@ def test_a_clean_scan_reads_everything(toolkit: Toolkit) -> None:
         assert call["no_color"] == "1"
 
 
-def test_a_leading_hyphen_image_name_is_refused(toolkit: Toolkit) -> None:
-    scan = toolkit.scan("--download-db-only")
+def test_copier_updates_deliver_secret_rules_and_scan_script() -> None:
+    config = yaml.safe_load(COPIER_CONFIG.read_text())
+    for key in ("_skip_if_exists", "_exclude"):
+        entries = config.get(key, [])
+        assert RULES not in entries
+        assert f"/{RULES}" not in entries
+        assert "scripts/scan-local.sh" not in entries
+        assert "/scripts/scan-local.sh" not in entries
+
+
+@pytest.mark.parametrize(
+    "images",
+    [("--download-db-only",), ("",), ("a:dev", ""), ("a:dev", "--download-db-only")],
+)
+def test_an_invalid_image_name_is_refused(
+    toolkit: Toolkit, images: tuple[str, ...]
+) -> None:
+    scan = toolkit.scan(*images)
     assert scan.proc.returncode == 2
     assert "invalid image name" in scan.proc.stderr
     assert scan.calls == []
     assert "All images are clean." not in scan.proc.stdout
 
 
-def test_a_failing_grep_does_not_pass_the_scan(toolkit: Toolkit) -> None:
+@pytest.mark.parametrize(
+    ("flag", "log"),
+    [
+        ("-aE", STARTED),
+        (
+            "-avE",
+            f"{STARTED}T\tWARN\tUsing severities from other vendors for some vulnerabilities.\n",
+        ),
+    ],
+)
+def test_a_failing_grep_does_not_pass_the_scan(
+    toolkit: Toolkit, flag: str, log: str
+) -> None:
     fake_grep = toolkit.bin / "grep"
     fake_grep.write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
-        '  *-aq*) exec /usr/bin/grep "$@" ;;\n'
-        "  *-aE*) exit 2 ;;\n"
+        f"  *{flag}*) exit 2 ;;\n"
         '  *) exec /usr/bin/grep "$@" ;;\n'
         "esac\n"
     )
     fake_grep.chmod(0o755)
-    scan = toolkit.scan("a:dev")
+    scan = toolkit.scan("a:dev", logs={"a:dev": log})
     assert scan.proc.returncode == 1
     assert "grep exit 2" in scan.proc.stderr
     assert "All images are clean." not in scan.proc.stdout
@@ -231,8 +251,14 @@ def test_a_scan_refuses_override_files(
         ("WARN\tThird-party SBOM may lead to inaccurate vulnerability detection", True),
         ("WARN\tRecommend using Trivy to generate SBOMs", True),
         ("WARN\tUnsupported os\tfamily=none", False),
+        ("WARN\tUnsupported os\tUsing severities from other vendors", False),
+        ("ERROR\tUsing severities from other vendors", False),
         ("ERROR\t[secret] Failed to read content during streaming\terr=x", False),
         ("DEBUG\tWalk error\tfile_path=x", False),
+        (
+            "DEBUG\tWalk error\tfile_path=\tWARN\tUsing severities from other vendors",
+            False,
+        ),
         ("DEBUG\tAnalysis error\terr=x", False),
         ("DEBUG\t[pkg] Analysis error\terr=x", False),
     ],
@@ -249,7 +275,7 @@ def test_a_scan_that_logs_trouble_fails(
 
 
 def test_a_nul_byte_in_the_log_does_not_hide_a_warning(toolkit: Toolkit) -> None:
-    log = f"{STARTED}T\tWARN\tUnsupported os\tfamily=none\nT\tDEBUG\tblob\x00tail\n"
+    log = f"{STARTED}T\tWARN\tUnsupported os\tblob\x00tail\nT\tDEBUG\tblob\x00tail\n"
     scan = toolkit.scan("a:dev", logs={"a:dev": log})
     assert scan.proc.returncode == 1
     assert "Unsupported os" in scan.proc.stderr
