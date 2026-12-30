@@ -762,7 +762,16 @@ def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
         finally:
             app.dispose()
 
-        # Core insert via append_events of all 10 event types as worker role.
+        # Core insert via append_events of all 10 event types as worker role
+        # (ending with run.succeeded so the terminal status matches the final event).
+        ordered_types = [
+            *(
+                et
+                for et in sorted(RUN_EVENT_PAYLOADS)
+                if et != RunEventType.run_succeeded
+            ),
+            RunEventType.run_succeeded,
+        ]
         records = [
             RunEventRecord(
                 seq=seq,
@@ -771,7 +780,7 @@ def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
                 payload=RUN_EVENT_PAYLOADS[et].model_validate(_TEN_EVENT_EXAMPLES[et]),
                 payload_object_key=f"runs/{run_core.run_id}/detail-{seq:064x}",
             )
-            for seq, et in enumerate(sorted(RUN_EVENT_PAYLOADS), start=1)
+            for seq, et in enumerate(ordered_types, start=1)
         ]
         with _worker_engine(source) as engine, engine.begin() as conn:
             res = append_events(conn, run_core.run_id, records, status="succeeded")
@@ -1946,14 +1955,30 @@ def test_append_events_requires_matching_terminal_event(
         with eng.begin() as conn, pytest.raises(ValueError, match="terminal event"):
             append_events(conn, run_id, [cancel_ev], status="succeeded")
 
-        # Colliding seq on the terminal event with a newer event in the same batch is refused.
+        # Trailing non-terminal event after a matching terminal event is refused.
+        trailing_after_terminal = [
+            RunEventRecord(
+                seq=2,
+                event_type=RunEventType.run_succeeded,
+                payload=RUN_EVENT_PAYLOADS[RunEventType.run_succeeded](),
+            ),
+            RunEventRecord(
+                seq=3,
+                event_type=RunEventType.step_started,
+                node_key="step-2",
+                payload=StepStartedPayload(),
+            ),
+        ]
+        with eng.begin() as conn, pytest.raises(ValueError, match="terminal event"):
+            append_events(conn, run_id, trailing_after_terminal, status="succeeded")
+
+        # Colliding seq on the terminal event is refused before writing.
         bad_terminal_overlap = [
             RunEventRecord(
                 seq=1,
                 event_type=RunEventType.run_succeeded,
                 payload=RUN_EVENT_PAYLOADS[RunEventType.run_succeeded](),
             ),
-            step2,
         ]
         with eng.begin() as conn, pytest.raises(RunEventConflict):
             append_events(conn, run_id, bad_terminal_overlap, status="succeeded")
@@ -1964,6 +1989,30 @@ def test_append_events_requires_matching_terminal_event(
             assert run.status == "running"
             assert run.ended_at is None
             assert [e.seq for e in list_events(conn, seeder.project_id, run_id)] == [1]
+
+        # Valid alternate terminal mappings: run.refused -> failed, run.cancelled -> cancelled.
+        for terminal_status, terminal_type in (
+            ("failed", RunEventType.run_refused),
+            ("cancelled", RunEventType.run_cancelled),
+        ):
+            alt = _make_identity(seeder)
+            with eng.begin() as conn:
+                ensure_run(conn, alt)
+                ev = RunEventRecord(
+                    seq=1,
+                    event_type=terminal_type,
+                    payload=RUN_EVENT_PAYLOADS[terminal_type].model_validate(
+                        _TEN_EVENT_EXAMPLES[terminal_type]
+                    ),
+                )
+                assert append_events(
+                    conn, alt.run_id, [ev], status=terminal_status
+                ) == Written(inserted=1, last_seq=1)
+            with eng.connect() as conn:
+                closed_run = get_run(conn, seeder.project_id, alt.run_id)
+                assert closed_run is not None
+                assert closed_run.status == terminal_status
+                assert closed_run.ended_at is not None
 
 
 def test_append_events_rejects_conflicting_overlapping_batches_atomically(
@@ -2073,8 +2122,15 @@ def test_append_events_rejects_gaps_and_gap_filling_for_forward_readers(
     with _worker_engine(migrated_db) as eng:
         with eng.begin() as conn:
             ensure_run(conn, identity)
+
+        # Initial gap on an empty run (starting at seq=2 instead of 1) is refused.
+        with eng.begin() as conn, pytest.raises(ValueError, match="contiguous"):
+            append_events(conn, run_id, [_ev(2)], status="running")
+
+        # Unsorted contiguous batch ([2, 1]) is sorted, accepted, and returns last_seq=2.
+        with eng.begin() as conn:
             assert append_events(
-                conn, run_id, [_ev(1), _ev(2)], status="running"
+                conn, run_id, [_ev(2), _ev(1)], status="running"
             ) == Written(inserted=2, last_seq=2)
 
         # Creating a gap above stored_seq (skipping seq=3) is refused.
@@ -2155,6 +2211,28 @@ def test_append_events_replaying_stored_terminal_event_repairs_open_run(
             assert run.ended_at is not None
             assert run.current_node_key is None
             assert run.state_object_key == state_key
+
+        # Replaying a terminal event below stored_seq (last_seq < stored_seq) does NOT close.
+        stale = _make_identity(seeder)
+        ev3 = RunEventRecord(
+            seq=3,
+            event_type=RunEventType.step_started,
+            node_key="step-3",
+            payload=StepStartedPayload(),
+        )
+        with eng.begin() as conn:
+            ensure_run(conn, stale)
+            assert append_events(
+                conn, stale.run_id, [ev1, ev2, ev3], status="running"
+            ) == Written(inserted=3, last_seq=3)
+            assert append_events(
+                conn, stale.run_id, [ev2], status="succeeded"
+            ) == Written(inserted=0, last_seq=2)
+        with eng.connect() as conn:
+            still_open = get_run(conn, seeder.project_id, stale.run_id)
+            assert still_open is not None
+            assert still_open.status == "running"
+            assert still_open.ended_at is None
 
 
 @pytest.mark.parametrize(

@@ -1496,7 +1496,7 @@ def load_snapshot(connection: Connection, request: RunRequest) -> Snapshot | Ref
                 dbapi_connection.set_autocommit(autocommit)
                 dbapi_connection.set_isolation_level(isolation_level)
                 dbapi_connection.set_read_only(read_only)
-            except Exception:
+            except BaseException:
                 connection.invalidate()
                 raise
 
@@ -1669,11 +1669,12 @@ def _validate_append_inputs(
 
     if status in TERMINAL_RUN_STATUSES:
         expected_types = _TERMINAL_EVENT_TYPES_FOR_STATUS[status]
-        if not any(
-            str(event.event_type) in expected_types for event, _ in validated_events
+        if (
+            not validated_events
+            or str(validated_events[-1][0].event_type) not in expected_types
         ):
             raise ValueError(
-                f"terminal status {status!r} requires a matching terminal event"
+                f"terminal status {status!r} must end with a matching terminal event"
             )
 
     return validated_events
