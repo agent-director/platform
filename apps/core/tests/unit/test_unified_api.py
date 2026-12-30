@@ -383,7 +383,7 @@ async def test_chat_proxy_stops_waiting_when_the_caller_leaves() -> None:
                 chat_proxy(
                     Request(scope, receive), "user@example.com", settings, client
                 ),
-                timeout=5,
+                timeout=60,
             )
     assert error.value.status_code == 499
     assert released

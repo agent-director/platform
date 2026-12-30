@@ -1534,6 +1534,19 @@ def write_fake_perl(harness: ScriptHarness, body: str) -> None:
     fake_perl.chmod(0o755)
 
 
+def assert_process_gone(pid: int, *, timeout_s: float = 60.0) -> None:
+    """Wait for an ended process (including an unreaped zombie) to disappear."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        if time.monotonic() >= deadline:
+            pytest.fail(f"process {pid} is still present after {timeout_s}s")
+        time.sleep(0.02)
+
+
 def interrupt_integration(
     harness: ScriptHarness,
     pid_file: Path,
@@ -1568,13 +1581,11 @@ def interrupt_integration(
             extra_pids.append(started_child(process, extra_file))
         process.send_signal(sig)
         assert process.wait() == expected_code, errors.read_text(encoding="utf-8")
-        with pytest.raises(ProcessLookupError):
-            os.kill(child_pid, 0)
+        assert_process_gone(child_pid)
         # The system can give the ID to another process now.
         child_pid = None
         for extra_pid in extra_pids:
-            with pytest.raises(ProcessLookupError):
-                os.kill(extra_pid, 0)
+            assert_process_gone(extra_pid)
         extra_pids.clear()
         assert unrelated.poll() is None
         assert not integration_run_owned_leftovers(harness)
@@ -1719,8 +1730,7 @@ def test_integration_run_owned_refuses_to_signal_unisolated_group(
         for pid_path in tracked_files:
             assert pid_path.exists()
             pid = int(pid_path.read_text())
-            with pytest.raises(ProcessLookupError):
-                os.kill(pid, 0)
+            assert_process_gone(pid)
             verified_dead.add(pid_path)
         assert unrelated.poll() is None
         assert not integration_run_owned_leftovers(harness)
@@ -1763,8 +1773,7 @@ def test_integration_cleans_up_grandchild_when_child_exits_immediately(
         assert result.returncode == 50, result.stderr
         assert orphan_pid_file.exists()
         orphan_pid = int(orphan_pid_file.read_text())
-        with pytest.raises(ProcessLookupError):
-            os.kill(orphan_pid, 0)
+        assert_process_gone(orphan_pid)
         orphan_verified_dead = True
         assert not integration_run_owned_leftovers(harness)
     finally:

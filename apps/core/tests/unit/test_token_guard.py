@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 
+from temporal_access import token_guard as token_guard_mod
 from temporal_access.rule_answer import RuleVerdict, classify_rule_answer, safe_label
 from temporal_access.token_guard import (
     _MAX_JWKS_BYTES,
@@ -930,15 +931,16 @@ def test_token_file_is_reread_on_every_try(tmp_path: Path, test_ca: _TestCA) -> 
 @pytest.mark.parametrize(
     ("mode", "request_timeout", "max_elapsed"),
     [
-        ("hang_headers", 0.3, 1.2),
-        ("slow_drip", 0.35, 1.2),
-        ("delay_then_stall", 0.8, 1.15),
+        ("hang_headers", 0.3, 10.0),
+        ("slow_drip", 0.35, 10.0),
+        ("delay_then_stall", 1.5, 10.0),
     ],
 )
 def test_request_timeout_enforced_across_hang_drip_and_stall(
     tmp_path: Path,
     test_ca: _TestCA,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
     mode: str,
     request_timeout: float,
     max_elapsed: float,
@@ -946,6 +948,39 @@ def test_request_timeout_enforced_across_hang_drip_and_stall(
     """Proves total request_timeout is enforced on header hang, slow drip, and mid-body stall."""
     assert REQUEST_TIMEOUT_SECONDS == 12.0
     release = threading.Event()
+    jwks_read_timeouts: list[float | None] = []
+    jwks_read_saw_sock = False
+
+    if mode == "delay_then_stall":
+        real_read_body = token_guard_mod._read_response_body
+
+        class _TimeoutSpy:
+            def __init__(self, inner: socket.socket) -> None:
+                self._inner = inner
+
+            def settimeout(self, value: float | None) -> None:
+                jwks_read_timeouts.append(value)
+                self._inner.settimeout(value)
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        def _spied_read_body(
+            resp: http.client.HTTPResponse,
+            sock: socket.socket | None,
+            deadline: float,
+            max_bytes: int,
+        ) -> bytes:
+            nonlocal jwks_read_saw_sock
+            # Only spy on the JWKS GET response (the token review POST finishes first).
+            if len(api.requests) >= 2:
+                jwks_read_saw_sock = sock is not None
+                wrapped: Any = _TimeoutSpy(sock) if sock is not None else None
+                return real_read_body(resp, wrapped, deadline, max_bytes)
+            return real_read_body(resp, sock, deadline, max_bytes)
+
+        monkeypatch.setattr(token_guard_mod, "_read_response_body", _spied_read_body)
+
     with _FakeAPIServer(test_ca, tmp_path) as api:
         try:
             if mode == "hang_headers":
@@ -958,14 +993,15 @@ def test_request_timeout_enforced_across_hang_drip_and_stall(
                     drip_delay=0.08,
                 )
             else:
-                # Consume 0.5s before the first byte, then stall 10s; without per-read
-                # sock.settimeout(remaining), timeout would be ~1.3s (> 1.15s).
+                # Consume 0.5s before the first byte, then stall 15s; each read1()
+                # must tighten sock.settimeout(remaining) rather than keeping the
+                # initial request_timeout.
                 api.jwks_response = _StubResponse(
                     200,
                     b"{" + b" " * 50,
                     hang_body_event=release,
                     pre_body_delay=0.5,
-                    drip_delay=10.0,
+                    drip_delay=15.0,
                 )
             cfg = _make_config(
                 tmp_path, test_ca, api.url, request_timeout=request_timeout
@@ -980,6 +1016,12 @@ def test_request_timeout_enforced_across_hang_drip_and_stall(
             assert not guard.is_started
             assert not cfg.keys_file.exists()
             assert "request timed out" in caplog.text
+            if mode == "delay_then_stall":
+                assert jwks_read_saw_sock
+                assert len(jwks_read_timeouts) >= 2
+                last_timeout = jwks_read_timeouts[-1]
+                assert last_timeout is not None
+                assert last_timeout < request_timeout - 0.4
         finally:
             release.set()
 

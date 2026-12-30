@@ -750,7 +750,7 @@ def test_git_is_stopped_at_the_deadline(tmp_path: Path) -> None:
     with pytest.raises(TreeGap) as error:
         list(source.entries(started + 1))
     assert error.value.reason is ScanGap.TOO_SLOW
-    assert time.monotonic() - started < 30
+    assert time.monotonic() - started < HANG_LIMIT_S
 
 
 @pytest.mark.parametrize("kind", ["commit", "checkout", "folder"])

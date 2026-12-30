@@ -1,6 +1,7 @@
 """The records scope: numbered files, the byte-identical restore and the empty-target rule."""
 
 import dataclasses
+import gc
 import gzip
 import io
 import re
@@ -1687,15 +1688,30 @@ def _add_events(env: Any, run_id: str, owner: str, project: str, count: int) -> 
 
 
 def _peak(target: DbEnv, bundle: Path, signer: Signer, *, apply: bool = False) -> int:
+    gc.collect()
+    engine = app_engine(target)
     tracemalloc.start()
     try:
         if apply:
-            _apply(target, bundle, signer)
+            import_bundle(
+                engine,
+                bundle,
+                apply=True,
+                actor=ACTOR,
+                trusted_keys=signer.trusted,
+                allow_role_grants=True,
+            )
         else:
-            _dry(target, bundle, signer)
+            import_bundle(
+                engine,
+                bundle,
+                actor=ACTOR,
+                trusted_keys=signer.trusted,
+            )
         return tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
+        engine.dispose()
 
 
 def test_peak_memory_does_not_grow_with_the_number_of_files(
