@@ -2133,9 +2133,9 @@ def render_chart(
 
 
 RFC3339_RE = re.compile(
-    r"^(?P<head>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})"
+    r"^(?P<date>\d{4}-\d{2}-\d{2})[Tt ](?P<time>\d{2}:\d{2}:\d{2})"
     r"(?:\.(?P<frac>\d+))?"
-    r"(?P<tz>Z|[+-]\d{2}:\d{2})$"
+    r"(?P<tz>[Zz]|[+-]\d{2}:\d{2})$"
 )
 
 
@@ -2143,7 +2143,9 @@ def _timestamp_sort_key(text: str) -> tuple[int, int, str, str]:
     match = RFC3339_RE.fullmatch(text)
     if match is not None:
         try:
-            whole = datetime.fromisoformat(f"{match.group('head')}{match.group('tz')}")
+            whole = datetime.fromisoformat(
+                f"{match.group('date')}T{match.group('time')}{match.group('tz').upper()}"
+            )
         except ValueError:
             return (1, 0, "", text)
         frac = (match.group("frac") or "").rstrip("0")

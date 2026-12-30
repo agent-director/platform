@@ -5546,6 +5546,12 @@ def test_approve_operator_values_images_and_helper_edge_cases(tmp_path: Path) ->
         )
         == "2026-12-29T10:00:00Z .. 2026-12-29T10:00:00.000000001Z"
     )
+    assert (
+        image_policy.format_date_range(
+            ["2026-12-29 10:00:00.000000001z", "2026-12-29T10:00:00Z"]
+        )
+        == "2026-12-29T10:00:00Z .. 2026-12-29 10:00:00.000000001z"
+    )
 
 
 def test_approve_also_values_override_handles_schema_incompatible_upgrade(
@@ -5640,13 +5646,18 @@ def test_approve_also_values_override_handles_schema_incompatible_upgrade(
             progress=lambda _: None,
         )
 
-    # With --also-platform-values and --also-substrate-values, both releases render cleanly.
+    # With --also-platform-values and --also-substrate-values, both releases render cleanly
+    # and each substrate render receives its own values file.
+    sub_v2 = tmp_path / "op-substrate-v2.yaml"
+    sub_v2.write_text("extraV2: true\n", encoding="utf-8")
+    env.calls.clear()
     out_ok = tmp_path / "out_ok"
     image_policy.approve(
         version="0.2.0",
         also="0.1.0",
         out=out_ok,
         platform_values=[op_v2],
+        substrate_values=[sub_v2],
         also_platform_values=[op_v1],
         also_substrate_values=[sub_v1],
         root=env.repo,
@@ -5655,6 +5666,16 @@ def test_approve_also_values_override_handles_schema_incompatible_upgrade(
         progress=lambda _: None,
     )
     assert (out_ok / "image-policy.values.yaml").is_file()
+    substrate_helm_calls = [
+        call
+        for call in env.calls
+        if call[:3] == ["helm", "template", "agent-substrate"]
+    ]
+    assert len(substrate_helm_calls) == 2
+    assert str(sub_v2) in substrate_helm_calls[0]
+    assert str(sub_v1) not in substrate_helm_calls[0]
+    assert str(sub_v1) in substrate_helm_calls[1]
+    assert str(sub_v2) not in substrate_helm_calls[1]
 
 
 def test_approve_refuses_target_image_only_in_also_and_dropped_live_namespace(
@@ -5708,9 +5729,7 @@ def test_approve_refuses_target_image_only_in_also_and_dropped_live_namespace(
             done(stdout='{"items": []}')
             if call.arguments[:2] in (["get", "pods"], ["get", "events"])
             else (
-                done(
-                    stdout='{"kind": "Namespace", "metadata": {"name": "legacy-workloads"}}'
-                )
+                done(stdout="namespace/legacy-workloads\n")
                 if call.arguments[:3] == ["get", "namespace", "legacy-workloads"]
                 else None
             )
@@ -5718,7 +5737,10 @@ def test_approve_refuses_target_image_only_in_also_and_dropped_live_namespace(
     )
     env.cluster_world = w_kept
     out_drop = tmp_path / "out_drop"
-    with pytest.raises(ImagePolicyError, match="legacy-workloads"):
+    with pytest.raises(
+        image_policy.PolicyMismatch,
+        match="the live binding covers namespace legacy-workloads",
+    ):
         image_policy.approve(
             version="0.2.0",
             out=out_drop,
