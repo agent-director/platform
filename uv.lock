@@ -91,7 +91,10 @@ version = "0.0.0"
 source = { editable = "apps/core" }
 dependencies = [
     { name = "agent-director-contracts" },
+    { name = "boto3" },
+    { name = "botocore" },
     { name = "cachetools" },
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "psycopg", extra = ["binary"] },
@@ -104,7 +107,10 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "agent-director-contracts", editable = "libs/contracts" },
+    { name = "boto3", specifier = "==1.45.0" },
+    { name = "botocore", specifier = "==1.45.0" },
     { name = "cachetools", specifier = "==8.0.5" },
+    { name = "cryptography", specifier = "==51.0.1" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "psycopg", extras = ["binary"], specifier = "==3.3.10" },
