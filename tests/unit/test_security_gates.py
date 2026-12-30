@@ -1108,8 +1108,29 @@ def test_hook_installation_and_parallel_priority_tiers() -> None:
     assert hooks["actionlint"]["entry"] == "mise exec -- actionlint"
     assert hooks["hadolint"]["entry"] == "mise exec -- hadolint"
     assert hooks["typecheck"]["entry"] == "make typecheck"
+    assert hooks["typecheck"]["types"] == ["python"]
+    assert hooks["typecheck"].get("always_run") is not True
     assert hooks["betterleaks"]["entry"] == "make scan-secrets-staged"
     assert hooks["pytest"]["entry"] == "make pytest-unit"
+    assert hooks["pytest"]["stages"] == ["pre-push", "manual"]
+    assert hooks["pytest"]["always_run"] is True
+    for name in (
+        "betterleaks",
+        "detect-private-key",
+        "check-added-large-files",
+        "check-merge-conflict",
+        "check-yaml",
+        "check-json",
+        "check-toml",
+        "actionlint",
+        "hadolint",
+        "actions-lock",
+        "checkov",
+        "kube-linter",
+        "helm-lint",
+        "kubeconform",
+    ):
+        assert "stages" not in hooks[name], f"{name} must stay on pre-commit"
     for name in [
         "betterleaks",
         "checkov",
@@ -1128,15 +1149,41 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     mise_cfg = tomllib.loads((ROOT / "mise.toml").read_text())
     assert mise_cfg["env"]["NX_NO_CLOUD"] == "true"
     assert mise_cfg["env"]["NX_DAEMON"] == "false"
-    assert mise_cfg["env"]["NX_CACHE_DIRECTORY"] == "{{ config_root }}/.cache/nx"
+    assert (
+        mise_cfg["env"]["NX_CACHE_DIRECTORY"]
+        == "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache/nx{% endif %}"
+    )
 
     nx_cfg = json.loads((ROOT / "nx.json").read_text())
-    assert nx_cfg["cacheDirectory"] == ".cache/nx"
+    assert "cacheDirectory" not in nx_cfg
     assert set(nx_cfg["targetDefaults"]) >= {"lint", "typecheck", "test", "build"}
     for target in ("lint", "typecheck", "test", "build"):
         assert nx_cfg["targetDefaults"][target]["cache"] is True
     assert "^default" in nx_cfg["targetDefaults"]["typecheck"]["inputs"]
     assert "^default" in nx_cfg["targetDefaults"]["test"]["inputs"]
+    python_ws = nx_cfg["namedInputs"]["pythonWorkspace"]
+    assert python_ws.index("!{workspaceRoot}/libs/db/**/*.md") > python_ws.index(
+        "{workspaceRoot}/libs/db/**/*"
+    )
+    assert python_ws.index("!{workspaceRoot}/libs/contracts/**/*.md") > python_ws.index(
+        "{workspaceRoot}/libs/contracts/**/*"
+    )
+
+    default_test_inputs = nx_cfg["targetDefaults"]["test"]["inputs"]
+    contracts_proj = json.loads((ROOT / "libs/contracts/project.json").read_text())
+    contracts_test_inputs = contracts_proj["targets"]["test"]["inputs"]
+    assert contracts_test_inputs[: len(default_test_inputs)] == default_test_inputs
+    assert "{projectRoot}/README.md" in contracts_test_inputs
+    assert contracts_test_inputs.index(
+        "{projectRoot}/README.md"
+    ) > contracts_test_inputs.index("pythonWorkspace")
+
+    core_proj = json.loads((ROOT / "apps/core/project.json").read_text())
+    core_test_inputs = core_proj["targets"]["test"]["inputs"]
+    assert core_test_inputs[: len(default_test_inputs)] == default_test_inputs
+    assert (
+        "{workspaceRoot}/charts/platform/files/litellm_config.yaml" in core_test_inputs
+    )
 
     nxignore = {
         line.strip()
@@ -1260,6 +1307,59 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/.trivyignore.yaml"
         not in repo_tests_proj["targets"]["test"]["inputs"]
     )
+
+
+def test_nx_cache_directory_is_shared_locally_and_workspace_local_in_ci() -> None:
+    # Probes pinned Nx 24 internal cache/DB resolution modules directly because
+    # Nx exposes no public CLI command to report its resolved shared layout.
+    probe = (
+        "const cd = require('./node_modules/nx/dist/src/utils/cache-directory'); "
+        "const db = require('./node_modules/nx/dist/src/utils/db-connection'); "
+        "const root = process.cwd(); "
+        "console.log(JSON.stringify({"
+        "env: process.env.NX_CACHE_DIRECTORY ?? null, "
+        "location: cd.resolveSharedDataLocation(root), "
+        "cacheDir: cd.cacheDir, "
+        "dbDir: db.sharedWorkspaceDataDirectory(root)"
+        "}));"
+    )
+
+    def run_probe(ci_value: str | None) -> dict[str, object]:
+        env = {
+            k: v for k, v in os.environ.items() if k != "CI" and not k.startswith("NX_")
+        }
+        if ci_value is not None:
+            env["CI"] = ci_value
+        result = subprocess.run(
+            ["mise", "exec", "--", "node", "-e", probe],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return json.loads(result.stdout)
+
+    nx_home = Path.home() / ".nx"
+    for local_ci in (None, "false"):
+        local = run_probe(local_ci)
+        assert local["env"] in (None, ""), local
+        assert isinstance(local["location"], dict)
+        assert local["location"]["share"] == "user", local
+        cache_path = Path(str(local["cacheDir"]))
+        db_path = Path(str(local["dbDir"]))
+        assert cache_path.parent.parent == nx_home, local
+        assert cache_path.name == "cache", local
+        assert db_path.parent == cache_path.parent, local
+        assert db_path.name == "databases", local
+
+    ci = run_probe("true")
+    expected_ci_cache = str(ROOT / ".cache/nx")
+    assert ci["env"] == expected_ci_cache, ci
+    assert isinstance(ci["location"], dict)
+    assert ci["location"]["share"] == "none", ci
+    assert ci["cacheDir"] == expected_ci_cache, ci
 
 
 def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
