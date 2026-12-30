@@ -1541,6 +1541,17 @@ def _row_to_stored_event(row: Mapping[Any, Any]) -> StoredRunEvent:
     )
 
 
+def _require_transactional_connection(connection: Connection, operation: str) -> None:
+    """Refuse AUTOCOMMIT connections on multi-statement or row-locked writes."""
+    driver = cast("Any", connection.connection.driver_connection)
+    if connection.get_execution_options().get("isolation_level") == "AUTOCOMMIT" or (
+        getattr(driver, "autocommit", False)
+    ):
+        raise RuntimeError(
+            f"{operation} requires a transactional connection, not AUTOCOMMIT"
+        )
+
+
 def ensure_run(connection: Connection, identity: RunIdentity) -> RunRecord:
     """Idempotently create a ``runs`` row, raising ``RunIdentityConflict`` on mismatch.
 
@@ -1548,6 +1559,7 @@ def ensure_run(connection: Connection, identity: RunIdentity) -> RunRecord:
     unique constraints that concurrent writers can collide on, then reads the
     row back and checks every identity column.
     """
+    _require_transactional_connection(connection, "ensure_run")
     runs_t = Run.__table__
     stmt = (
         pg_insert(_RUNS_INSERT_TABLE)
@@ -1844,6 +1856,7 @@ def append_events(
     matching terminal event at ``stored_seq`` closes an open run row. To change
     non-terminal fields without a new event, pass no events.
     """
+    _require_transactional_connection(connection, "append_events")
     validated_events = _validate_append_inputs(
         run_id,
         events,
@@ -1925,6 +1938,7 @@ def close_run(connection: Connection, run_id: str, *, code: RunErrorCode) -> boo
     Appends one ``run.failed`` event at ``max(seq) + 1``. Returns ``True`` if
     the run was closed, ``False`` if it was missing or already closed.
     """
+    _require_transactional_connection(connection, "close_run")
     runs_t = Run.__table__
     row = (
         connection.execute(
@@ -1981,6 +1995,7 @@ def close_run(connection: Connection, run_id: str, *, code: RunErrorCode) -> boo
 
 def interrupt_open_runs(connection: Connection) -> int:
     """Close every open run as failed with ``RunErrorCode.interrupted``."""
+    _require_transactional_connection(connection, "interrupt_open_runs")
     runs_t = Run.__table__
     open_rows = (
         connection.execute(

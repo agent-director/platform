@@ -799,25 +799,44 @@ def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
             trusted_keys=signer.trusted,
         )
 
-        # Tampering the bundle with any forbidden free-text field or invalid field is refused.
-        bad_updates: tuple[Callable[[list[dict[str, Any]]], None], ...] = (
-            lambda rows: rows[0].update(payload=rows[0]["payload"] | {"message": "x"}),
-            lambda rows: rows[1].update(
-                payload=rows[1]["payload"] | {"response_body": "x"}
+        # Tampering the bundle with any forbidden free-text field or invalid field is refused
+        # when reading run_events.0001.yaml (merge=False so record files are actually validated).
+        bad_updates: tuple[tuple[Callable[[list[dict[str, Any]]], None], str], ...] = (
+            (
+                lambda rows: rows[0].update(
+                    payload=rows[0]["payload"] | {"message": "x"}
+                ),
+                "payload",
             ),
-            lambda rows: rows[2].update(
-                payload=rows[2]["payload"] | {"traceback": "x"}
+            (
+                lambda rows: rows[1].update(
+                    payload=rows[1]["payload"] | {"response_body": "x"}
+                ),
+                "payload",
             ),
-            lambda rows: rows[3].update(
-                payload=rows[3]["payload"] | {"tool_output": "x"}
+            (
+                lambda rows: rows[2].update(
+                    payload=rows[2]["payload"] | {"traceback": "x"}
+                ),
+                "payload",
             ),
-            lambda rows: rows[0].update(event_type="unknown.event"),
-            lambda rows: rows[0].update(node_key="a/b/c/d/e/f"),
-            lambda rows: rows[0].update(
-                payload_object_key=f"runs/{make_id('run')}/detail-{'0' * 64}"
+            (
+                lambda rows: rows[3].update(
+                    payload=rows[3]["payload"] | {"tool_output": "x"}
+                ),
+                "payload",
             ),
+            (lambda rows: rows[0].update(event_type="unknown.event"), "event_type"),
+            (lambda rows: rows[0].update(node_key="a/b/c/d/e/f"), "node_key"),
+            (
+                lambda rows: rows[0].update(
+                    payload_object_key=f"runs/{make_id('run')}/detail-{'0' * 64}"
+                ),
+                "payload",
+            ),
+            (lambda rows: rows[0].update(seq=0), "seq"),
         )
-        for bad_update in bad_updates:
+        for bad_update, expected_field in bad_updates:
             tampered = tmp_path / f"tampered-{id(bad_update)}"
             shutil.copytree(bundle, tampered)
             rewrite_rows(tampered, signer, "run_events.0001.yaml", bad_update)
@@ -825,11 +844,13 @@ def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
                 import_bundle(
                     app_engine(target),
                     tampered,
-                    merge=True,
+                    merge=False,
                     actor="alice",
                     trusted_keys=signer.trusted,
                 )
             assert err.value.code is ImportRejectCode.INVALID
+            assert "run_events.0001" in str(err.value)
+            assert expected_field in str(err.value)
 
 
 @pytest.mark.parametrize("bad_seq", [0, -1, True, False, 1.5, "1"])
@@ -1512,6 +1533,12 @@ def test_load_snapshot_leaves_the_connection_writable(
         assert conn.get_execution_options().get(
             "isolation_level"
         ) == options_before.get("isolation_level")
+        if isolation_level == "AUTOCOMMIT":
+            assert (
+                conn.execute(text("SHOW transaction_read_only")).scalar_one() == "off"
+            )
+            conn.rollback()
+            conn.execution_options(isolation_level="READ COMMITTED")
         with conn.begin():
             ensure_run(conn, identity)
         assert get_run(conn, seeder.project_id, identity.run_id) is not None
@@ -1559,6 +1586,12 @@ def test_load_snapshot_allows_a_begin_hook_that_runs_sql(
 
         assert modes == [("repeatable read", "on")]
         assert (driver.autocommit, driver.isolation_level, driver.read_only) == before
+        if isolation_level == "AUTOCOMMIT":
+            assert (
+                conn.execute(text("SHOW transaction_read_only")).scalar_one() == "off"
+            )
+            conn.rollback()
+            conn.execution_options(isolation_level="READ COMMITTED")
         with conn.begin():
             ensure_run(conn, _make_identity(seeder))
 
@@ -1610,6 +1643,12 @@ def test_load_snapshot_restores_an_async_connection(
                     driver.isolation_level,
                     driver.read_only,
                 ) == before
+                if isolation_level == "AUTOCOMMIT":
+                    assert (
+                        await conn.execute(text("SHOW transaction_read_only"))
+                    ).scalar_one() == "off"
+                    await conn.rollback()
+                    await conn.execution_options(isolation_level="READ COMMITTED")
                 async with conn.begin():
                     await conn.run_sync(ensure_run, _make_identity(seeder))
         finally:
@@ -2235,6 +2274,94 @@ def test_append_events_replaying_stored_terminal_event_repairs_open_run(
             assert still_open is not None
             assert still_open.status == "running"
             assert still_open.ended_at is None
+
+
+def test_append_events_replayed_run_cancelled_with_request_mac_roundtrips(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    run_id = identity.run_id
+    cancelled_ev = RunEventRecord(
+        seq=1,
+        event_type=RunEventType.run_cancelled,
+        payload=RUN_EVENT_PAYLOADS[RunEventType.run_cancelled].model_validate(
+            {"request_mac": _MAC}
+        ),
+    )
+    # Round-trip through JSON as Temporal's payload converter does on activity retry.
+    replayed_ev = RunEventRecord.model_validate_json(cancelled_ev.model_dump_json())
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, identity)
+            assert append_events(
+                conn, run_id, [cancelled_ev], status="running"
+            ) == Written(inserted=1, last_seq=1)
+
+        with eng.begin() as conn:
+            assert append_events(
+                conn, run_id, [replayed_ev], status="cancelled"
+            ) == Written(inserted=0, last_seq=1)
+
+        with eng.begin() as conn:
+            assert append_events(
+                conn, run_id, [replayed_ev], status="cancelled"
+            ) == Closed(status="cancelled")
+
+        with eng.connect() as conn:
+            run = get_run(conn, seeder.project_id, run_id)
+            assert run is not None
+            assert run.status == "cancelled"
+            assert run.ended_at is not None
+            events = list_events(conn, seeder.project_id, run_id)
+            assert len(events) == 1
+            assert events[0].payload == {"request_mac": _MAC}
+
+
+def test_write_functions_refuse_autocommit_connection(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    existing = _make_identity(seeder)
+    fresh = _make_identity(seeder)
+    ev = RunEventRecord(
+        seq=1,
+        event_type=RunEventType.step_started,
+        node_key="step-1",
+        payload=StepStartedPayload(),
+    )
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, existing)
+
+        with eng.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            with pytest.raises(RuntimeError, match="AUTOCOMMIT"):
+                ensure_run(conn, fresh)
+            with pytest.raises(RuntimeError, match="AUTOCOMMIT"):
+                append_events(conn, existing.run_id, [ev], status="running")
+            with pytest.raises(RuntimeError, match="AUTOCOMMIT"):
+                close_run(conn, existing.run_id, code=RunErrorCode.terminated)
+            with pytest.raises(RuntimeError, match="AUTOCOMMIT"):
+                interrupt_open_runs(conn)
+
+        # Also catch raw driver autocommit even without SQLAlchemy execution_options.
+        with eng.connect() as conn:
+            dbapi = cast("Any", conn.connection.dbapi_connection)
+            dbapi.set_autocommit(True)
+            try:
+                with pytest.raises(RuntimeError, match="AUTOCOMMIT"):
+                    append_events(conn, existing.run_id, [ev], status="running")
+            finally:
+                dbapi.set_autocommit(False)
+
+        with eng.connect() as conn:
+            assert get_run(conn, seeder.project_id, fresh.run_id) is None
+            run = get_run(conn, seeder.project_id, existing.run_id)
+            assert run is not None
+            assert run.status == "pending"
+            assert list_events(conn, seeder.project_id, existing.run_id) == ()
 
 
 @pytest.mark.parametrize(
