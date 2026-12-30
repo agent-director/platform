@@ -1055,9 +1055,11 @@ def test_check_set_guard_paths_max_bytes_extra_table_foreign_comment_and_idle_ti
     assert _foreign_objects(scratch_target.env) == []
     assert _work_names(work_extra) == set()
 
-    # idle_session_timeout is disabled ('0') while load() runs so long restores are not killed
-    observed_timeouts: list[str] = []
+    # idle_session_timeout is disabled ('0') while load() runs and restored before snapshot_digests
+    observed_load_timeouts: list[str] = []
+    observed_snapshot_timeouts: list[str] = []
     real_load = restore_load.load
+    real_snapshot = digests.snapshot_digests
 
     def spy_load(
         archive: Path,
@@ -1068,7 +1070,7 @@ def test_check_set_guard_paths_max_bytes_extra_table_foreign_comment_and_idle_ti
         budget: Any = None,
         folder: Any = None,
     ) -> None:
-        observed_timeouts.append(
+        observed_load_timeouts.append(
             str(connection.exec_driver_sql("SHOW idle_session_timeout").scalar_one())
         )
         real_load(
@@ -1080,10 +1082,21 @@ def test_check_set_guard_paths_max_bytes_extra_table_foreign_comment_and_idle_ti
             folder=folder,
         )
 
+    def spy_snapshot(connection: Any, *args: Any, **kwargs: Any) -> Any:
+        observed_snapshot_timeouts.append(
+            str(connection.exec_driver_sql("SHOW idle_session_timeout").scalar_one())
+        )
+        return real_snapshot(connection, *args, **kwargs)
+
     monkeypatch.setattr(restore_load, "load", spy_load)
+    monkeypatch.setattr(digests, "snapshot_digests", spy_snapshot)
     with backup_set.Folder(seeded_backup.work) as folder:
         restore_load.check_set(scratch_target.env, folder)
-    assert observed_timeouts == ["0", "0"]
+    assert observed_load_timeouts == ["0", "0"]
+    assert (
+        all(t != "0" for t in observed_snapshot_timeouts)
+        and len(observed_snapshot_timeouts) == 2
+    )
 
 
 def test_cleanup_scratch_respects_advisory_lock_and_refuses_live_db(

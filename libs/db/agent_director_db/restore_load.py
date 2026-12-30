@@ -117,7 +117,7 @@ def _validate_target_database_name(database: str) -> None:
         or database.startswith(_CONNINFO_PREFIXES)
     ):
         raise RestorePreflightError(
-            f"refusing target database name {database!r}: looks like a libpq conninfo string"
+            "refusing target database name: looks like a libpq conninfo string"
         )
 
 
@@ -155,8 +155,16 @@ def _write_list_file(
     else:
         path = archive.with_name(f".restore-{uuid.uuid4().hex}.list")
         fd = os.open(path, _PRIVATE_FILE, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(payload)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+    except BaseException:
+        if folder is not None:
+            with contextlib.suppress(Exception):
+                folder.remove((_RESTORE_LIST_FILE,))
+        else:
+            path.unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -550,6 +558,7 @@ def check_set(
     previous_comment: str | None = None
     try:
         _validate_scratch_env(environ)
+        _pg_restore_environment(environ)
         backup.resolve_tool("pg_restore", environ.get("PATH"))
         facts, _ = backup_set.read_facts(folder)
         for name, db_facts in facts.databases.items():
@@ -601,13 +610,12 @@ def check_set(
                 differences = digests.compare(expected, actual)
                 _empty_scratch(conn, current_user)
                 _revoke_public_access(conn, current_db)
+                _set_database_comment(conn, current_db, previous_comment)
+                scratch_dirty = False
                 if differences:
-                    _set_database_comment(conn, current_db, previous_comment)
-                    scratch_dirty = False
                     raise RestoreVerificationError(
                         f"{name} backup failed restore check: " + "; ".join(differences)
                     )
-                scratch_dirty = False
                 checked[name] = actual
             record = RestoreCheckRecord(
                 checked_at=clock(),
@@ -628,6 +636,12 @@ def check_set(
             cleaned = False
             if active_conn is not None and not active_conn.invalidated:
                 try:
+                    active_conn.exec_driver_sql(
+                        f"SET lock_timeout = '{_CLEANUP_LOCK_TIMEOUT}'"
+                    )
+                    active_conn.exec_driver_sql(
+                        f"SET statement_timeout = '{_CLEANUP_STATEMENT_TIMEOUT}'"
+                    )
                     _empty_scratch(active_conn, scratch_user)
                     _revoke_public_access(active_conn, scratch_db)
                     _set_database_comment(active_conn, scratch_db, previous_comment)
