@@ -126,15 +126,17 @@ class BodySizeLimitMiddleware:
         content_lengths = headers.getlist("content-length")
         if not content_lengths:
             return None
-        parsed_lengths: set[int] = set()
+        max_digits = len(str(self.max_bytes))
+        normalized: set[str] = set()
         for raw_length in content_lengths:
             stripped = raw_length.strip()
-            if not stripped.isdigit():
+            if not stripped.isascii() or not stripped.isdigit():
                 return (ErrorCode.bad_request, "Invalid Content-Length header")
-            parsed_lengths.add(int(stripped))
-        if len(parsed_lengths) != 1:
+            normalized.add(stripped.lstrip("0") or "0")
+        if len(normalized) != 1:
             return (ErrorCode.bad_request, "Invalid Content-Length header")
-        if next(iter(parsed_lengths)) > self.max_bytes:
+        value = next(iter(normalized))
+        if len(value) > max_digits or int(value) > self.max_bytes:
             return (ErrorCode.payload_too_large, None)
         return None
 

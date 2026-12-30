@@ -102,6 +102,7 @@ def test_legacy_x_requested_with_alone_is_rejected() -> None:
         "https://sub.h.t.ts.net",  # subdomain
         "https://h.t.ts.net@evil.example",  # userinfo lookalike
         "https://user@h.t.ts.net",  # userinfo
+        "https://h.t.ts.net/",  # trailing slash on Origin
         "https://h.t.ts.net/path",  # path on Origin
         "https://h.t.ts.net?next=1",  # query on Origin
         "https://h.t.ts.net#frag",  # fragment on Origin
@@ -227,23 +228,29 @@ def test_csrf_env_mode_fails_closed_on_invalid_origin_and_picks_up_env_changes(
         )
         assert ok.status_code == 200
 
-        monkeypatch.setenv("PUBLIC_ORIGIN", "*")
-        with caplog.at_level("WARNING"):
-            bad = client.post(
-                "/api/workflows",
-                json=WORKFLOW_BODY,
-                headers={**AUTH, **CSRF_OK, "Origin": PUBLIC_ORIGIN},
-            )
-        assert bad.status_code == 403
-        assert bad.json() == CSRF_ERROR_BODY
+        for env_var in ("PUBLIC_ORIGIN", "ALLOWED_ORIGINS"):
+            monkeypatch.setenv("PUBLIC_ORIGIN", PUBLIC_ORIGIN)
+            monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
+            monkeypatch.setenv(env_var, "*")
+            with caplog.at_level("WARNING"):
+                bad = client.post(
+                    "/api/workflows",
+                    json=WORKFLOW_BODY,
+                    headers={**AUTH, **CSRF_OK, "Origin": PUBLIC_ORIGIN},
+                )
+            assert bad.status_code == 403, env_var
+            assert bad.json() == CSRF_ERROR_BODY
     assert any("Invalid PUBLIC_ORIGIN" in rec.message for rec in caplog.records)
 
 
 def test_safe_methods_pass_without_csrf_and_all_unsafe_methods_enforced() -> None:
     with _app_client() as client:
         assert client.get("/health").status_code == 200
-        assert client.head("/health").status_code in (200, 405, 422)
-        assert client.options("/health").status_code in (200, 405, 422)
+        assert client.head("/health").status_code == 200
+        options_res = client.options("/health")
+        assert options_res.status_code == 422
+        assert "allow" not in options_res.headers
+        assert options_res.json()["code"] == ErrorCode.validation_failed
         assert client.get("/api/workflows/wf_1/state", headers=AUTH).status_code == 200
 
         # Method-override headers on GET do not mutate or trigger unsafe routing.

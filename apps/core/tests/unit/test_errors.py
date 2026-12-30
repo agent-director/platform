@@ -1,5 +1,6 @@
 """Contract error envelope, status normalization, and non-leakage tests."""
 
+import json
 from collections.abc import Iterator
 
 import httpx
@@ -415,6 +416,10 @@ def test_invalid_yaml_syntax_and_non_json_types_do_not_echo_input_or_internals()
             "model_list:\n  - date: 2026-01-01\n",
             "model_list:\n  - !!binary c2VjcmV0\n",
             f"model_list:\n  - {{123: {sentinel}}}\n",
+            f"a: !!int {sentinel}\n",
+            f"a: !!float {sentinel}\n",
+            "a: !!timestamp 2020-99-99\n",
+            f"a: {'9' * 5000}\n",
         ):
             res = client.post(
                 "/api/config",
@@ -426,10 +431,63 @@ def test_invalid_yaml_syntax_and_non_json_types_do_not_echo_input_or_internals()
             assert body.code == ErrorCode.bad_request
             for leak in (
                 sentinel,
+                sentinel.lower().replace("-", ""),
                 "pydantic",
                 "input_value",
                 "input_type",
                 "datetime.date",
                 "b'secret'",
+                "set_int_max_str_digits",
+                "month must be",
             ):
                 assert leak not in res.text, (payload, leak)
+
+
+@pytest.mark.asyncio
+async def test_body_size_limit_handles_non_ascii_and_huge_content_length() -> None:
+    async def inner_app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    middleware = BodySizeLimitMiddleware(inner_app, max_bytes=64)
+
+    async def run_with_headers(
+        raw_headers: list[tuple[bytes, bytes]],
+    ) -> tuple[int, dict[str, object]]:
+        sent: list[Message] = []
+        scope: Scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/workflows",
+            "headers": raw_headers,
+        }
+
+        async def receive() -> Message:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: Message) -> None:
+            sent.append(message)
+
+        await middleware(scope, receive, send)
+        start = next(m for m in sent if m["type"] == "http.response.start")
+        body = b"".join(
+            m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+        )
+        return int(start["status"]), json.loads(body)
+
+    # Latin-1 superscript digit passes str.isdigit() but must return 400 bad_request.
+    status_sup, body_sup = await run_with_headers([(b"content-length", b"\xb2")])
+    assert status_sup == 400
+    assert body_sup["code"] == ErrorCode.bad_request
+
+    # Over-4300-digit ASCII Content-Length must return 413 without triggering int() limit.
+    status_big, body_big = await run_with_headers([(b"content-length", b"9" * 5000)])
+    assert status_big == 413
+    assert body_big["code"] == ErrorCode.payload_too_large
+
+    # Conflicting oversized Content-Length headers must return 400 bad_request.
+    status_dup, body_dup = await run_with_headers(
+        [(b"content-length", b"9" * 5000), (b"content-length", b"8" * 5000)]
+    )
+    assert status_dup == 400
+    assert body_dup["code"] == ErrorCode.bad_request

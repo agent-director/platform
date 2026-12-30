@@ -96,6 +96,10 @@ def get_current_user(
     return tailscale_user_login
 
 
+class ConfigYamlError(ValueError):
+    """Static, client-safe YAML validation error raised by ``parse_config_yaml``."""
+
+
 def parse_config_yaml(source: str) -> JsonValue:
     """Bound the composed alias graph before merge construction or JSON conversion."""
     memo: dict[int, tuple[int, int]] = {}
@@ -103,27 +107,27 @@ def parse_config_yaml(source: str) -> JsonValue:
 
     def measure(node: Node, depth: int) -> tuple[int, int]:
         if depth > MAX_YAML_DEPTH:
-            raise ValueError("YAML nesting limit exceeded")
+            raise ConfigYamlError("YAML nesting limit exceeded")
         if isinstance(node, ScalarNode):
             return 1, 0
         identity = id(node)
         if identity in active:
-            raise ValueError("Recursive YAML aliases are not supported")
+            raise ConfigYamlError("Recursive YAML aliases are not supported")
         if identity in memo:
             count, height = memo[identity]
             if depth + height > MAX_YAML_DEPTH:
-                raise ValueError("YAML nesting limit exceeded")
+                raise ConfigYamlError("YAML nesting limit exceeded")
             return count, height
         if isinstance(node, MappingNode):
             if len(node.value) * 2 > MAX_YAML_NODES:
-                raise ValueError("YAML expanded-node limit exceeded")
+                raise ConfigYamlError("YAML expanded-node limit exceeded")
             children = [child for pair in node.value for child in pair]
         elif isinstance(node, SequenceNode):
             children = node.value
         else:
-            raise TypeError("Unsupported YAML node")
+            raise ConfigYamlError("Unsupported YAML node")
         if len(children) > MAX_YAML_NODES:
-            raise ValueError("YAML expanded-node limit exceeded")
+            raise ConfigYamlError("YAML expanded-node limit exceeded")
         active.add(identity)
         count = 1
         height = 0
@@ -132,7 +136,7 @@ def parse_config_yaml(source: str) -> JsonValue:
             count += child_count
             height = max(height, child_height + 1)
             if count > MAX_YAML_NODES:
-                raise ValueError("YAML expanded-node limit exceeded")
+                raise ConfigYamlError("YAML expanded-node limit exceeded")
         active.remove(identity)
         memo[identity] = count, height
         return count, height
@@ -145,7 +149,7 @@ def parse_config_yaml(source: str) -> JsonValue:
         measure(node, 0)
         return JSON_VALUE.validate_python(loader.construct_document(node), strict=True)
     except RecursionError as exc:
-        raise ValueError("YAML nesting limit exceeded") from exc
+        raise ConfigYamlError("YAML nesting limit exceeded") from exc
     finally:
         loader.dispose()
 
@@ -340,20 +344,20 @@ async def update_config(
     try:
         data = parse_config_yaml(req.config_yaml)
         if not isinstance(data, dict):
-            raise TypeError("YAML must be a dictionary")
+            raise ConfigYamlError("YAML must be a dictionary")
         if "model_list" not in data or not isinstance(data["model_list"], list):
-            raise ValueError("Configuration must contain a valid 'model_list'")
-    except yaml.YAMLError as exc:
-        raise HTTPException(status_code=400, detail="Invalid YAML provided") from exc
+            raise ConfigYamlError("Configuration must contain a valid 'model_list'")
+    except ConfigYamlError as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid YAML provided: {exc!s}"
+        ) from exc
     except ValidationError as exc:
         raise HTTPException(
             status_code=400,
             detail="Invalid YAML provided: configuration must contain only JSON-compatible values",
         ) from exc
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(
-            status_code=400, detail=f"Invalid YAML provided: {exc!s}"
-        ) from exc
+    except (yaml.YAMLError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid YAML provided") from exc
     if not settings.github_token:
         raise HTTPException(status_code=500, detail="GITHUB_TOKEN not configured")
     repo = settings.github_repo

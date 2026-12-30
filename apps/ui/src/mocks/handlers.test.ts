@@ -145,7 +145,9 @@ test("POST /api/config enforces X-Platform-CSRF header and creates PR", async ()
 		detail: string;
 		code: string;
 	};
+	assert.deepEqual(Object.keys(badBodyJson).sort(), ["code", "detail"]);
 	assert.equal(badBodyJson.code, "bad_request");
+	assert.ok(badBodyJson.detail.length > 0);
 
 	const okRes = await fetch("http://localhost/api/config", {
 		method: "POST",

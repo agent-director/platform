@@ -61,6 +61,7 @@ def test_csrf_middleware_missing_header(client: TestClient) -> None:
         headers={"Tailscale-User-Login": "user@example.com"},
     )
     assert response.status_code == 403
+    assert response.json()["code"] == "csrf_failed"
     assert "CSRF verification failed" in response.json()["detail"]
 
 
