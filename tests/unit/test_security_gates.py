@@ -549,6 +549,20 @@ def test_makefile_scan_secrets_staged_scans_binary_archives_and_edge_cases(
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert rc == "1"
     assert re.search(r"leaks found: 1(?:\D|$)", proc.stdout + proc.stderr)
+    subprocess.run(
+        ["git", "reset", "--hard", "HEAD"],
+        cwd=tmp_path,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+
+    # Leading-tab filename shadowed by a committed clean archive is not stripped by IFS.
+    _stage_file(tmp_path, "\told.tar.gz", canary_tar)
+    proc, rc = _run_make_secret_scan(tmp_path, shim, status_file, "scan-secrets-staged")
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert rc == "1"
+    assert re.search(r"leaks found: 1(?:\D|$)", proc.stdout + proc.stderr)
 
 
 def test_makefile_scan_secrets_on_shallow_clone(
