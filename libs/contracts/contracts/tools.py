@@ -41,7 +41,7 @@ from contracts.definitions import (
     _SchemaVersion,
     scan_secret_values,
 )
-from contracts.text import is_visible
+from contracts.text import has_visible_text, is_visible
 
 MAX_TITLE = 256
 """The most characters in the title of a tool."""
@@ -391,17 +391,18 @@ def read_tool_list(content: bytes | str) -> dict[str, DiscoveredTool]:
 
     Raises ToolListError for anything but a valid list, repeated names included.
     """
-    if isinstance(content, str):
-        if len(content) > MAX_LIST_BYTES:
-            raise ToolListError([f"larger than {MAX_LIST_BYTES >> 20} MiB"])
+    too_large = f"larger than {MAX_LIST_BYTES >> 20} MiB"
+    if len(content) > MAX_LIST_BYTES:
+        raise ToolListError([too_large])
+    if isinstance(content, str) and not content.isascii():
+        byte_len = 0
         try:
-            byte_len = len(content.encode("utf-8"))
+            for offset in range(0, len(content), 65_536):
+                byte_len += len(content[offset : offset + 65_536].encode("utf-8"))
+                if byte_len > MAX_LIST_BYTES:
+                    raise ToolListError([too_large])
         except UnicodeEncodeError:
             raise ToolListError(["not valid JSON"]) from None
-    else:
-        byte_len = len(content)
-    if byte_len > MAX_LIST_BYTES:
-        raise ToolListError([f"larger than {MAX_LIST_BYTES >> 20} MiB"])
     try:
         items = parse_json(content)
     except ValueError as error:
@@ -744,7 +745,7 @@ _Commit = Annotated[
 
 
 def _has_visible_text(value: str) -> str:
-    if not any(is_visible(char) and not char.isspace() for char in value):
+    if not has_visible_text(value):
         raise ValueError("must contain a visible character")
     return value
 
@@ -863,8 +864,8 @@ class ToolkitLock(DefinitionModel):
     """The record of one checked toolkit release.
 
     It holds no fingerprint: whoever reads it computes them, so a file cannot claim
-    one that does not belong to its tools. Read a file with ``parse_json`` first, which
-    refuses a repeated key, and not with ``model_validate_json``.
+    one that does not belong to its tools. Read a file with ``contracts.tools.parse_json``
+    first, which refuses a repeated key, and not with ``model_validate_json``.
     """
 
     schema_version: _SchemaVersion
@@ -904,8 +905,8 @@ def same_content(a: LockedContent, b: LockedContent) -> bool:
     """Return whether two records of an integration hold the same release content.
 
     The commit, the definition, the image and the tools with their versions count.
-    The order of the tools does not, and neither do the times and the publisher,
-    which are not part of the content.
+    The order of the tools does not, and neither do the times, the publisher and
+    `platform_commit`, which are not part of the content.
     """
 
     def form(content: LockedContent) -> str:

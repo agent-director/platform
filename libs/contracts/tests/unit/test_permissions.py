@@ -656,6 +656,20 @@ def test_action_proposal_rejects_account_id_tainted_subject_ids_and_bad_fields()
     )
     with pytest.raises(ValidationError):
         _sample_proposal(step_key="s" * (MAX_STEP_KEY_LENGTH + 1))
+    # UTF-8 byte cap: 150 * 4-byte emoji = 600 bytes (accepted); 151 = 604 bytes (rejected).
+    exact_utf8_key = "\U0001f680" * (MAX_ACTION_KEY_LENGTH // 4)
+    over_utf8_key = "\U0001f680" * (MAX_ACTION_KEY_LENGTH // 4 + 1)
+    assert len(exact_utf8_key.encode("utf-8")) == MAX_ACTION_KEY_LENGTH
+    assert len(over_utf8_key.encode("utf-8")) > MAX_ACTION_KEY_LENGTH
+    assert (
+        _sample_proposal(idempotency_key=exact_utf8_key).idempotency_key
+        == exact_utf8_key
+    )
+    assert _sample_proposal(step_key=exact_utf8_key).step_key == exact_utf8_key
+    with pytest.raises(ValidationError, match="UTF-8 bytes"):
+        _sample_proposal(idempotency_key=over_utf8_key)
+    with pytest.raises(ValidationError, match="UTF-8 bytes"):
+        _sample_proposal(step_key=over_utf8_key)
     with pytest.raises(ValidationError):
         _sample_proposal(step_key="bad\x00step")
     with pytest.raises(ValidationError):

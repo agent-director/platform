@@ -5,8 +5,10 @@ from typing import Any
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from contracts.run_types import (
+    DECODING,
     MAX_COUNT,
     MAX_INPUT_DEPTH,
     MAX_OBJECT_KEY_LENGTH,
@@ -231,6 +233,8 @@ def test_object_ref_accepts_valid_keys_macs_and_sizes(
     "bad",
     [
         {"key": "", "mac": _VALID_MAC, "size": 1},
+        {"key": ".", "mac": _VALID_MAC, "size": 1},
+        {"key": "..", "mac": _VALID_MAC, "size": 1},
         {"key": "a" * (MAX_OBJECT_KEY_LENGTH + 1), "mac": _VALID_MAC, "size": 1},
         {"key": "../etc\x00", "mac": _VALID_MAC, "size": 1},
         {"key": "runs/run-1/../run-2/out-1", "mac": _VALID_MAC, "size": 1},
@@ -269,6 +273,11 @@ def test_object_ref_refuses_invalid_values_on_direct_init_and_decode(
 
 
 def test_object_ref_errors_do_not_repeat_the_rejected_input() -> None:
+    @pydantic_dataclass(frozen=True, config=DECODING)
+    class _Envelope:
+        ref: ObjectRef | None = None
+
+    envelope_adapter = TypeAdapter(_Envelope)
     cases: list[dict[str, Any]] = [
         {"key": f"../{_MARKER}\x00", "mac": _VALID_MAC, "size": 1},
         {"key": "runs/a", "mac": _MARKER, "size": 1},
@@ -281,9 +290,25 @@ def test_object_ref_errors_do_not_repeat_the_rejected_input() -> None:
         with pytest.raises(ValidationError) as decode_err:
             _OBJECT_REF_ADAPTER.validate_python(bad)
         assert _MARKER not in str(decode_err.value)
+        with pytest.raises(ValidationError) as json_err:
+            _OBJECT_REF_ADAPTER.validate_json(json.dumps(bad))
+        assert _MARKER not in str(json_err.value)
+        with pytest.raises(ValidationError) as nested_err:
+            envelope_adapter.validate_python({"ref": bad})
+        assert _MARKER not in str(nested_err.value)
+        with pytest.raises(ValidationError) as nested_json_err:
+            envelope_adapter.validate_json(json.dumps({"ref": bad}))
+        assert _MARKER not in str(nested_json_err.value)
 
     with pytest.raises(ValidationError) as extra_err:
         _OBJECT_REF_ADAPTER.validate_python(
             {"key": "runs/a", "mac": _VALID_MAC, "size": 1, "extra": _MARKER}
         )
     assert _MARKER not in str(extra_err.value)
+    with pytest.raises(ValidationError) as extra_json_err:
+        _OBJECT_REF_ADAPTER.validate_json(
+            json.dumps(
+                {"key": "runs/a", "mac": _VALID_MAC, "size": 1, "extra": _MARKER}
+            )
+        )
+    assert _MARKER not in str(extra_json_err.value)

@@ -62,11 +62,12 @@ MAX_PATH_SEGMENTS: Final[int] = 64
 MAX_PATH_SEGMENT_LENGTH: Final[int] = 256
 MAX_DISPLAY_LABEL_LENGTH: Final[int] = 256
 MAX_ACTION_KEY_LENGTH: Final[int] = 600
-"""Shared upper bound for step, idempotency, and action keys.
+"""Shared upper bound (characters and UTF-8 bytes) for step, idempotency, and action keys.
 
 Covers a 128-character run or task id plus a 5-level nested 63-character slug path
-(319 characters) and visit/turn index suffixes while staying well within PostgreSQL's
-B-tree index tuple limit.
+(319 characters) and visit/turn index suffixes while keeping every key at most 600
+UTF-8 bytes, well within PostgreSQL's 2,704-byte B-tree index tuple limit including
+composite indexes.
 """
 MAX_IDEMPOTENCY_KEY_LENGTH: Final[int] = MAX_ACTION_KEY_LENGTH
 MAX_STEP_KEY_LENGTH: Final[int] = MAX_ACTION_KEY_LENGTH
@@ -218,7 +219,11 @@ def may_opt_in_when_tainted(action_class: ActionClass | str) -> bool:
 
 
 def _validate_visible_text(
-    value: str, *, max_length: int, allow_leading_trailing_space: bool = False
+    value: str,
+    *,
+    max_length: int,
+    max_bytes: int | None = None,
+    allow_leading_trailing_space: bool = False,
 ) -> str:
     # Pre-check raw length before scanning or NFC normalization to prevent DoS
     # on huge inputs while still allowing valid NFD inputs that shrink under NFC.
@@ -229,6 +234,8 @@ def _validate_visible_text(
     normalized = unicodedata.normalize("NFC", value)
     if not normalized or len(normalized) > max_length:
         raise ValueError(f"must be between 1 and {max_length} characters")
+    if max_bytes is not None and len(normalized.encode("utf-8")) > max_bytes:
+        raise ValueError(f"must be at most {max_bytes} UTF-8 bytes")
     if not is_visible(normalized):
         raise ValueError("must not contain control or invisible characters")
     if not allow_leading_trailing_space and normalized != normalized.strip():
@@ -239,13 +246,18 @@ def _validate_visible_text(
 
 
 def _validate_optional_visible_text(
-    value: str | None, *, max_length: int, allow_leading_trailing_space: bool = False
+    value: str | None,
+    *,
+    max_length: int,
+    max_bytes: int | None = None,
+    allow_leading_trailing_space: bool = False,
 ) -> str | None:
     if value is None:
         return None
     return _validate_visible_text(
         value,
         max_length=max_length,
+        max_bytes=max_bytes,
         allow_leading_trailing_space=allow_leading_trailing_space,
     )
 
@@ -762,12 +774,20 @@ class ActionProposal(BaseModel):
     @field_validator("idempotency_key")
     @classmethod
     def _check_idempotency_key(cls, value: str) -> str:
-        return _validate_visible_text(value, max_length=MAX_IDEMPOTENCY_KEY_LENGTH)
+        return _validate_visible_text(
+            value,
+            max_length=MAX_IDEMPOTENCY_KEY_LENGTH,
+            max_bytes=MAX_IDEMPOTENCY_KEY_LENGTH,
+        )
 
     @field_validator("step_key")
     @classmethod
     def _check_step_key(cls, value: str | None) -> str | None:
-        return _validate_optional_visible_text(value, max_length=MAX_STEP_KEY_LENGTH)
+        return _validate_optional_visible_text(
+            value,
+            max_length=MAX_STEP_KEY_LENGTH,
+            max_bytes=MAX_STEP_KEY_LENGTH,
+        )
 
     @model_validator(mode="after")
     def _check_caller_agent(self) -> Self:

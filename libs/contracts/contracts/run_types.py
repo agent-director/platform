@@ -43,30 +43,31 @@ _OBJECT_MAC: Final = re.compile(r"[A-Za-z0-9._-]{1,64}:[0-9a-f]{64}")
 DECODING: Final = ConfigDict(extra="forbid", hide_input_in_errors=True)
 """How Pydantic decodes a dataclass that uses this: an unknown field is refused.
 
-Rejected input values are omitted from the text of a `ValidationError`, though
-`errors()` and `json()` can still hold them, and so can a `ValidationError` when the
-dataclass is validated inside another type that does not set `hide_input_in_errors`.
-Do not log or send raw validation errors.
+Rejected input values are omitted from the text of a `ValidationError` when the
+dataclass uses `@pydantic.dataclasses.dataclass(config=DECODING)` (or when validated
+via `TypeAdapter(..., config=DECODING)`). Standard-library `@dataclass` types that
+only set `__pydantic_config__ = DECODING` do not apply `hide_input_in_errors` on
+`TypeAdapter`, and `errors()`/`json()` can still hold rejected values. Do not log or
+send raw validation errors.
 """
 
 
-def _validate_object_key(value: object) -> str:
+def _validate_object_key(value: str) -> str:
     if (
-        not isinstance(value, str)
-        or not 1 <= len(value) <= MAX_OBJECT_KEY_LENGTH
+        not 1 <= len(value) <= MAX_OBJECT_KEY_LENGTH
         or ".." in value
         or _OBJECT_KEY.fullmatch(value) is None
-        or any(segment in ("", ".", "..") for segment in value.split("/"))
+        or any(segment in ("", ".") for segment in value.split("/"))
     ):
         raise ValueError(
             f"object key must be 1 to {MAX_OBJECT_KEY_LENGTH} safe path characters "
-            "without empty, '.' or '..' segments"
+            "with no '..' and no empty or '.' segments"
         )
     return value
 
 
-def _validate_object_mac(value: object) -> str:
-    if not isinstance(value, str) or _OBJECT_MAC.fullmatch(value) is None:
+def _validate_object_mac(value: str) -> str:
+    if _OBJECT_MAC.fullmatch(value) is None:
         raise ValueError("object mac must be <key_id>:<64 lowercase hex digits>")
     return value
 

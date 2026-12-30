@@ -435,6 +435,9 @@ def test_the_size_of_a_stored_list_is_limited() -> None:
     assert read_tool_list("[" + " " * padding + "]") == {}
     with pytest.raises(ToolListError, match="larger than 16 MiB"):
         read_tool_list("[" + " " * (padding + 1) + "]")
+    assert read_tool_list(b"[" + b" " * padding + b"]") == {}
+    with pytest.raises(ToolListError, match="larger than 16 MiB"):
+        read_tool_list(b"[" + b" " * (padding + 1) + b"]")
     # 4-byte UTF-8 characters whose character count is under MAX_LIST_BYTES
     # but whose UTF-8 byte length exceeds MAX_LIST_BYTES must also be refused.
     over_utf8 = '["' + "\U0001f600" * (MAX_LIST_BYTES // 4) + '"]'
@@ -442,6 +445,13 @@ def test_the_size_of_a_stored_list_is_limited() -> None:
     assert len(over_utf8.encode("utf-8")) > MAX_LIST_BYTES
     with pytest.raises(ToolListError, match="larger than 16 MiB"):
         read_tool_list(over_utf8)
+    # Non-ASCII str at exact MAX_LIST_BYTES vs MAX_LIST_BYTES + 1 bytes.
+    exact_non_ascii = "[" + " " * (MAX_LIST_BYTES - 4) + "\u00a0]"
+    assert len(exact_non_ascii.encode("utf-8")) == MAX_LIST_BYTES
+    with pytest.raises(ToolListError, match="not valid JSON"):
+        read_tool_list(exact_non_ascii)
+    with pytest.raises(ToolListError, match="larger than 16 MiB"):
+        read_tool_list(exact_non_ascii + " ")
     with pytest.raises(ToolListError, match="not valid JSON"):
         read_tool_list('"\ud800"')
 
@@ -1245,7 +1255,7 @@ def test_a_lock_requires_a_valid_platform_commit() -> None:
     del without_commit["platform_commit"]
     with pytest.raises(ValidationError, match="platform_commit"):
         ToolkitLock.model_validate(without_commit)
-    for bad in ("a" * 39, "A" * 40, "a" * 41, ""):
+    for bad in ("a" * 39, "A" * 40, "a" * 41, "a" * 63, "a" * 65, ""):
         with pytest.raises(ValidationError, match="platform_commit"):
             ToolkitLock.model_validate(_lock(platform_commit=bad))
 
@@ -1358,6 +1368,20 @@ def test_a_lock_limits_the_number_of_tools() -> None:
         ({"platform": "linux/arm64"}, "platform"),
         ({"integrations": []}, "integrations"),
         ({"integrations": [_locked(), _locked()]}, "same slug"),
+        (
+            {
+                "integrations": [
+                    _locked(slug="first"),
+                    _locked(
+                        slug="second",
+                        publisher=_publisher(
+                            signer_workflow="attacker/evil/.github/workflows/ci.yml"
+                        ),
+                    ),
+                ]
+            },
+            "source.repository",
+        ),
         ({"created_at": "yesterday"}, "created_at"),
         ({"created_at": "2026-12-28T10:00:00"}, "created_at"),
         ({"extra": 1}, "extra"),

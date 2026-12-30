@@ -1275,6 +1275,34 @@ _SCRUB_CASES: dict[str, tuple[str, str]] = {
         f'https://h/x?" {_PW}"',
         "https://h/x?[removed]",
     ),
+    "escaped-quote-in-double-quoted-url-query-after-space": (
+        f'"https://h/x?a=1\\" {_PW}\\"',
+        '"https://h/x?[removed]',
+    ),
+    "double-backslash-before-closing-quote-preserves-trailing-text": (
+        '"https://h/x?a=1\\\\" ok',
+        '"https://h/x?[removed]\\\\" ok',
+    ),
+    "closed-double-quoted-url-query-preserves-trailing-text": (
+        'see "https://h/x?a=1" ok',
+        'see "https://h/x?[removed]" ok',
+    ),
+    "closed-single-quoted-url-query-preserves-trailing-text": (
+        "see 'https://h/x?a=1' ok",
+        "see 'https://h/x?[removed]' ok",
+    ),
+    "paired-quotes-before-url-query-still-truncates-opening-quote": (
+        f'""https://h/x?a=1" {_PW}"',
+        '""https://h/x?[removed]',
+    ),
+    "json-paired-quotes-before-url-query-still-truncates-opening-quote": (
+        f'{{"k":"v","u":https://h/x?a=1" {_PW}"}}',
+        '{"k":"v","u":https://h/x?[removed]',
+    ),
+    "escaped-quote-in-prefix-before-url-query-still-truncates-opening-quote": (
+        f'\\"https://h/x?a=1" {_PW}"',
+        '\\"https://h/x?[removed]',
+    ),
     "aws-session-key": (f"id {_aws('AS' + 'IA')}", "id [removed]"),
     "google-key": (f"key {_google()}", "key [removed]"),
     "jwt-start-with-an-early-escaped-slash": (

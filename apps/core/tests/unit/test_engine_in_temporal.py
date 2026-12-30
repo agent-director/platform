@@ -166,7 +166,7 @@ _BAD_SETTLED: dict[str, dict[str, object]] = {
     "unknown-status": {"status": "paused"},
     "output-of-a-negative-size": {
         "status": "succeeded",
-        "output_ref": {"key": "k", "mac": "m", "size": -1},
+        "output_ref": {"key": "k", "mac": "k:" + "0" * 64, "size": -1},
     },
 }
 
