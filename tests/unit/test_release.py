@@ -7658,9 +7658,11 @@ class ScanRunner:
     def __call__(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
         return (self.registry if argv[0] == "crane" else self.gh)(argv)
 
-    def publish_main(self, names: Sequence[str], sha: str) -> None:
+    def publish_main(
+        self, names: Sequence[str], sha: str, *, per_commit: bool = False
+    ) -> None:
         for name in names:
-            digest = image_digest(name)
+            digest = image_digest(f"{name}@{sha}" if per_commit else name)
             self.registry.tags[f"{REGISTRY_PREFIX}/{name}:{sha}"] = digest
             self.registry.labels[digest] = labels_for(name, sha)
 
@@ -7876,7 +7878,106 @@ def test_scan_targets_need_origin_main(
     assert err.startswith("release: ") and runner.registry.calls == []
 
 
-def test_scan_targets_skip_a_main_image_the_registry_does_not_have(
+def test_scan_targets_fall_back_when_main_head_build_is_partial(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    earlier = head(scan_repo)
+    later = advance_main(scan_repo, "fix: build still running")
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, earlier, per_commit=True)
+    runner.publish_main(["relay", "unified-api"], later, per_commit=True)
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert code == 0
+    assert json.loads(written["matrix"]) == {
+        "target": [
+            target(name, image_digest(f"{name}@{earlier}"), "main")
+            for name in PLAN_NAMES
+        ]
+    }
+    assert (written["has_targets"], written["has_release"]) == ("true", "false")
+    assert f"skipped {later}: ateapi: not found, atecontroller: not found" in err
+    assert (
+        f"::warning::main head {later} had incomplete images; "
+        f"scanning {earlier} (1 commit behind)"
+    ) in err
+
+
+def test_scan_targets_fall_back_when_main_head_has_no_images(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    earlier = head(scan_repo)
+    later = advance_main(scan_repo, "fix: build just started")
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, earlier, per_commit=True)
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert code == 0
+    assert json.loads(written["matrix"]) == {
+        "target": [
+            target(name, image_digest(f"{name}@{earlier}"), "main")
+            for name in PLAN_NAMES
+        ]
+    }
+    assert (written["has_targets"], written["has_release"]) == ("true", "false")
+    assert f"skipped {later}:" in err
+    assert (
+        f"::warning::main head {later} had incomplete images; "
+        f"scanning {earlier} (1 commit behind)"
+    ) in err
+
+    # Without --github-output, the fallback notice is plain stderr (no workflow command).
+    code_plain, out_plain, err_plain = scan_targets(scan_repo, capsys, runner)
+    assert code_plain == 0
+    assert "::warning::" not in err_plain
+    assert (
+        f"release: main head {later} had incomplete images; "
+        f"scanning {earlier} (1 commit behind)"
+    ) in err_plain
+    assert [t["name"] for t in json.loads(out_plain)["target"]] == PLAN_NAMES
+
+
+@pytest.mark.parametrize(
+    ("expected_state", "stderr"),
+    [
+        ("not found", "Error: GET x: MANIFEST_UNKNOWN: manifest unknown\n"),
+        ("not found", "Error: GET x: NAME_UNKNOWN: repository name not known\n"),
+        ("denied", "Error: GET x: DENIED: requested access is denied\n"),
+    ],
+)
+def test_scan_targets_fall_back_when_a_new_image_has_never_been_built(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    expected_state: str,
+    stderr: str,
+) -> None:
+    earlier = head(scan_repo)
+    write(scan_repo, "images/brand-new/Dockerfile", DOCKERFILE)
+    git(scan_repo, "add", "images/brand-new/Dockerfile")
+    later = advance_main(scan_repo, "feat: adds a new image")
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, earlier, per_commit=True)
+    runner.publish_main(PLAN_NAMES, later, per_commit=True)
+    runner.registry.failures[f"{REGISTRY_PREFIX}/brand-new:{later}"] = (1, stderr)
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert code == 0
+    assert json.loads(written["matrix"]) == {
+        "target": [
+            target(name, image_digest(f"{name}@{earlier}"), "main")
+            for name in PLAN_NAMES
+        ]
+    }
+    assert f"skipped {later}: brand-new: {expected_state}" in err
+    assert (
+        f"::warning::main head {later} had incomplete images; "
+        f"scanning {earlier} (1 commit behind)"
+    ) in err
+
+
+def test_scan_targets_fail_when_main_head_is_partial_and_no_earlier_commit_is_complete(
     scan_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -7885,28 +7986,65 @@ def test_scan_targets_skip_a_main_image_the_registry_does_not_have(
     runner = ScanRunner()
     runner.publish_main([n for n in PLAN_NAMES if n != "relay"], sha)
     code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
-    assert code == 0
-    assert [t["name"] for t in json.loads(written["matrix"])["target"]] == [
-        "ateapi",
-        "atecontroller",
-        "unified-api",
-    ]
-    assert err.count("\n") == 1 and "relay" in err and "skipped" in err
+    assert (code, written) == (1, {})
+    assert "no commit of main has a complete set of images" in err
+    assert "relay: not found" in err
 
 
-def test_scan_targets_without_any_image_report_no_targets(
+def test_scan_targets_fail_when_no_main_commit_has_images(
     scan_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, ScanRunner())
+    assert (code, written) == (1, {})
+    assert "no commit of main has a complete set of images" in err
+
+
+def test_scan_targets_stop_walking_before_images_existed(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """History before images/*/Dockerfile existed stops fallback with ReleaseError."""
+    write(repo, "images/relay/Dockerfile", DOCKERFILE)
+    git(repo, "add", "images/relay/Dockerfile")
+    with_image = advance_main(repo, "feat: adds first image")
+    code, written, err = scan_outputs(repo, monkeypatch, capsys, ScanRunner())
+    assert (code, written) == (1, {})
+    assert err.startswith("release: no commit of main has a complete set of images")
+    assert f"{with_image[:12]}: relay: not found" in err
+    assert "no Dockerfiles found" not in err
+
+
+def test_scan_targets_with_a_release_fall_back_on_main_and_keep_release_targets(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    released = head(scan_repo)
+    git(scan_repo, "tag", "v0.0.1")
+    later = advance_main(scan_repo, "fix: partial build")
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, released, per_commit=True)
+    runner.publish_main(["relay"], later, per_commit=True)
+    runner.publish_release(PLAN_NAMES, "0.0.1", released)
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
     assert code == 0
-    assert json.loads(written["matrix"]) == {"target": []}
-    assert (written["has_targets"], written["has_release"]) == ("false", "false")
-    assert err.count("skipped") == len(PLAN_NAMES)
+    assert (written["has_targets"], written["has_release"]) == ("true", "true")
+    assert written["version"] == "0.0.1"
+    assert json.loads(written["release_names"]) == PLAN_NAMES
+    assert json.loads(written["matrix"])["target"] == [
+        *[target(n, image_digest(f"{n}@{released}"), "main") for n in PLAN_NAMES],
+        *[target(n, release_digest(n, "0.0.1"), "release") for n in PLAN_NAMES],
+    ]
+    assert (
+        f"::warning::main head {later} had incomplete images; "
+        f"scanning {released} (1 commit behind)"
+    ) in err
 
 
-def test_scan_targets_with_a_release_have_targets_when_main_has_no_images(
+def test_scan_targets_with_a_release_fail_when_no_main_commit_is_complete(
     scan_repo: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -7916,17 +8054,84 @@ def test_scan_targets_with_a_release_have_targets_when_main_has_no_images(
     advance_main(scan_repo, "fix: unbuilt")
     runner = ScanRunner()
     runner.publish_release(PLAN_NAMES, "0.0.1", released)
-    code, written, _ = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert (code, written) == (1, {})
+    assert "no commit of main has a complete set of images" in err
+
+
+def test_scan_targets_give_up_after_20_earlier_commits(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    published = head(scan_repo)
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, published, per_commit=True)
+    for number in range(20):
+        advance_main(scan_repo, f"fix: change {number}")
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
     assert code == 0
-    assert (written["has_targets"], written["has_release"]) == ("true", "true")
-    assert {t["scope"] for t in json.loads(written["matrix"])["target"]} == {"release"}
+    assert f"scanning {published} (20 commits behind)" in err
+    assert json.loads(written["matrix"])["target"] == [
+        target(n, image_digest(f"{n}@{published}"), "main") for n in PLAN_NAMES
+    ]
+
+    advance_main(scan_repo, "fix: one more")
+    (scan_repo / "github-output").unlink()
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert (code, written) == (1, {})
+    assert "no commit of main has a complete set of images" in err
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "Error: GET https://ghcr.io/v2/x: UNAUTHORIZED: authentication required\n",
+        "Error: GET https://ghcr.io/v2/x: unexpected status code 503\n",
+        "dial tcp: lookup ghcr.io: no such host\n",
+        "Error: GET https://ghcr.io/v2/x: TOOMANYREQUESTS: rate limited\n",
+        "HEAD request failed: HEAD x: DENIED: denied\nError: GET x: connection reset\n",
+        "",
+    ],
+)
+def test_scan_targets_stop_at_once_on_registry_error_even_with_an_older_commit(
+    scan_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stderr: str,
+) -> None:
+    earlier = head(scan_repo)
+    later = advance_main(scan_repo, "fix: head")
+    runner = ScanRunner()
+    runner.publish_main(PLAN_NAMES, earlier, per_commit=True)
+    first = f"{REGISTRY_PREFIX}/{PLAN_NAMES[0]}:{later}"
+    runner.registry.failures[first] = (1, stderr)
+    code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
+    assert (code, written) == (1, {})
+    assert err.startswith("release: ") and err.count("\n") == 1
+    assert runner.digest_lookups() == [first]
+
+
+def test_scan_targets_refuse_a_shallow_clone(
+    scan_repo: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    git(scan_repo, "tag", "v0.0.1")
+    clone = tmp_path_factory.mktemp("shallow") / "clone"
+    git(scan_repo, "clone", "-q", "--depth=1", f"file://{scan_repo}", str(clone))
+    runner = ScanRunner()
+    code, written, err = scan_outputs(clone, monkeypatch, capsys, runner)
+    assert (code, written) == (1, {})
+    assert "shallow" in err
+    assert runner.registry.calls == [] and runner.gh.calls == []
 
 
 @pytest.mark.parametrize(
     "stderr",
     [
         "Error: GET x: UNAUTHORIZED: authentication required\n",
-        "Error: GET x: DENIED: denied\n",
         "dial tcp: lookup ghcr.io: no such host\n",
         "",
     ],
@@ -7944,6 +8149,7 @@ def test_scan_targets_fail_on_any_registry_error_but_a_missing_manifest(
     code, written, err = scan_outputs(scan_repo, monkeypatch, capsys, runner)
     assert (code, written) == (1, {})
     assert err.startswith("release: ") and err.count("\n") == 1
+    assert "no commit of main has a complete set of images" not in err
 
 
 @pytest.mark.parametrize("digest", ["sha256:abc", image_digest("relay") + "\nx", ""])
