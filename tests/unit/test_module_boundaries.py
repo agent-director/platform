@@ -28,6 +28,7 @@ CONTROL_PLANE_MODULES = {
     "director",
     "git_remote",
     "repo_scan",
+    "run_state",
     "temporal_access",
 }
 SANDBOX_MODULES = {"sandbox_exec"}
@@ -129,6 +130,17 @@ def test_temporal_access_imports_no_other_control_plane_package() -> None:
         )
 
 
+def test_run_state_imports_no_other_control_plane_or_db_package() -> None:
+    files = _python_files_under("apps/core/run_state")
+    assert files, "Expected Python files in apps/core/run_state"
+    forbidden = (CONTROL_PLANE_MODULES - {"run_state"}) | DB_MODULES | SANDBOX_MODULES
+    for py_file in files:
+        overlap = _imported_top_level_modules(py_file) & forbidden
+        assert not overlap, (
+            f"{py_file.relative_to(REPO_ROOT)} imports forbidden {overlap}"
+        )
+
+
 def test_core_and_scripts_never_import_sandbox_exec() -> None:
     core_files = _python_files_under("apps/core")
     script_files = _python_files_under("tools/scripts")
@@ -180,11 +192,13 @@ def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "director"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "git_remote"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "repo_scan"),
+        ("apps/sandbox-exec/sandbox_exec/daemon.py", "run_state"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "temporal_access"),
         ("apps/core/unified_api/main.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "unified_api"),
         ("libs/contracts/contracts/schemas.py", "git_remote"),
         ("libs/contracts/contracts/schemas.py", "repo_scan"),
+        ("libs/contracts/contracts/schemas.py", "run_state"),
         ("libs/contracts/contracts/schemas.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "agent_director_db"),
         ("apps/sandbox-exec/sandbox_exec/daemon.py", "agent_director_db"),
@@ -192,6 +206,7 @@ def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None
         ("libs/db/agent_director_db/engine.py", "orchestrator"),
         ("libs/db/agent_director_db/engine.py", "git_remote"),
         ("libs/db/agent_director_db/engine.py", "repo_scan"),
+        ("libs/db/agent_director_db/engine.py", "run_state"),
         ("libs/db/agent_director_db/engine.py", "temporal_access"),
         ("libs/contracts/contracts/schemas.py", "temporal_access"),
     ):
@@ -242,6 +257,7 @@ def test_workspace_packages_only_import_declared_dependencies() -> None:
                 "apps/core/director",
                 "apps/core/git_remote",
                 "apps/core/repo_scan",
+                "apps/core/run_state",
                 "apps/core/unified_api",
                 "apps/core/orchestrator",
                 "apps/core/temporal_access",
