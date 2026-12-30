@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address
 from pathlib import Path
-from typing import Any, Self, override
+from typing import Any, Self, cast, override
 
 import pytest
 from cryptography import x509
@@ -929,58 +929,23 @@ def test_token_file_is_reread_on_every_try(tmp_path: Path, test_ca: _TestCA) -> 
 
 
 @pytest.mark.parametrize(
-    ("mode", "request_timeout", "max_elapsed"),
+    ("mode", "request_timeout"),
     [
-        ("hang_headers", 0.3, 10.0),
-        ("slow_drip", 0.35, 10.0),
-        ("delay_then_stall", 1.5, 10.0),
+        ("hang_headers", 0.3),
+        ("slow_drip", 0.35),
+        ("delay_then_stall", 0.8),
     ],
 )
 def test_request_timeout_enforced_across_hang_drip_and_stall(
     tmp_path: Path,
     test_ca: _TestCA,
     caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
     mode: str,
     request_timeout: float,
-    max_elapsed: float,
 ) -> None:
     """Proves total request_timeout is enforced on header hang, slow drip, and mid-body stall."""
     assert REQUEST_TIMEOUT_SECONDS == 12.0
     release = threading.Event()
-    jwks_read_timeouts: list[float | None] = []
-    jwks_read_saw_sock = False
-
-    if mode == "delay_then_stall":
-        real_read_body = token_guard_mod._read_response_body
-
-        class _TimeoutSpy:
-            def __init__(self, inner: socket.socket) -> None:
-                self._inner = inner
-
-            def settimeout(self, value: float | None) -> None:
-                jwks_read_timeouts.append(value)
-                self._inner.settimeout(value)
-
-            def __getattr__(self, name: str) -> Any:
-                return getattr(self._inner, name)
-
-        def _spied_read_body(
-            resp: http.client.HTTPResponse,
-            sock: socket.socket | None,
-            deadline: float,
-            max_bytes: int,
-        ) -> bytes:
-            nonlocal jwks_read_saw_sock
-            # Only spy on the JWKS GET response (the token review POST finishes first).
-            if len(api.requests) >= 2:
-                jwks_read_saw_sock = sock is not None
-                wrapped: Any = _TimeoutSpy(sock) if sock is not None else None
-                return real_read_body(resp, wrapped, deadline, max_bytes)
-            return real_read_body(resp, sock, deadline, max_bytes)
-
-        monkeypatch.setattr(token_guard_mod, "_read_response_body", _spied_read_body)
-
     with _FakeAPIServer(test_ca, tmp_path) as api:
         try:
             if mode == "hang_headers":
@@ -993,9 +958,6 @@ def test_request_timeout_enforced_across_hang_drip_and_stall(
                     drip_delay=0.08,
                 )
             else:
-                # Consume 0.5s before the first byte, then stall 15s; each read1()
-                # must tighten sock.settimeout(remaining) rather than keeping the
-                # initial request_timeout.
                 api.jwks_response = _StubResponse(
                     200,
                     b"{" + b" " * 50,
@@ -1012,18 +974,63 @@ def test_request_timeout_enforced_across_hang_drip_and_stall(
                 guard.run_once()
             elapsed = time.monotonic() - t0
 
-            assert elapsed < max_elapsed
+            assert elapsed < 10.0
             assert not guard.is_started
             assert not cfg.keys_file.exists()
             assert "request timed out" in caplog.text
-            if mode == "delay_then_stall":
-                assert jwks_read_saw_sock
-                assert len(jwks_read_timeouts) >= 2
-                last_timeout = jwks_read_timeouts[-1]
-                assert last_timeout is not None
-                assert last_timeout < request_timeout - 0.4
         finally:
             release.set()
+
+
+def test_read_response_body_tightens_socket_timeout_per_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proves _read_response_body updates sock.settimeout(remaining) on every read."""
+    now = [100.0]
+    monkeypatch.setattr(token_guard_mod.time, "monotonic", lambda: now[0])
+
+    timeouts: list[float | None] = []
+
+    class _FakeSock:
+        def fileno(self) -> int:
+            return 42
+
+        def settimeout(self, value: float | None) -> None:
+            timeouts.append(value)
+
+    class _FakeResp:
+        length: int | None = None
+
+        def __init__(self, steps: list[tuple[float, bytes]]) -> None:
+            self._steps = iter(steps)
+
+        def isclosed(self) -> bool:
+            return False
+
+        def read1(self, _size: int) -> bytes:
+            advance, chunk = next(self._steps, (0.0, b""))
+            now[0] += advance
+            return chunk
+
+    body = token_guard_mod._read_response_body(
+        cast("Any", _FakeResp([(0.5, b"{"), (0.6, b"}")])),
+        cast("Any", _FakeSock()),
+        deadline=102.0,
+        max_bytes=1024,
+    )
+    assert body == b"{}"
+    assert timeouts == [pytest.approx(2.0), pytest.approx(1.5), pytest.approx(0.9)]
+
+    timeouts.clear()
+    now[0] = 200.0
+    with pytest.raises(TimeoutError, match="request timed out"):
+        token_guard_mod._read_response_body(
+            cast("Any", _FakeResp([(2.5, b"{")])),
+            cast("Any", _FakeSock()),
+            deadline=202.0,
+            max_bytes=1024,
+        )
+    assert timeouts == [pytest.approx(2.0)]
 
 
 @pytest.mark.parametrize(

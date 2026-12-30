@@ -1683,7 +1683,12 @@ def test_integration_run_owned_does_not_rely_on_racy_ps_probe(
 
 @pytest.mark.parametrize(
     "mode",
-    ["no-handshake", "wrong-pgid", "self-isolated-wrong-pgid"],
+    [
+        "no-handshake",
+        "wrong-pgid",
+        "self-isolated-wrong-pgid",
+        "self-isolated-wrong-pgid-ps-fails",
+    ],
 )
 def test_integration_run_owned_refuses_to_signal_unisolated_group(
     harness: ScriptHarness,
@@ -1703,6 +1708,10 @@ def test_integration_run_owned_refuses_to_signal_unisolated_group(
             "exec sleep 900\n"
         )
     else:
+        if mode == "self-isolated-wrong-pgid-ps-fails":
+            fake_ps = harness.root / "bin" / "ps"
+            fake_ps.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake_ps.chmod(0o755)
         tracked_files = [child_pid_file, grandchild_pid_file]
         perl_body = (
             "exec /usr/bin/perl -e '\n"
