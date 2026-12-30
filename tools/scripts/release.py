@@ -9,6 +9,7 @@ import argparse
 import base64
 import fnmatch
 import functools
+import hashlib
 import importlib.util
 import json
 import os
@@ -20,7 +21,7 @@ import sys
 import tempfile
 import tomllib
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -89,7 +90,7 @@ PNPM_PACKAGE = re.compile(r"\s*- (\S.*?)\s*")
 CONVENTIONAL_SUBJECT = re.compile(
     r"(?P<type>[a-z]+)(?:\((?P<scope>[^()]*)\))?(?P<breaking>!)?: "
 )
-BREAKING_FOOTER = re.compile(r"^BREAKING[ -]CHANGE: ", re.MULTILINE)
+BREAKING_FOOTER = re.compile(r"BREAKING[ -]CHANGE:(?=\s|$)")
 CI_SKIP_DIRECTIVE = re.compile(
     r"\[(skip ci|ci skip|no ci|skip actions|actions skip)\]", re.IGNORECASE
 )
@@ -149,6 +150,14 @@ def git(root: Path, *args: str) -> str:
     return git_bytes(root, *args).decode("utf-8")
 
 
+def require_full_history(root: Path) -> None:
+    """A shallow clone lacks release tags and commits, which would read as no release."""
+    if git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
+        raise ReleaseError(
+            "this is a shallow clone; fetch the full history and the v* tags first"
+        )
+
+
 def parse_version(text: str) -> tuple[int, int, int]:
     match = SEMVER.fullmatch(text)
     if match is None:
@@ -190,6 +199,10 @@ class Source(ABC):
     @abstractmethod
     def mode(self, path: str) -> str | None:
         """The git mode of ``path`` (``100644``, ``100755``, ``120000``...), None if absent."""
+
+    @abstractmethod
+    def files(self, directory: str) -> dict[str, tuple[str, str]]:
+        """Git mode and blob ID of every path below ``directory``; links are not followed."""
 
     def read_text(self, path: str) -> str:
         # Decoding bytes keeps CRLF intact; Path.read_text would translate it.
@@ -238,6 +251,38 @@ class WorkingTree(Source):
             return "100755" if status & stat.S_IXUSR else "100644"
         return f"{stat.S_IFMT(status):o}"
 
+    def files(self, directory: str) -> dict[str, tuple[str, str]]:
+        # Git lists what a commit could hold, so an ignored file such as .DS_Store is
+        # left out. A tracked file that was deleted is still listed and has no mode.
+        listing = git(
+            self.root,
+            "--literal-pathspecs",
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            directory,
+        )
+        modes = {path: self.mode(path) for path in listing.split("\0") if path}
+        return {
+            path: (mode, self._blob_id(path, mode))
+            for path, mode in sorted(modes.items())
+            if mode is not None
+        }
+
+    def _blob_id(self, path: str, mode: str) -> str:
+        file = self.root / path
+        if mode == "120000":
+            data = os.fsencode(os.readlink(file))
+        elif mode in FILE_MODES:
+            data = file.read_bytes()
+        else:
+            return ""
+        header = f"blob {len(data)}\0".encode()
+        return hashlib.sha1(header + data, usedforsecurity=False).hexdigest()
+
 
 @functools.lru_cache(maxsize=2048)
 def commit_blob(root: Path, sha: str, path: str) -> bytes:
@@ -252,20 +297,20 @@ class GitCommit(Source):
             raise ValueError(f"invalid revision {sha!r}")
         self.root = root
         self.sha = sha
-        self._modes: dict[str, str] | None = None
+        self._files: dict[str, tuple[str, str]] | None = None
 
-    def _tree(self) -> dict[str, str]:
-        """Map every path of the commit to its mode, read once."""
-        if self._modes is None:
-            listing = git_bytes(self.root, "ls-tree", "-r", "-z", self.sha)
-            modes: dict[str, str] = {}
-            for entry in listing.decode("utf-8").split("\0"):
+    def _tree(self) -> dict[str, tuple[str, str]]:
+        """Map every path of the commit to its mode and blob ID, read once."""
+        if self._files is None:
+            listing = git(self.root, "ls-tree", "-r", "-z", self.sha)
+            files: dict[str, tuple[str, str]] = {}
+            for entry in filter(None, listing.split("\0")):
                 # `<mode> <type> <object>\t<path>`
-                fields, tab, path = entry.partition("\t")
-                if tab:
-                    modes[path] = fields.split(" ", 1)[0]
-            self._modes = modes
-        return self._modes
+                fields, _, path = entry.partition("\t")
+                mode, _, blob = fields.split(" ")
+                files[path] = (mode, blob)
+            self._files = files
+        return self._files
 
     def read_bytes(self, path: str) -> bytes:
         if path not in self._tree():
@@ -282,7 +327,15 @@ class GitCommit(Source):
         return path in self._tree()
 
     def mode(self, path: str) -> str | None:
-        return self._tree().get(path)
+        found = self._tree().get(path)
+        return found[0] if found else None
+
+    def files(self, directory: str) -> dict[str, tuple[str, str]]:
+        return {
+            path: file
+            for path, file in self._tree().items()
+            if path == directory or path.startswith(f"{directory}/")
+        }
 
 
 @dataclass(frozen=True, order=True)
@@ -511,10 +564,16 @@ def write_atomic(path: Path, data: bytes) -> None:
     os.replace(temporary, path)
 
 
-def version_tags(root: Path) -> list[tuple[tuple[int, int, int], str]]:
-    """Strict ``vX.Y.Z`` tags, oldest first; every other tag is ignored."""
+def version_tags(
+    root: Path, merged: str | None = None
+) -> list[tuple[tuple[int, int, int], str]]:
+    """Strict ``vX.Y.Z`` tags, oldest first; every other tag is ignored.
+
+    With ``merged``, only the tags that this commit contains.
+    """
+    only = ("--merged", merged) if merged else ()
     tags: list[tuple[tuple[int, int, int], str]] = []
-    for tag in git(root, "tag", "--list", "v*").split("\n"):
+    for tag in git(root, "tag", "--list", "v*", *only).split("\n"):
         if tag.startswith("v") and SEMVER.fullmatch(tag[1:]):
             tags.append((parse_version(tag[1:]), tag))
     return sorted(tags)
@@ -563,9 +622,144 @@ def changes(root: Path, previous_tag: str | None, ref: str) -> list[Commit]:
     return [Commit(*fields[index : index + 3]) for index in range(0, len(fields), 3)]
 
 
+# What may stand before a block: indentation and the markers of list items.
+BLOCK_INDENT = r"\s*(?:(?:[-*+]|[0-9]+[.)])\s+)*"
+# The opening line of a code block. A backtick after the opening ones makes the line
+# inline code.
+FENCE = re.compile(rf"{BLOCK_INDENT}(`{{3,}}(?=[^`]*$)|~{{3,}})")
+DETAILS_START = re.compile(rf"{BLOCK_INDENT}<details\b", re.IGNORECASE)
+# The usual opening line, as opposed to prose about the tag.
+DETAILS_BLOCK = re.compile(
+    rf"{BLOCK_INDENT}<details[^>]*>\s*(?:<summary\b.*)?", re.IGNORECASE
+)
+DETAILS_END = re.compile(r"</details\s*>", re.IGNORECASE)
+DETAILS_NEXT = re.compile(r"\s*<details\b", re.IGNORECASE)
+TRAILER = re.compile(r"[A-Za-z][A-Za-z-]*(?:: | #)")
+# A Markdown heading or a horizontal rule, which ends a paragraph without a blank line.
+PARAGRAPH_BREAK = re.compile(
+    r" {0,3}(?:#{1,6}(?:\s.*)?|(?:-\s*){3,}|(?:[*]\s*){3,}|(?:_\s*){3,})"
+)
+
+
+def _strip_inline_code(line: str) -> str:
+    """Remove single-line Markdown inline code spans so tags inside them are ignored."""
+    if "`" not in line:
+        return line
+    runs = [(match.start(), match.end()) for match in re.finditer(r"`+", line)]
+    by_width: dict[int, list[int]] = {}
+    for idx in range(len(runs) - 1, -1, -1):
+        start, end = runs[idx]
+        by_width.setdefault(end - start, []).append(idx)
+    out: list[str] = []
+    pos = idx = 0
+    while idx < len(runs):
+        start, end = runs[idx]
+        group = by_width[end - start]
+        while group and group[-1] <= idx:
+            group.pop()
+        if not group:
+            idx += 1
+            continue
+        close = group.pop()
+        out.append(line[pos:start])
+        # Emit a non-whitespace placeholder so a leading code span cannot shift a
+        # following `<details>` tag to column 0.
+        out.append("x")
+        pos = runs[close][1]
+        idx = close + 1
+    out.append(line[pos:])
+    return "".join(out)
+
+
+def code_blocks(lines: Sequence[str]) -> dict[int, int]:
+    """First and last line of every closed code block that can open at that line."""
+    blocks: dict[int, int] = {}
+    # The nearest later line that closes a fence of this character and length.
+    closing: dict[tuple[str, int], int] = {}
+    for index in range(len(lines) - 1, -1, -1):
+        if opened := FENCE.match(lines[index]):
+            end = closing.get((opened[1][0], len(opened[1])))
+            if end is not None:
+                blocks[index] = end
+        text = lines[index].strip()
+        if text and text[0] in "`~" and not text.strip(text[0]):
+            closing |= {(text[0], length): index for length in range(3, len(text) + 1)}
+    return blocks
+
+
+def quoted_blocks(lines: Sequence[str]) -> dict[int, int]:
+    """First and last line of every code and ``<details>`` block.
+
+    A code block that never closes is text. A ``<details>`` block runs to the end then,
+    because a bot cuts a long description inside of one. Every line is read a fixed number
+    of times, so that a description cannot keep the check busy.
+    """
+    blocks = code_blocks(lines)
+    opened: list[tuple[int, str]] = []
+    index = 0
+    while index < len(lines):
+        # The tags in a code block inside of a <details> block are text.
+        if index in blocks:
+            index = blocks[index] + 1
+            continue
+        plain = _strip_inline_code(lines[index])
+        if DETAILS_START.match(plain):
+            opened.append((index, plain))
+        for match in DETAILS_END.finditer(plain):
+            if opened:
+                start, _ = opened.pop()
+                blocks[start] = max(blocks.get(start, -1), index)
+                if DETAILS_NEXT.match(plain, match.end()):
+                    opened.append((index, plain[match.end() :]))
+        index += 1
+    for start, text in opened:
+        if DETAILS_BLOCK.fullmatch(text):
+            blocks[start] = len(lines) - 1
+    merged: dict[int, int] = {}
+    cur_start = cur_end = -1
+    for start, end in sorted(blocks.items()):
+        if start <= cur_end:
+            cur_end = max(cur_end, end)
+            merged[cur_start] = cur_end
+        else:
+            cur_start, cur_end = start, end
+            merged[cur_start] = cur_end
+    return merged
+
+
+def has_breaking_footer(body: str) -> bool:
+    """Whether a commit body or pull request description declares a breaking change.
+
+    A footer starts a paragraph or stands in one that starts with another footer. The same
+    words in the middle of other text are prose, and can reach the start of a line only
+    because GitHub wraps a description when it makes the squash commit. A dependency bot
+    copies upstream changelogs into ``<details>``, so a footer there, or in a code block,
+    is a quote.
+    """
+    lines = body.splitlines()
+    blocks = quoted_blocks(lines)
+    index = 0
+    fresh, footers = True, False
+    while index < len(lines):
+        if index in blocks:
+            index = blocks[index] + 1
+            fresh, footers = True, False
+            continue
+        line = lines[index]
+        if (fresh or footers) and BREAKING_FOOTER.match(line):
+            return True
+        if not line.strip() or PARAGRAPH_BREAK.fullmatch(line):
+            fresh, footers = True, False
+        else:
+            footers = footers or (fresh and TRAILER.match(line) is not None)
+            fresh = False
+        index += 1
+    return False
+
+
 def commit_bump(commit: Commit) -> Bump | None:
     subject = CONVENTIONAL_SUBJECT.match(commit.subject)
-    if BREAKING_FOOTER.search(commit.body) or (subject and subject["breaking"]):
+    if has_breaking_footer(commit.body) or (subject and subject["breaking"]):
         return "major"
     if subject is None:
         return None
@@ -958,6 +1152,31 @@ def substrate_version(source: Source) -> str:
     return found[0]
 
 
+def _image_from_labels(
+    source: GitCommit,
+    definition: Mapping[str, Any],
+    digest: str,
+    labels: Mapping[str, str],
+) -> Image:
+    name = definition["name"]
+    status = labels.get(STATUS_LABEL)
+    if status is not None and status != "placeholder":
+        raise ReleaseError(f"{name}: unknown status label {one_line(repr(status))}")
+    upstream: str | None = None
+    if definition["path"] == SUBSTRATE_DOCKERFILE:
+        declared = substrate_version(source)
+        label = labels.get(UPSTREAM_LABEL)
+        if label != declared:
+            raise ReleaseError(
+                f"{name}: upstream-version label is {one_line(repr(label))}, "
+                f"the Dockerfile declares {declared}"
+            )
+        upstream = declared.removeprefix("v")
+        if UPSTREAM_VERSION.fullmatch(upstream) is None:
+            raise ReleaseError(f"{name}: invalid upstream version {upstream!r}")
+    return Image(name, digest, status is not None, upstream)
+
+
 def image_plan(
     root: Path, sha: str, runner: Runner, tag: str | None = None
 ) -> list[Image]:
@@ -979,22 +1198,7 @@ def image_plan(
                 f"{name}: revision label is {one_line(repr(labels.get(REVISION_LABEL)))}, "
                 f"expected {sha}"
             )
-        status = labels.get(STATUS_LABEL)
-        if status is not None and status != "placeholder":
-            raise ReleaseError(f"{name}: unknown status label {one_line(repr(status))}")
-        upstream: str | None = None
-        if definition["path"] == SUBSTRATE_DOCKERFILE:
-            declared = substrate_version(source)
-            label = labels.get(UPSTREAM_LABEL)
-            if label != declared:
-                raise ReleaseError(
-                    f"{name}: upstream-version label is {one_line(repr(label))}, "
-                    f"the Dockerfile declares {declared}"
-                )
-            upstream = declared.removeprefix("v")
-            if UPSTREAM_VERSION.fullmatch(upstream) is None:
-                raise ReleaseError(f"{name}: invalid upstream version {upstream!r}")
-        plan.append(Image(name, digest, status is not None, upstream))
+        plan.append(_image_from_labels(source, definition, digest, labels))
     return plan
 
 
@@ -1347,6 +1551,140 @@ def verify_attestations(
     return [verify_image_evidence(image, sha, chain, runner) for image in images]
 
 
+# --- Upgrade base -----------------------------------------------------------
+
+# How many earlier commits may stand in for a base whose images are not all published.
+MAX_BASE_STEPS = 20
+# A change to one of these is tested from the last release instead of from main.
+RELEASE_BASE_PATHS = ("charts", "libs/db/agent_director_db")
+CRANE_ERROR = re.compile(r"^Error: .*$", re.MULTILINE)
+CRANE_NOT_FOUND = re.compile(r": (MANIFEST_UNKNOWN|NAME_UNKNOWN)\b")
+CRANE_DENIED = re.compile(r": (DENIED|UNAUTHORIZED)\b")
+
+ImageState = Literal["found", "not found", "denied", "wrong revision"]
+
+
+@dataclass(frozen=True)
+class UpgradeBase:
+    commit: str
+    version: str | None  # None for a commit of main that is not a release.
+    images: list[Image]
+    skipped: list[dict[str, Any]]
+
+
+def _inspect_image(
+    runner: Runner, name: str, tag: str, sha: str
+) -> tuple[ImageState, str | None, dict[str, str] | None]:
+    """Read ``name:<tag>`` from the registry and check its revision label against ``sha``.
+
+    Only the registry's own "not found" and "denied" codes are states. Any other failure,
+    such as a timeout, a rate limit or a server error, raises, because it says nothing
+    about the image. A private package and one that does not exist yet are both denied.
+    crane retries a failed HEAD as a GET and reports both; its last ``Error:`` line is
+    the answer that counts.
+    """
+    result = runner(["crane", "digest", f"{REGISTRY}/{name}:{tag}"])
+    if result.returncode != 0:
+        errors = CRANE_ERROR.findall(result.stderr)
+        answer = errors[-1] if errors else ""
+        if CRANE_NOT_FOUND.search(answer):
+            return "not found", None, None
+        if CRANE_DENIED.search(answer):
+            return "denied", None, None
+        raise ReleaseError(f"{name}:{tag}: {one_line(result.stderr.strip())}")
+    digest = result.stdout.removesuffix("\n")
+    if DIGEST.fullmatch(digest) is None:
+        raise ReleaseError(f"{name}:{tag}: malformed digest {one_line(digest[:100])}")
+    labels = image_labels(runner, name, digest)
+    if labels.get(REVISION_LABEL) != sha:
+        return "wrong revision", None, None
+    return "found", digest, labels
+
+
+def _resolve_upgrade_images(
+    root: Path, sha: str, runner: Runner, tag: str | None = None
+) -> tuple[list[Image], dict[str, ImageState]]:
+    """Fetch every image of ``sha`` once, returning either its plan or unusable states."""
+    source = GitCommit(root, sha)
+    fetched: list[tuple[Mapping[str, Any], str, dict[str, str]]] = []
+    unusable: dict[str, ImageState] = {}
+    for definition in images_at(source):
+        name = definition["name"]
+        state, digest, labels = _inspect_image(runner, name, tag or sha, sha)
+        if state != "found" or digest is None or labels is None:
+            unusable[name] = state
+        else:
+            fetched.append((definition, digest, labels))
+    if unusable:
+        return [], unusable
+    return [
+        _image_from_labels(source, definition, digest, labels)
+        for definition, digest, labels in fetched
+    ], {}
+
+
+def describe_unusable(images: dict[str, ImageState]) -> str:
+    return ", ".join(
+        f"{name}: {state}"
+        + (" (make this package public)" if state == "denied" else "")
+        for name, state in images.items()
+    )
+
+
+def upgrade_base(root: Path, base: str, head: str, runner: Runner) -> UpgradeBase:
+    """The published version that an upgrade to ``head`` starts from.
+
+    That is the newest release when the change touches the schema or the charts, and
+    otherwise ``base`` or the nearest earlier first-parent commit whose images are all
+    published. The images are those that the chosen commit defines.
+    """
+    require_full_history(root)
+    if commit_of(root, base) not in git(root, "rev-list", head, "--").split():
+        raise ReleaseError(
+            f"{base} is not in the history of {head}, so an upgrade from it could be a "
+            "downgrade; rebase the change first"
+        )
+    # A rename out of these paths changes them too, hence --no-renames.
+    changed = git(
+        root,
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=none",
+        base,
+        head,
+        "--",
+        *RELEASE_BASE_PATHS,
+    )
+    # A release that the base does not contain is newer than the change, so starting there
+    # would test a downgrade.
+    releases = version_tags(root, merged=base) if changed else []
+    if releases:
+        tag = releases[-1][1]
+        version, commit = tag.removeprefix("v"), commit_of(root, f"refs/tags/{tag}")
+        plan, unusable = _resolve_upgrade_images(root, commit, runner, tag=version)
+        if unusable:
+            raise ReleaseError(
+                f"the images of v{version} are not usable: {describe_unusable(unusable)}"
+            )
+        return UpgradeBase(commit, version, plan, [])
+    skipped: list[dict[str, Any]] = []
+    for sha in first_parent(root, base)[: MAX_BASE_STEPS + 1]:
+        plan, unusable = _resolve_upgrade_images(root, sha, runner)
+        if not unusable:
+            return UpgradeBase(sha, None, plan, skipped)
+        print(f"skipped {sha}: {describe_unusable(unusable)}")
+        skipped.append({"commit": sha, "images": unusable})
+    raise ReleaseError(
+        f"no commit has a complete set of images, from {base} back to "
+        f"{skipped[-1]['commit']}: "
+        + "; ".join(
+            f"{item['commit'][:12]}: {describe_unusable(item['images'])}"
+            for item in skipped
+        )
+    )
+
+
 # --- Promote -----------------------------------------------------------------
 
 
@@ -1567,8 +1905,7 @@ def require_version_bump_only(
 
 def resolve_release_commit(root: Path, version: str, ref: str) -> str:
     """The first-parent commit of ``ref`` that bumped every version file to ``version``."""
-    if git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
-        raise ReleaseError("this is a shallow clone; fetch the full history first")
+    require_full_history(root)
     paths = sorted({field.path for field in version_files(GitCommit(root, ref))})
     listing = git(
         root,
@@ -2076,7 +2413,9 @@ def render_notes(
     exercised: dict[str, bool],
     previous: str | None,
     commits: Sequence[Commit],
+    upgrade_steps: str = "",
 ) -> str:
+    """The Markdown of a GitHub Release; ``upgrade_steps`` is a rendered section or empty."""
     tag = f"v{version}"
     rows = [
         "| image | digest | tags | integration |",
@@ -2094,6 +2433,7 @@ def render_notes(
     blocks = [
         f"# {tag}",
         f"Commit: {md_code(commit)}",
+        *([upgrade_steps] if upgrade_steps else []),
         "## Images\n\n" + "\n".join(rows),
     ]
     skipped = [
@@ -2697,6 +3037,29 @@ def command_images(args: argparse.Namespace, root: Path, runner: Runner) -> int:
     return 0
 
 
+def command_upgrade_base(args: argparse.Namespace, root: Path, runner: Runner) -> int:
+    found = upgrade_base(root, args.base, args.head, runner)
+    kind = "main" if found.version is None else "release"
+    out = cast(Path, args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "digests.tsv").write_text(
+        "".join(f"{image.name}\t{image.digest}\n" for image in found.images),
+        encoding="utf-8",
+    )
+    record = {
+        "commit": found.commit,
+        "kind": kind,
+        "version": found.version,
+        "skipped": found.skipped,
+    }
+    (out / "base.json").write_text(
+        json.dumps(record, indent=2) + "\n", encoding="utf-8"
+    )
+    shown = f"release v{found.version}" if found.version else "main"
+    print(f"upgrade from {shown} at {found.commit}")
+    return 0
+
+
 def command_verify_attestations(
     args: argparse.Namespace, root: Path, runner: Runner
 ) -> int:
@@ -2707,6 +3070,28 @@ def command_verify_attestations(
 def command_retag(args: argparse.Namespace, root: Path, runner: Runner) -> int:
     retag(args.version, read_images(args.images), runner)
     return 0
+
+
+class UpgradeEntriesModule(Protocol):
+    def pending(self, base: Source, source: Source) -> Sequence[Any]: ...
+    def render(self, entries: Sequence[Any]) -> str: ...
+
+
+def upgrade_steps_since(root: Path, previous: str | None, commit: str) -> str:
+    """The section on breaking changes that ``commit`` adds to the ``previous`` tag.
+
+    The first release has none: there is no earlier release to upgrade from.
+    """
+    if previous is None:
+        return ""
+    # Loaded here because upgrade_entries imports this module. Under pytest only `tools`
+    # is on the path, and when this file runs as a script only `tools/scripts` is.
+    package = f"{__package__}." if __package__ else ""
+    entries = cast(
+        UpgradeEntriesModule, importlib.import_module(f"{package}upgrade_entries")
+    )
+    base = GitCommit(root, commit_of(root, f"refs/tags/{previous}"))
+    return entries.render(entries.pending(base, GitCommit(root, commit)))
 
 
 def command_notes(args: argparse.Namespace, root: Path, runner: Runner) -> int:
@@ -2720,6 +3105,7 @@ def command_notes(args: argparse.Namespace, root: Path, runner: Runner) -> int:
         exercised,
         previous,
         changes(root, previous, args.commit),
+        upgrade_steps_since(root, previous, args.commit),
     )
     args.out.write_text(text, encoding="utf-8")
     return 0
@@ -2729,6 +3115,28 @@ def command_commit_payload(args: argparse.Namespace, root: Path, runner: Runner)
     payload = commit_payload(root, args.base, args.branch, args.version)
     print(json.dumps(payload, separators=(",", ":")))
     return 0
+
+
+def require_published_predecessor(root: Path, version: str, runner: Runner) -> None:
+    """Fail when the newest tag below ``version`` has no GitHub Release.
+
+    The notes of ``version`` start from that tag, and entries under ``upgrades/`` that it
+    contains may already be deleted, so nobody would ever read them.
+    """
+    previous = previous_tag(root, version)
+    if previous is None:
+        return
+    path = f"repos/{github_repository()}/releases/tags/{previous}"
+    found = gh_get(runner, path, "--jq", ".tag_name")
+    if found is None:
+        raise ReleaseError(
+            f"{previous} has a tag but no GitHub Release; promote it before v{version}, "
+            "because the notes start from it"
+        )
+    if found.removesuffix("\n") != previous:
+        raise ReleaseError(
+            f"the release of {previous} is named {one_line(repr(found)[:200])}"
+        )
 
 
 def command_tag_state(args: argparse.Namespace, root: Path, runner: Runner) -> int:
@@ -2741,6 +3149,7 @@ def command_tag_state(args: argparse.Namespace, root: Path, runner: Runner) -> i
         raise ReleaseError(
             f"v{args.version} points at a commit other than {args.commit}"
         )
+    require_published_predecessor(root, args.version, runner)
     if args.github_output:
         # Resuming an older version must not make it the Latest release.
         latest = is_newest_release(root, args.version)
@@ -2949,6 +3358,24 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("sha", type=sha_argument)
     plan.set_defaults(run=command_images)
 
+    base = commands.add_parser(
+        "upgrade-base",
+        help="find the published version that an upgrade to a change starts from",
+    )
+    base.add_argument(
+        "--base", type=sha_argument, required=True, help="the commit the change is on"
+    )
+    base.add_argument(
+        "--head", type=sha_argument, required=True, help="the commit with the change"
+    )
+    base.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="directory for digests.tsv and base.json",
+    )
+    base.set_defaults(run=command_upgrade_base)
+
     verify = commands.add_parser(
         "verify-attestations",
         help="require provenance, SBOM, and scan attestations for every image",
@@ -2984,8 +3411,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     state = commands.add_parser(
         "tag-state",
-        help="print absent, resumable, released or conflict for the tag of X "
-        "(the last two exit 1)",
+        help="print absent, resumable, released or conflict for the tag of X (the last two "
+        "exit 1, and all do while the newest earlier tag has no GitHub Release)",
     )
     state.add_argument("version", type=version_argument)
     state.add_argument("--commit", type=sha_argument, required=True)

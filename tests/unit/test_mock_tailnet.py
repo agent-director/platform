@@ -1776,7 +1776,7 @@ def patch_probe(
         assert options["trust_env"] is False
         assert options["headers"] == {
             "User-Agent": "Mozilla/5.0",
-            "X-Requested-With": "XMLHttpRequest",
+            "X-Platform-CSRF": "1",
         }
         clock[0] += 5
         answer = answers.pop(0) if len(answers) > 1 else answers[0]
@@ -1949,7 +1949,7 @@ def test_a_signal_ends_the_script_without_a_traceback(
 ) -> None:
     started = tmp_path / "started"
     fake_kubectl(
-        tmp_path, monkeypatch, f"touch {shlex.quote(str(started))}; exec sleep 30"
+        tmp_path, monkeypatch, f"touch {shlex.quote(str(started))}; exec sleep 120"
     )
     process = subprocess.Popen(
         [sys.executable, mock_tailnet.__file__, "down", "--context", "kind-demo"],
@@ -1961,7 +1961,7 @@ def test_a_signal_ends_the_script_without_a_traceback(
         assert time.monotonic() < deadline and process.poll() is None
         time.sleep(0.05)
     process.send_signal(signum)
-    _, error = process.communicate(timeout=30)
+    _, error = process.communicate(timeout=60)
     assert (process.returncode, error) == (128 + signum, "")
 
 

@@ -1,5 +1,5 @@
-# Public age recipient and RFC 5737 documentation API server CIDR for lint, render and scanner runs only.
-# Neither protects real data or points at a real cluster; operators supply their own values.
+# Public age recipient, RFC 5737 documentation API server CIDR, and placeholder tailnet for lint, render, and scanner runs only.
+# None protects real data or points at a real cluster or tailnet; operators supply their own values.
 dbMigrator:
   backupEncryption:
     recipients:
@@ -8,3 +8,5 @@ networkPolicy:
   kubeApiServer:
     cidrs:
       - 192.0.2.1/32
+caddyTailscale:
+  tailnet: example.ts.net

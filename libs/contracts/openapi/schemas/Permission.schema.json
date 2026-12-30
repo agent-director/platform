@@ -14,6 +14,7 @@
     "platform.admin_jobs.view",
     "platform.admin_jobs.manage",
     "platform.legacy_config.manage",
+    "platform.permissions.revoke",
     "project.view",
     "project.operate",
     "project.usage.view",

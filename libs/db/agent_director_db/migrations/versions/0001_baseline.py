@@ -41,6 +41,7 @@ def upgrade() -> None:
     _runs_audit()
     _risk()
     _openappa()
+    _permissions()
     _representable_times()
     _purge_functions()
     # Last, once every table exists and every protection is in place.
@@ -147,7 +148,7 @@ def _identity() -> None:
             name=op.f("ck_users_import_batch_id_format"),
         ),
         sa.CheckConstraint(
-            "login !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "login !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_users_login_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -260,7 +261,7 @@ def _identity() -> None:
             "origin IN ('native', 'import')", name=op.f("ck_projects_origin_values")
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_projects_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -490,7 +491,7 @@ def _identity() -> None:
             name=op.f("ck_repo_bindings_origin_values"),
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_repo_bindings_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -718,7 +719,7 @@ END
             name=op.f("ck_instruction_profiles_origin_values"),
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_instruction_profiles_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -836,7 +837,7 @@ END
             "origin IN ('native', 'import')", name=op.f("ck_integrations_origin_values")
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_integrations_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -937,7 +938,7 @@ END
             name=op.f("ck_logical_models_origin_values"),
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_logical_models_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -1034,7 +1035,7 @@ END
             name=op.f("ck_variants_prompt_prefix_non_blank"),
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_variants_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -1125,7 +1126,7 @@ END
             "origin IN ('native', 'import')", name=op.f("ck_workflows_origin_values")
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_workflows_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -1224,7 +1225,7 @@ END
             "origin IN ('native', 'import')", name=op.f("ck_agents_origin_values")
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_agents_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -1333,7 +1334,7 @@ END
             "scope IN ('global', 'project')", name=op.f("ck_credentials_scope_values")
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_credentials_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -1897,7 +1898,7 @@ END
             "origin IN ('native', 'import')", name=op.f("ck_blocks_origin_values")
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_blocks_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -2224,7 +2225,7 @@ END
             name=op.f("ck_project_integration_bindings_access_values"),
         ),
         sa.CheckConstraint(
-            "name !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "name !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_project_integration_bindings_name_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -2309,7 +2310,7 @@ END
             name=op.f("ck_block_integration_requirements_access_values"),
         ),
         sa.CheckConstraint(
-            "name !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "name !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_block_integration_requirements_name_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -2464,7 +2465,7 @@ END
             name=op.f("ck_workflow_nodes_parameter_overrides_is_object"),
         ),
         sa.CheckConstraint(
-            "node_key !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "node_key !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_workflow_nodes_node_key_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -2631,8 +2632,8 @@ END
 # Spec: tasks, spec artifacts, their approvals and phase transitions.
 _NOT_AN_ID = (
     "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken"
-    "|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|ident"
-    "|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outcome|pkg|policy"
+    "|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident"
+    "|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy"
     "|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task"
     "|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)"
     "-[a-z][a-z0-9]{23}$'"
@@ -3160,8 +3161,8 @@ def _spec() -> None:
 # Runs and audit: runs, run events, decisions and the audit log.
 _SUBJECT_ID = (
     "subject_id ~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess"
-    "|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|grade|ident"
-    "|import|inst|integ|job|mem|model|outcome|policy|polrev|profile|project|repo"
+    "|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|grade|grant|guse|ident"
+    "|import|inst|integ|job|mem|model|outact|outcome|permreq|policy|polrev|profile|project|repo"
     "|riskeval|riskprof|run|stratum|symbol|task|transition|user|variant|wedge"
     "|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'"
 )
@@ -3180,7 +3181,7 @@ _PAYLOAD_MAX_BYTES = 65536
 _AUDIT_ID_PATTERN = "^audit-[a-z][a-z0-9]{23}$"
 
 
-_RUN_REFERENCES = ("phase_transitions", "decisions")
+_RUN_REFERENCES = ("phase_transitions", "decisions", "permission_requests")
 
 
 def _run_fk(table: str) -> sa.ForeignKeyConstraint:
@@ -3214,6 +3215,7 @@ def _runs_audit() -> None:
         sa.Column("state_object_key", sa.Text(), nullable=True),
         _timestamp("started_at"),
         sa.Column("ended_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("tainted_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("id", _id_text(), nullable=False),
         sa.Column("owner_id", _id_text(), nullable=False),
         _timestamp("created_at"),
@@ -3482,6 +3484,7 @@ def _runs_audit() -> None:
         ondelete="RESTRICT",
     )
     helpers.create_run_task_trigger(op, "phase_transitions")
+    helpers.create_run_taint_triggers(op)
 
     helpers.make_immutable_columns(
         op,
@@ -3497,6 +3500,9 @@ def _runs_audit() -> None:
             "workflow_version",
             "workflow_profile",
             "started_at",
+            "origin",
+            "import_batch_id",
+            "imported_at",
         ],
     )
     # A fork names a stored run, and the parent pointer is immutable, so the
@@ -4439,6 +4445,9 @@ _PUBLISH_TOLERANCE_SECONDS = 300
 # every table that carries a ``project_id`` except ``audit_events``, which the
 # purge never touches.
 _PURGE_TABLES = (
+    "permission_grant_uses",
+    "permission_requests",
+    "permission_grants",
     "pr_grade_outcomes",
     "pr_operator_grades",
     "dormant_symbol_registry",
@@ -4750,6 +4759,694 @@ def _openappa() -> None:
         )
 
 
+_PERM_ENVELOPE_OBJECT_KEY_SQL = (
+    "char_length(envelope_object_key) <= 256"
+    r" AND envelope_object_key !~ '\.\.'"
+    " AND envelope_object_key ~ ('^envelopes/' || project_id || '/[a-z0-9._-]+$')"
+)
+_PERM_EXTERNAL_REF_SAFE_SQL = (
+    "external_ref IS NULL OR ("
+    "char_length(external_ref) BETWEEN 1 AND 512"
+    rf" AND external_ref !~ '[\u0000-\u001F\u007F-\u009F{_WHITESPACE}]'"
+    " AND external_ref !~ '://[^/]*@'"
+    " AND external_ref !~ '[?#]')"
+)
+_PERM_GRANTABLE_CLASSES = (
+    "browser_submit",
+    "ci_rerun",
+    "external_api_write",
+    "message_send",
+    "pr_requeue",
+    "tracker_write",
+)
+_PERM_ALL_ACTION_CLASSES = (
+    "code_publish",
+    "pr_auto_merge",
+    "outbound_voice",
+    "host_exec",
+    "capability_proposal",
+    "ci_rerun",
+    "pr_requeue",
+    "tracker_write",
+    "message_send",
+    "external_api_write",
+    "browser_submit",
+)
+_PERM_TAINT_OPT_IN_SQL = "'ci_rerun', 'pr_requeue'"
+_PERM_SUBJECT_KINDS = ("check", "pr", "issue", "run", "target")
+_PERM_REVOKE_REASONS = (
+    "user_revoked",
+    "superseded",
+    "expired",
+    "binding_account_changed",
+    "binding_credential_changed",
+    "binding_access_changed",
+    "restored",
+)
+
+
+def _create_permission_grants() -> None:
+    table = "permission_grants"
+    op.create_table(
+        table,
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("binding_id", _id_text(), nullable=False),
+        sa.Column("account_id", _id_text(), nullable=False),
+        sa.Column("action_class", sa.Text(), nullable=False),
+        sa.Column("tool_ref", sa.Text(), nullable=False),
+        sa.Column("targets", _jsonb(), nullable=False),
+        sa.Column(
+            "allow_when_tainted",
+            sa.Boolean(),
+            server_default=sa.text("false"),
+            nullable=False,
+        ),
+        sa.Column("per_subject_max", sa.Integer(), nullable=True),
+        sa.Column("per_subject_kind", sa.Text(), nullable=True),
+        sa.Column("per_window_max", sa.Integer(), nullable=True),
+        sa.Column("window_seconds", sa.Integer(), nullable=True),
+        sa.Column("total_max", sa.Integer(), nullable=True),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("granted_by_user_id", _id_text(), nullable=False),
+        sa.Column("grant_decision_id", _id_text(), nullable=False),
+        sa.Column("supersedes_grant_id", _id_text(), nullable=True),
+        sa.Column("revoked_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("revoked_by_user_id", _id_text(), nullable=True),
+        sa.Column("revoke_decision_id", _id_text(), nullable=True),
+        sa.Column("revoke_reason", sa.Text(), nullable=True),
+        _timestamp("created_at"),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
+        *_provenance_columns(),
+        *_provenance_checks(table),
+        _id_check(table, "grant"),
+        _in_check(table, "action_class", _PERM_GRANTABLE_CLASSES),
+        _not_blank(table, "tool_ref"),
+        sa.CheckConstraint(
+            "char_length(tool_ref) <= 256",
+            name=op.f("ck_permission_grants_tool_ref_length"),
+        ),
+        sa.CheckConstraint(
+            "jsonb_typeof(targets) = 'array' AND jsonb_array_length(targets) > 0",
+            name=op.f("ck_permission_grants_targets_nonempty_array"),
+        ),
+        sa.CheckConstraint(
+            f"NOT allow_when_tainted OR action_class IN ({_PERM_TAINT_OPT_IN_SQL})",
+            name=op.f("ck_permission_grants_taint_opt_in_action_class"),
+        ),
+        _in_check(table, "per_subject_kind", _PERM_SUBJECT_KINDS),
+        sa.CheckConstraint(
+            "((per_subject_max IS NULL) = (per_subject_kind IS NULL))",
+            name=op.f("ck_permission_grants_per_subject_pair"),
+        ),
+        sa.CheckConstraint(
+            "per_subject_max IS NULL OR per_subject_max >= 1",
+            name=op.f("ck_permission_grants_per_subject_max_positive"),
+        ),
+        sa.CheckConstraint(
+            "((per_window_max IS NULL) = (window_seconds IS NULL))",
+            name=op.f("ck_permission_grants_per_window_pair"),
+        ),
+        sa.CheckConstraint(
+            "per_window_max IS NULL OR per_window_max >= 1",
+            name=op.f("ck_permission_grants_per_window_max_positive"),
+        ),
+        sa.CheckConstraint(
+            "window_seconds IS NULL OR window_seconds >= 1",
+            name=op.f("ck_permission_grants_window_seconds_positive"),
+        ),
+        sa.CheckConstraint(
+            "total_max IS NULL OR total_max >= 1",
+            name=op.f("ck_permission_grants_total_max_positive"),
+        ),
+        sa.CheckConstraint(
+            "expires_at IS NULL OR expires_at > created_at",
+            name=op.f("ck_permission_grants_expires_after_created"),
+        ),
+        sa.CheckConstraint(
+            "supersedes_grant_id IS DISTINCT FROM id",
+            name=op.f("ck_permission_grants_supersedes_not_self"),
+        ),
+        _in_check(table, "revoke_reason", _PERM_REVOKE_REASONS),
+        sa.CheckConstraint(
+            "(revoked_at IS NULL AND revoked_by_user_id IS NULL"
+            " AND revoke_decision_id IS NULL AND revoke_reason IS NULL)"
+            " OR (revoked_at IS NOT NULL AND revoked_at >= created_at"
+            " AND revoked_by_user_id IS NULL AND revoke_decision_id IS NULL"
+            " AND revoke_reason IN ('binding_account_changed',"
+            " 'binding_credential_changed', 'binding_access_changed',"
+            " 'expired', 'restored'))"
+            " OR (revoked_at IS NOT NULL AND revoked_at >= created_at"
+            " AND revoked_by_user_id IS NOT NULL"
+            " AND revoke_decision_id IS NOT NULL"
+            " AND revoke_reason IN ('user_revoked', 'superseded'))",
+            name=op.f("ck_permission_grants_revocation_state"),
+        ),
+        _owner_fk(table),
+        _project_fk(table),
+        _user_fk(table, "granted_by_user_id"),
+        _user_fk(table, "revoked_by_user_id"),
+        _child_fk(table, "binding_id", "project_integration_bindings"),
+        sa.ForeignKeyConstraint(
+            ["owner_id", "account_id"],
+            ["outside_accounts.owner_id", "outside_accounts.id"],
+            name=op.f("fk_permission_grants_owner_id_account_id_outside_accounts"),
+            ondelete="RESTRICT",
+        ),
+        _child_fk(table, "grant_decision_id", "decisions"),
+        _child_fk(table, "revoke_decision_id", "decisions"),
+        _child_fk(table, "supersedes_grant_id", "permission_grants"),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_permission_grants")),
+        _owner_unique(table),
+        _project_unique(table),
+    )
+    op.create_index(
+        "uq_permission_grants_active_native",
+        table,
+        ["project_id", "binding_id", "action_class", "tool_ref"],
+        unique=True,
+        postgresql_where=sa.text("revoked_at IS NULL AND origin = 'native'"),
+    )
+    op.create_index(
+        "ix_permission_grants_project_id_binding_id",
+        table,
+        ["project_id", "binding_id"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_permission_grants_owner_id_account_id",
+        table,
+        ["owner_id", "account_id"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_permission_grants_project_id_grant_decision_id",
+        table,
+        ["project_id", "grant_decision_id"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_permission_grants_project_id_revoke_decision_id",
+        table,
+        ["project_id", "revoke_decision_id"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_permission_grants_project_id_supersedes_grant_id",
+        table,
+        ["project_id", "supersedes_grant_id"],
+        unique=False,
+    )
+
+
+def _create_permission_grant_uses() -> None:
+    table = "permission_grant_uses"
+    op.create_table(
+        table,
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("grant_id", _id_text(), nullable=False),
+        sa.Column("run_id", _id_text(), nullable=False),
+        sa.Column("idempotency_key", sa.Text(), nullable=False),
+        sa.Column("subject_key", sa.Text(), nullable=False),
+        _timestamp("used_at"),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
+        *_provenance_columns(),
+        *_provenance_checks(table),
+        _id_check(table, "guse"),
+        sa.CheckConstraint(
+            "run_id ~ '^run-[a-z][a-z0-9]{23}$'",
+            name=op.f("ck_permission_grant_uses_run_id_format"),
+        ),
+        _not_blank(table, "idempotency_key"),
+        sa.CheckConstraint(
+            "char_length(idempotency_key) <= 600",
+            name=op.f("ck_permission_grant_uses_idempotency_key_length"),
+        ),
+        _not_blank(table, "subject_key"),
+        sa.CheckConstraint(
+            "char_length(subject_key) <= 256",
+            name=op.f("ck_permission_grant_uses_subject_key_length"),
+        ),
+        _owner_fk(table),
+        _project_fk(table),
+        _child_fk(table, "grant_id", "permission_grants"),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_permission_grant_uses")),
+        _owner_unique(table),
+        sa.UniqueConstraint(
+            "grant_id",
+            "idempotency_key",
+            name=op.f("uq_permission_grant_uses_grant_id_idempotency_key"),
+        ),
+    )
+    op.create_index(
+        "ix_permission_grant_uses_project_id_grant_id",
+        table,
+        ["project_id", "grant_id"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_permission_grant_uses_grant_id_subject_key",
+        table,
+        ["grant_id", "subject_key"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_permission_grant_uses_grant_id_used_at",
+        table,
+        ["grant_id", "used_at"],
+        unique=False,
+    )
+
+
+def _create_permission_requests() -> None:
+    table = "permission_requests"
+    op.create_table(
+        table,
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("run_id", _id_text(), nullable=False),
+        sa.Column("binding_id", _id_text(), nullable=False),
+        sa.Column("account_id", _id_text(), nullable=False),
+        sa.Column("credential_id", _id_text(), nullable=False),
+        sa.Column("action_class", sa.Text(), nullable=False),
+        sa.Column("tool_ref", sa.Text(), nullable=False),
+        sa.Column("target", _jsonb(), nullable=False),
+        sa.Column("envelope_sha256", sa.Text(), nullable=False),
+        sa.Column("envelope_object_key", sa.Text(), nullable=False),
+        sa.Column("idempotency_key", sa.Text(), nullable=False),
+        sa.Column("reason", sa.Text(), nullable=False),
+        sa.Column("suggested_grant", _jsonb(), nullable=True),
+        sa.Column(
+            "status", sa.Text(), server_default=sa.text("'pending'"), nullable=False
+        ),
+        sa.Column("decision_id", _id_text(), nullable=True),
+        sa.Column("decided_by_user_id", _id_text(), nullable=True),
+        sa.Column("decided_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("consumed_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+        _timestamp("created_at"),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
+        *_provenance_columns(),
+        *_provenance_checks(table),
+        _id_check(table, "permreq"),
+        _in_check(table, "action_class", _PERM_ALL_ACTION_CLASSES),
+        _not_blank(table, "tool_ref"),
+        sa.CheckConstraint(
+            "char_length(tool_ref) <= 256",
+            name=op.f("ck_permission_requests_tool_ref_length"),
+        ),
+        sa.CheckConstraint(
+            "jsonb_typeof(target) = 'object'",
+            name=op.f("ck_permission_requests_target_is_object"),
+        ),
+        sa.CheckConstraint(
+            "suggested_grant IS NULL OR jsonb_typeof(suggested_grant) = 'object'",
+            name=op.f("ck_permission_requests_suggested_grant_is_object"),
+        ),
+        sa.CheckConstraint(
+            "envelope_sha256 ~ '^[0-9a-f]{64}$'",
+            name=op.f("ck_permission_requests_envelope_sha256_hex"),
+        ),
+        sa.CheckConstraint(
+            _PERM_ENVELOPE_OBJECT_KEY_SQL,
+            name=op.f("ck_permission_requests_envelope_object_key_format"),
+        ),
+        _not_blank(table, "idempotency_key"),
+        sa.CheckConstraint(
+            "char_length(idempotency_key) <= 600",
+            name=op.f("ck_permission_requests_idempotency_key_length"),
+        ),
+        _in_check(
+            table,
+            "reason",
+            (
+                "no_matching_grant",
+                "grant_limit_reached",
+                "tainted_session",
+                "policy_ask",
+            ),
+        ),
+        _in_check(
+            table,
+            "status",
+            ("pending", "approved", "denied", "consumed", "expired", "cancelled"),
+        ),
+        sa.CheckConstraint(
+            "status NOT IN ('approved', 'denied', 'consumed')"
+            " OR (decision_id IS NOT NULL AND decided_by_user_id IS NOT NULL"
+            " AND decided_at IS NOT NULL)",
+            name=op.f("ck_permission_requests_decided_status_has_decision"),
+        ),
+        sa.CheckConstraint(
+            "((decision_id IS NULL) = (decided_by_user_id IS NULL))"
+            " AND ((decision_id IS NULL) = (decided_at IS NULL))",
+            name=op.f("ck_permission_requests_decision_fields_together"),
+        ),
+        sa.CheckConstraint(
+            "(status = 'consumed') = (consumed_at IS NOT NULL)",
+            name=op.f("ck_permission_requests_consumed_at_matches_status"),
+        ),
+        sa.CheckConstraint(
+            "expires_at > created_at",
+            name=op.f("ck_permission_requests_expires_after_created"),
+        ),
+        sa.CheckConstraint(
+            "decided_at IS NULL OR decided_at >= created_at",
+            name=op.f("ck_permission_requests_decided_after_created"),
+        ),
+        sa.CheckConstraint(
+            "consumed_at IS NULL OR (decided_at IS NOT NULL"
+            " AND consumed_at >= decided_at)",
+            name=op.f("ck_permission_requests_consumed_after_decided"),
+        ),
+        _owner_fk(table),
+        _project_fk(table),
+        _run_fk(table),
+        _user_fk(table, "decided_by_user_id"),
+        _child_fk(table, "binding_id", "project_integration_bindings"),
+        sa.ForeignKeyConstraint(
+            ["owner_id", "account_id"],
+            ["outside_accounts.owner_id", "outside_accounts.id"],
+            name=op.f("fk_permission_requests_owner_id_account_id_outside_accounts"),
+            ondelete="RESTRICT",
+        ),
+        sa.ForeignKeyConstraint(
+            ["owner_id", "credential_id"],
+            ["credentials.owner_id", "credentials.id"],
+            name=op.f("fk_permission_requests_owner_id_credential_id_credentials"),
+            ondelete="RESTRICT",
+        ),
+        _child_fk(table, "decision_id", "decisions"),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_permission_requests")),
+        _owner_unique(table),
+        sa.UniqueConstraint(
+            "project_id",
+            "run_id",
+            "idempotency_key",
+            name=op.f("uq_permission_requests_project_id_run_id_idempotency_key"),
+        ),
+    )
+    op.create_index(
+        "ix_permission_requests_project_id_binding_id",
+        table,
+        ["project_id", "binding_id"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_permission_requests_open_project_id_binding_id",
+        table,
+        ["project_id", "binding_id"],
+        unique=False,
+        postgresql_where=sa.text(
+            "status IN ('pending', 'approved') AND origin = 'native'"
+        ),
+    )
+    op.create_index(
+        "ix_permission_requests_owner_id_account_id",
+        table,
+        ["owner_id", "account_id"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_permission_requests_owner_id_credential_id",
+        table,
+        ["owner_id", "credential_id"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_permission_requests_project_id_decision_id",
+        table,
+        ["project_id", "decision_id"],
+        unique=False,
+    )
+
+
+def _create_outside_actions() -> None:
+    table = "outside_actions"
+    op.create_table(
+        table,
+        sa.Column("project_id", _id_text(), nullable=False),
+        sa.Column("run_id", _id_text(), nullable=False),
+        sa.Column("step_key", sa.Text(), nullable=True),
+        sa.Column("idempotency_key", sa.Text(), nullable=False),
+        sa.Column("caller_kind", sa.Text(), nullable=False),
+        sa.Column("action_class", sa.Text(), nullable=False),
+        sa.Column("tool_ref", sa.Text(), nullable=False),
+        sa.Column("binding_id", _id_text(), nullable=False),
+        sa.Column("account_id", _id_text(), nullable=False),
+        sa.Column("credential_id", _id_text(), nullable=True),
+        sa.Column("represented_user_id", _id_text(), nullable=True),
+        sa.Column("envelope_sha256", sa.Text(), nullable=False),
+        sa.Column("envelope_object_key", sa.Text(), nullable=False),
+        sa.Column("permission_request_id", _id_text(), nullable=True),
+        sa.Column("grant_use_id", _id_text(), nullable=True),
+        sa.Column("status", sa.Text(), nullable=False),
+        _timestamp("started_at"),
+        sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("external_ref", sa.Text(), nullable=True),
+        sa.Column("error_code", sa.Text(), nullable=True),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
+        *_provenance_columns(),
+        *_provenance_checks(table),
+        _id_check(table, "outact"),
+        sa.CheckConstraint(
+            "project_id ~ '^project-[a-z][a-z0-9]{23}$'",
+            name=op.f("ck_outside_actions_project_id_format"),
+        ),
+        sa.CheckConstraint(
+            "run_id ~ '^run-[a-z][a-z0-9]{23}$'",
+            name=op.f("ck_outside_actions_run_id_format"),
+        ),
+        sa.CheckConstraint(
+            "binding_id ~ '^binding-[a-z][a-z0-9]{23}$'",
+            name=op.f("ck_outside_actions_binding_id_format"),
+        ),
+        sa.CheckConstraint(
+            "account_id ~ '^acct-[a-z][a-z0-9]{23}$'",
+            name=op.f("ck_outside_actions_account_id_format"),
+        ),
+        sa.CheckConstraint(
+            "credential_id ~ '^cred-[a-z][a-z0-9]{23}$'",
+            name=op.f("ck_outside_actions_credential_id_format"),
+        ),
+        sa.CheckConstraint(
+            "represented_user_id ~ '^user-[a-z][a-z0-9]{23}$'",
+            name=op.f("ck_outside_actions_represented_user_id_format"),
+        ),
+        sa.CheckConstraint(
+            "permission_request_id ~ '^permreq-[a-z][a-z0-9]{23}$'",
+            name=op.f("ck_outside_actions_permission_request_id_format"),
+        ),
+        sa.CheckConstraint(
+            "grant_use_id ~ '^guse-[a-z][a-z0-9]{23}$'",
+            name=op.f("ck_outside_actions_grant_use_id_format"),
+        ),
+        sa.CheckConstraint(
+            f"step_key IS NULL OR (char_length(step_key) BETWEEN 1 AND 600"
+            f" AND step_key ~ '[^{_WHITESPACE}]')",
+            name=op.f("ck_outside_actions_step_key_format"),
+        ),
+        _not_blank(table, "idempotency_key"),
+        sa.CheckConstraint(
+            "char_length(idempotency_key) <= 600",
+            name=op.f("ck_outside_actions_idempotency_key_length"),
+        ),
+        _in_check(table, "caller_kind", ("agent", "workflow_step")),
+        _in_check(table, "action_class", _PERM_ALL_ACTION_CLASSES),
+        _not_blank(table, "tool_ref"),
+        sa.CheckConstraint(
+            "char_length(tool_ref) <= 256",
+            name=op.f("ck_outside_actions_tool_ref_length"),
+        ),
+        sa.CheckConstraint(
+            "envelope_sha256 ~ '^[0-9a-f]{64}$'",
+            name=op.f("ck_outside_actions_envelope_sha256_hex"),
+        ),
+        sa.CheckConstraint(
+            _PERM_ENVELOPE_OBJECT_KEY_SQL,
+            name=op.f("ck_outside_actions_envelope_object_key_format"),
+        ),
+        _in_check(
+            table,
+            "status",
+            ("dispatched", "succeeded", "failed", "outcome_unknown", "refused"),
+        ),
+        sa.CheckConstraint(
+            "status = 'refused' OR ((permission_request_id IS NOT NULL)"
+            " <> (grant_use_id IS NOT NULL))",
+            name=op.f("ck_outside_actions_authorization_pointer_required"),
+        ),
+        sa.CheckConstraint(
+            "status <> 'refused' OR grant_use_id IS NULL",
+            name=op.f("ck_outside_actions_refused_has_no_grant_use"),
+        ),
+        sa.CheckConstraint(
+            "(status IN ('succeeded', 'failed', 'outcome_unknown'))"
+            " = (finished_at IS NOT NULL)",
+            name=op.f("ck_outside_actions_finished_at_matches_status"),
+        ),
+        sa.CheckConstraint(
+            "finished_at IS NULL OR finished_at >= started_at",
+            name=op.f("ck_outside_actions_finished_after_started"),
+        ),
+        sa.CheckConstraint(
+            _PERM_EXTERNAL_REF_SAFE_SQL,
+            name=op.f("ck_outside_actions_external_ref_safe"),
+        ),
+        sa.CheckConstraint(
+            "error_code IS NULL OR error_code ~ '^[a-z][a-z0-9_]{0,63}$'",
+            name=op.f("ck_outside_actions_error_code_format"),
+        ),
+        _owner_fk(table),
+        sa.PrimaryKeyConstraint("id", name=op.f("pk_outside_actions")),
+        _owner_unique(table),
+        sa.UniqueConstraint(
+            "project_id",
+            "run_id",
+            "idempotency_key",
+            name=op.f("uq_outside_actions_project_id_run_id_idempotency_key"),
+        ),
+    )
+    op.create_index(
+        "uq_outside_actions_permission_request_id",
+        table,
+        ["permission_request_id"],
+        unique=True,
+        postgresql_where=sa.text("permission_request_id IS NOT NULL"),
+    )
+    op.create_index(
+        "uq_outside_actions_grant_use_id",
+        table,
+        ["grant_use_id"],
+        unique=True,
+        postgresql_where=sa.text("grant_use_id IS NOT NULL"),
+    )
+    op.create_index(
+        "ix_outside_actions_project_id_started_at",
+        table,
+        ["project_id", "started_at"],
+        unique=False,
+    )
+
+
+def _permissions() -> None:
+    _create_permission_grants()
+    _create_permission_grant_uses()
+    _create_permission_requests()
+    _create_outside_actions()
+
+    helpers.create_view(
+        op,
+        "active_permission_grants",
+        "SELECT id, owner_id, project_id, binding_id, account_id, action_class,"
+        " tool_ref, targets, allow_when_tainted, per_subject_max,"
+        " per_subject_kind, per_window_max, window_seconds, total_max,"
+        " expires_at, granted_by_user_id, grant_decision_id,"
+        " supersedes_grant_id, created_at"
+        " FROM public.permission_grants"
+        " WHERE origin = 'native' AND revoked_at IS NULL"
+        " AND (expires_at IS NULL OR expires_at > now())",
+    )
+
+    helpers.make_append_only(
+        op,
+        "permission_grants",
+        allowed_update=helpers.AllowedUpdate(
+            columns=helpers.update_columns("permission_grants", [revision]),
+            condition_sql=(
+                "OLD.origin = 'native' AND OLD.revoked_at IS NULL"
+                " AND NEW.revoked_at IS NOT NULL"
+            ),
+        ),
+    )
+    helpers.create_not_in_future_trigger(op, "permission_grants", "created_at")
+    helpers.create_parent_first_trigger(
+        op, "permission_grants", "supersedes_grant_id", lock=False
+    )
+    helpers.create_permission_decision_trigger(
+        op,
+        "permission_grants",
+        "grant_decision_id",
+        name_suffix="grant",
+        user_column="granted_by_user_id",
+        subject_table="permission_grants",
+        allow_break_glass=False,
+        outcome="approved",
+    )
+    helpers.create_permission_decision_trigger(
+        op,
+        "permission_grants",
+        "revoke_decision_id",
+        name_suffix="revoke",
+        user_column="revoked_by_user_id",
+        subject_table="permission_grants",
+        allow_break_glass=True,
+        outcome="revoked",
+    )
+    helpers.create_permission_grant_triggers(op)
+
+    helpers.make_append_only(op, "permission_grant_uses", allowed_update=None)
+    helpers.create_not_in_future_trigger(op, "permission_grant_uses", "used_at")
+    helpers.create_permission_grant_use_trigger(op)
+
+    helpers.make_delete_guarded(op, "permission_requests")
+    helpers.make_immutable_columns(
+        op,
+        "permission_requests",
+        columns=[
+            "id",
+            "owner_id",
+            "project_id",
+            "run_id",
+            "binding_id",
+            "account_id",
+            "credential_id",
+            "action_class",
+            "tool_ref",
+            "target",
+            "envelope_sha256",
+            "envelope_object_key",
+            "idempotency_key",
+            "reason",
+            "suggested_grant",
+            "created_at",
+            "expires_at",
+            "origin",
+            "import_batch_id",
+            "imported_at",
+        ],
+        set_once=["decision_id", "decided_by_user_id", "decided_at", "consumed_at"],
+    )
+    helpers.create_permission_decision_trigger(
+        op,
+        "permission_requests",
+        "decision_id",
+        name_suffix="decide",
+        user_column="decided_by_user_id",
+        subject_table="permission_requests",
+        allow_break_glass=False,
+        outcome_column="status",
+    )
+    helpers.create_permission_request_triggers(op)
+
+    helpers.make_append_only(
+        op,
+        "outside_actions",
+        allowed_update=helpers.AllowedUpdate(
+            columns=helpers.update_columns("outside_actions", [revision]),
+            condition_sql=(
+                "OLD.status = 'dispatched' AND OLD.origin = 'native'"
+                " AND NEW.status IN ('succeeded', 'failed', 'outcome_unknown')"
+                " AND NEW.finished_at IS NOT NULL"
+            ),
+        ),
+    )
+    helpers.create_not_in_future_trigger(op, "outside_actions", "started_at")
+    helpers.create_outside_action_trigger(op)
+
+
 _MUTABLE_ROW_TIMES = ("created_at", "imported_at", "updated_at")
 # Every timestamp column of every table, sorted within a table.
 _TIME_COLUMNS: dict[str, tuple[str, ...]] = {
@@ -4776,9 +5473,19 @@ _TIME_COLUMNS: dict[str, tuple[str, ...]] = {
     "openappa_policies": _MUTABLE_ROW_TIMES,
     "openappa_policy_revisions": ("created_at", "imported_at", "published_at"),
     "outside_accounts": _MUTABLE_ROW_TIMES,
+    "outside_actions": ("finished_at", "imported_at", "started_at"),
     "path_zone_overrides": (
         "attested_at",
         "created_at",
+        "expires_at",
+        "imported_at",
+    ),
+    "permission_grant_uses": ("imported_at", "used_at"),
+    "permission_grants": ("created_at", "expires_at", "imported_at", "revoked_at"),
+    "permission_requests": (
+        "consumed_at",
+        "created_at",
+        "decided_at",
         "expires_at",
         "imported_at",
     ),
@@ -4806,7 +5513,14 @@ _TIME_COLUMNS: dict[str, tuple[str, ...]] = {
     "projects": ("archived_at", *_MUTABLE_ROW_TIMES),
     "repo_bindings": _MUTABLE_ROW_TIMES,
     "run_events": ("imported_at", "occurred_at"),
-    "runs": ("created_at", "ended_at", "imported_at", "started_at", "updated_at"),
+    "runs": (
+        "created_at",
+        "ended_at",
+        "imported_at",
+        "started_at",
+        "tainted_at",
+        "updated_at",
+    ),
     "spec_artifact_approvals": ("decided_at", "imported_at"),
     "spec_artifact_phases": ("imported_at",),
     "spec_artifacts": ("created_at", "imported_at"),

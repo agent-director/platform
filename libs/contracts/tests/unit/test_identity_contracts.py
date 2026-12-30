@@ -84,6 +84,7 @@ ADMIN = {
     "platform.admin_jobs.view",
     "platform.admin_jobs.manage",
     "platform.legacy_config.manage",
+    "platform.permissions.revoke",
 }
 PROJECT_OBSERVER = {"project.view"}
 PROJECT_MEMBER = {"project.view", "project.operate", "project.usage.view"}

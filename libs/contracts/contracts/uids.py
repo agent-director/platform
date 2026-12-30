@@ -78,6 +78,10 @@ FIRST_PARTY_PREFIXES: Mapping[str, str] = MappingProxyType(
         "bundle": "bundle",
         "break_glass_token": "bgtoken",
         "break_glass_session": "bgsess",
+        "permission_grant": "grant",
+        "permission_grant_use": "guse",
+        "permission_request": "permreq",
+        "outside_action": "outact",
     }
 )
 """Entity to prefix for every entity the platform stores."""
@@ -187,3 +191,13 @@ BreakGlassTokenId = Annotated[
 BreakGlassSessionId = Annotated[
     str, StringConstraints(pattern=_alias("break_glass_session"))
 ]
+PermissionGrantId = Annotated[
+    str, StringConstraints(pattern=_alias("permission_grant"))
+]
+PermissionGrantUseId = Annotated[
+    str, StringConstraints(pattern=_alias("permission_grant_use"))
+]
+PermissionRequestId = Annotated[
+    str, StringConstraints(pattern=_alias("permission_request"))
+]
+OutsideActionId = Annotated[str, StringConstraints(pattern=_alias("outside_action"))]

@@ -33,9 +33,9 @@ jobs:
           persist-credentials: false
 
       - name: Set up mise
-        uses: jdx/mise-action@v5.6.1
+        uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.8
+          version: 2026.12.10
           cache: false
 
       - name: Review the third-party images
@@ -75,9 +75,9 @@ jobs:
           persist-credentials: false
 
       - name: Set up mise
-        uses: jdx/mise-action@v5.6.1
+        uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.8
+          version: 2026.12.10
           cache: false
 
       - name: Download the issue text

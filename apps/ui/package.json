@@ -13,8 +13,8 @@
     "contracts:types": "node scripts/generate-contracts.mjs"
   },
   "dependencies": {
-    "lucide-react": "1.91.0",
-    "next": "16.5.1",
+    "lucide-react": "1.93.0",
+    "next": "16.5.2",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "sharp": "0.35.6"

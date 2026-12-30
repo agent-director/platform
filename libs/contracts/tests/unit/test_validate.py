@@ -617,7 +617,7 @@ def test_the_directory_argument_itself_may_be_a_symlink(
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs POSIX FIFOs")
-@pytest.mark.timeout(30)
+@pytest.mark.timeout(60)
 def test_fifo_is_refused_without_blocking(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

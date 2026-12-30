@@ -1,0 +1,10 @@
+title = "Require Kubernetes API server CIDRs for Temporal's frontend token guard"
+breaks = "Helm fails when temporal.enabled is true without networkPolicy.kubeApiServer.cidrs, and the frontend pod waits on /started until the token admission rule refuses probes and JWKS keys are fetched."
+steps = [
+  "Find your cluster's Kubernetes API server endpoint addresses with: kubectl get endpointslice -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}'",
+  "Add each address as a /32 (IPv4) or /128 (IPv6) CIDR under networkPolicy.kubeApiServer.cidrs in your Helm values (deploy.sh discovers them automatically).",
+  "Run tools/scripts/check-token-rule.sh <context> <release> <namespace> <rule> before upgrading (automatic when using deploy.sh).",
+  "Upgrade the platform chart using your values file or --reset-then-reuse-values (never --reuse-values) and verify the rule again with tools/scripts/check-token-rule.sh.",
+  "After the first deploy with the token rule, or if the pre-upgrade check reported a gap, change temporal.access.generation in a second deploy.",
+]
+data = "kept"

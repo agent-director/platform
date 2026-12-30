@@ -65,12 +65,12 @@ rustfs:
   bucketInit:
     image:
       repository: docker.io/amazon/aws-cli
-      tag: "2.38.5@sha256:c8156a0e74e13929a42d7e60f0d4e14e7d28d980cd21822505d4bff80e5460c1"
+      tag: "2.44.1@sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959"
       pullPolicy: IfNotPresent
     # Distroless mc that provisions the backup writer user and policy, one initContainer per step. It receives the
     # root key, so the digest is the multi-arch index digest (Chainguard publishes only :latest): re-resolve it
     # and re-scan it with Trivy on every bump. AGPL-licensed.
-    adminImage: cgr.dev/chainguard/minio-client:latest@sha256:58b0008d2ad5b459cd384453030c8348b4002f592c3f85bb32e71f5e20b6538d
+    adminImage: cgr.dev/chainguard/minio-client:latest@sha256:48bb611480de8d2e7ac242720b07ce2e3f78a1f5efb7db8fec2d52084bbdcf84
     region: us-east-1
     # Ordering: this hook runs after install/upgrade, while the migrator runs at pod start. On a fresh install the
     # writer user does not exist yet, which is safe because a fresh install takes no dump. On a later upgrade the
