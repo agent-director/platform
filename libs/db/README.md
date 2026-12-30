@@ -39,6 +39,7 @@
 | `agent_director_db/backup.py` | `BackupConfig`, `PgDumpBackup`, `S3ObjectWriter`, `run_backup_selftest`, and the dump steps that `backup_set` shares, such as `check_server`, `dump_database` and `verify_archive` (needs the `ops` extra) |
 | `agent_director_db/backup_crypto.py` | Recipient validation, streaming age encryption and single-pass digests (needs the `ops` extra) |
 | `agent_director_db/backup_set.py` | `dump_set` and `seal_set` behind `director-db backup`, and the strict models of `facts.json`, `set.json` and `upload.json` (needs the `ops` extra; see "Backup sets") |
+| `agent_director_db/restore_load.py` | `load` (the shared archive filter and `pg_restore` wrapper) and `check_set` behind `director-db backup check` (needs the `ops` extra; see "Restore check") |
 | `agent_director_db/digests.py` | `snapshot_digests`: the row count and content hash of every table in one exported snapshot; `compare` |
 | `agent_director_db/yamlio/` | The definitions export and import (needs the `ops` extra; see "Definitions export and import") |
 | `agent_director_db/vikunja.py` | Pre-migration inspection, backup coordination, and service-account provisioning behind `director-db vikunja` (see "Vikunja database tooling") |
@@ -60,7 +61,7 @@ Connections are described only by libpq variables: `PGHOST` (a hostname or an ab
 | `director-db heads` | Print the revision heads; opens no database connection |
 | `director-db revision -m MSG [--autogenerate]` | Developer only: create `NNNN_<slug>` on a database at head and rewrite `SCHEMA_HEAD` |
 | `director-db export`, `pack`, `import`, `first-run-restore` | Move a catalogue or records between databases (see "Definitions export and import" and "First-run records restore") |
-| `director-db backup dump`, `backup seal` | Dump both databases with a digest of every table, and encrypt them as one set (see "Backup sets") |
+| `director-db backup dump`, `backup seal`, `backup check` | Dump both databases with a digest of every table, encrypt them as one set, and test-restore the plain dumps into the scratch database (see "Backup sets" and "Restore check") |
 | `director-db vikunja prepare --expected-head ID --expected-count N [--lock-timeout SECONDS] [--dump-timeout SECONDS]` | Inspect `public.migration` in the Vikunja database, refuse unmanaged or ahead schemas, and take an encrypted backup before pending migrations (see "Vikunja database tooling") |
 | `director-db vikunja provision --token-dir DIR [--lock-timeout SECONDS]` | Validate token files, check `public.users` and `public.api_tokens`, and reconcile the Vikunja owner and bot accounts and their token hashes in one transaction (see "Vikunja database tooling") |
 
@@ -506,6 +507,26 @@ Other exit codes are those of "Migrations and the `director-db` CLI". An error t
 - Everything written after `taken_at` is lost. What was taken away or deleted after it comes back without a message: roles, memberships, revoked credentials, purged projects and runs.
 - The installation must run the release that `set.json` names, or a newer one, with the role names from the time of the set. A set from before the first `v*` release needs exactly the build that it names, because `0001_baseline` was edited in place until then.
 - After an interrupted load a database can be half filled, and `dump` does not notice that.
+
+### Restore check
+
+```sh
+director-db backup check --work DIR [--max-bytes BYTES] [--lock-timeout SECONDS] [--timeout SECONDS]
+```
+
+`director-db backup check` restores the plain dumps that `backup seal --keep-plain` left in `--work` into a dedicated scratch database (`restore_check`) one database after the other, compares every table and sequence against `facts.json` (`digests.compare`), empties the scratch database again, and deletes the plain files.
+
+| Setting | Meaning |
+|---|---|
+| `PG*` | Server, TLS settings, scratch database (`restore_check`) and its non-superuser owner role (`restore_check`). Any live database name, live role, superuser/privileged role, or database carrying an `agent-director v1` mark is refused before any DDL runs |
+| `--work DIR` | Private folder written by `backup dump` and kept by `backup seal --keep-plain`. Plain files are deleted on success, error and signal interruption |
+| `--max-bytes BYTES` | Default `2147483648` (2 GiB). Refuses a database or dump above this size so the scratch copy does not fill the shared database volume |
+| `--lock-timeout SECONDS` | Default `300`. How long to wait on the scratch database's session advisory lock (`RESTORE_CHECK_LOCK_KEY`); exits `75` on expiry |
+| `--timeout SECONDS` | Default `1200`. One time budget for restoring and hashing every database in the set; exits `1` on expiry |
+
+Before loading, the check revokes `PUBLIC` access on the scratch database (`REVOKE ALL ON DATABASE ... FROM PUBLIC`) and empties it with `DROP OWNED BY <scratch_role> CASCADE`, so leftovers from an earlier killed run do not disturb the next check. Each archive is loaded through `restore_load.load(..., privileges=False)` (`pg_restore --no-owner --no-privileges --exit-on-error` with the shared archive filter, never `--create`, `--clean` or `--role`), then hashed with `digests.snapshot_digests` and compared with `facts.json`. Differences, damaged or truncated archives, and size violations exit `1` after emptying the scratch database and deleting the plain files.
+
+On success, the check records its result in the scratch database's comment (`COMMENT ON DATABASE <scratch> IS 'agent-director restore-check v1 status=ok checked_at=<UTC> taken_at=<UTC> databases=<names>'`, readable cluster-wide from `pg_shdescription` without connecting to `restore_check`) and appends the same summary line to `/dev/termination-log`.
 
 ## Identity schema
 

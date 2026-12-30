@@ -982,7 +982,7 @@ def test_a_signal_during_the_removal_leaves_nothing(
     folder = backup_set.Folder(dumped.work)
 
     def action() -> None:
-        folder.hold(backup_set._PLAIN_FILES)
+        folder.hold(backup_set.PLAIN_FILES)
         folder.discard()
 
     with folder:

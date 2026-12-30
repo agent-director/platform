@@ -27,6 +27,8 @@ from sqlalchemy.exc import DBAPIError
 
 from agent_director_db import migrate, vikunja
 from agent_director_db.backup_types import (
+    DEFAULT_CHECK_MAX_BYTES,
+    DEFAULT_CHECK_TIMEOUT_S,
     DEFAULT_DUMP_TIMEOUT_S,
     DEFAULT_VIKUNJA_DATABASE,
     BackupHook,
@@ -494,6 +496,38 @@ def _cmd_backup_seal(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_backup_check(args: argparse.Namespace) -> int:
+    from agent_director_db import backup_set, restore_load
+
+    scratch_locked = False
+
+    def mark_locked() -> None:
+        nonlocal scratch_locked
+        scratch_locked = True
+
+    with backup_set.Folder(args.work) as work:
+
+        def cleanup() -> None:
+            if scratch_locked:
+                restore_load.cleanup_scratch(os.environ)
+            work.discard()
+
+        checked = run_until_signal(
+            lambda: restore_load.check_set(
+                os.environ,
+                work,
+                max_bytes=args.max_bytes,
+                lock_timeout_s=args.lock_timeout,
+                timeout_s=args.timeout,
+                on_scratch_locked=mark_locked,
+            ),
+            cleanup=cleanup,
+        )
+    for name, db_digests in checked.items():
+        _logger.info("checked %s: %d tables", name, len(db_digests.tables))
+    return EXIT_OK
+
+
 def _add_backup_parser(
     commands: "argparse._SubParsersAction[argparse.ArgumentParser]",
 ) -> None:
@@ -581,6 +615,44 @@ def _add_backup_parser(
         help="leave the plain dumps and facts.json in the work folder on success",
     )
     seal.set_defaults(handler=_cmd_backup_seal, action="backup seal")
+
+    check = backup_commands.add_parser(
+        "check",
+        help="restore the plain dumps into the scratch database, compare every "
+        "table and sequence with facts.json, empty it and delete the plain files",
+    )
+    check.add_argument(
+        "--work",
+        type=_parse_folder,
+        required=True,
+        metavar="DIR",
+        help="the folder 'backup dump' wrote and 'backup seal --keep-plain' left",
+    )
+    check.add_argument(
+        "--max-bytes",
+        type=_parse_expected_count,
+        default=DEFAULT_CHECK_MAX_BYTES,
+        metavar="BYTES",
+        help="maximum size of a database or dump that the check will load into "
+        f"the scratch database (default {DEFAULT_CHECK_MAX_BYTES}); exits 1 above it",
+    )
+    check.add_argument(
+        "--lock-timeout",
+        type=_parse_positive_seconds,
+        default=DEFAULT_BACKUP_LOCK_TIMEOUT_S,
+        metavar="SECONDS",
+        help="how long to wait for another restore check on the scratch database "
+        f"(default {DEFAULT_BACKUP_LOCK_TIMEOUT_S}); exits 75 on expiry",
+    )
+    check.add_argument(
+        "--timeout",
+        type=_parse_positive_seconds,
+        default=DEFAULT_CHECK_TIMEOUT_S,
+        metavar="SECONDS",
+        help="one time budget for restoring and hashing all databases "
+        f"(default {DEFAULT_CHECK_TIMEOUT_S:g}); exits 1 on expiry",
+    )
+    check.set_defaults(handler=_cmd_backup_check, action="backup check")
 
 
 def build_parser() -> argparse.ArgumentParser:

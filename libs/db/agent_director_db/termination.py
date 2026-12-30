@@ -33,17 +33,25 @@ def write_termination_message(line: str, path: Path = TERMINATION_LOG) -> None:
 
 @dataclass
 class _Stop:
-    """The first signal that arrived. Only that one is ever raised, and only once."""
+    """The first signal that arrived. Its exit code is kept for the whole stop.
+
+    ``raise_pending`` raises at most once, so a ``hold_signals`` block inside an
+    action's own cleanup does not re-raise. A later signal still raises until
+    ``end`` starts the final cleanup, in case a library (such as a ``__del__``)
+    swallowed the first exit.
+    """
 
     received: int | None = None
     raised: bool = False
     held: bool = False
+    ending: bool = False
 
     def receive(self, number: int, _frame: object) -> None:
         if self.received is None:
             self.received = number
-            if not self.held:
-                self.raise_pending()
+        if not self.held and not self.ending:
+            self.raised = True
+            raise SystemExit(128 + self.received)
 
     def raise_pending(self) -> None:
         if self.received is not None and not self.raised:
@@ -52,6 +60,7 @@ class _Stop:
 
     def end(self, cleanup: Callable[[], object]) -> NoReturn:
         assert self.received is not None
+        self.ending = True
         self.raised = True
         cleanup()
         raise SystemExit(128 + self.received)
@@ -87,7 +96,7 @@ def run_until_signal(action: Callable[[], _T], cleanup: Callable[[], object]) ->
     already ignores, as under ``nohup``, stays ignored. For the main thread only, and
     not to be nested.
     """
-    _stop.received, _stop.raised, _stop.held = None, False, False
+    _stop.received, _stop.raised, _stop.held, _stop.ending = None, False, False, False
     previous = {number: signal.getsignal(number) for number in STOP_SIGNALS}
     try:
         try:

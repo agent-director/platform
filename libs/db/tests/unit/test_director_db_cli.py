@@ -524,6 +524,13 @@ def test_vikunja_provision_unreachable_database_exits_75(
         ["seal", "--out", "/o"],
         ["seal", "--work", "", "--out", "/o"],
         ["seal", "--work", "/w", "--out", ""],
+        ["check"],
+        ["check", "--work", ""],
+        ["check", "--work", "/w", "--max-bytes", "0"],
+        ["check", "--work", "/w", "--max-bytes", "-5"],
+        ["check", "--work", "/w", "--max-bytes", "not-a-number"],
+        ["check", "--work", "/w", "--lock-timeout", "0"],
+        ["check", "--work", "/w", "--timeout", "inf"],
     ],
 )
 def test_backup_invalid_arguments_exit_2(args: list[str]) -> None:
@@ -550,6 +557,13 @@ def test_backup_dump_has_the_documented_defaults() -> None:
     assert args.dump_timeout == 600
     # The database that the platform chart creates for the task tracker.
     assert args.vikunja_database == "vikunja"
+
+
+def test_backup_check_has_the_documented_defaults() -> None:
+    args = cli.build_parser().parse_args(["backup", "check", "--work", "/w"])
+    assert args.max_bytes == 2 * 1024**3
+    assert args.lock_timeout == 300
+    assert args.timeout == 1200
 
 
 def test_backup_dump_with_an_unreachable_database_exits_75(

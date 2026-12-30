@@ -277,6 +277,23 @@ def test_an_exit_that_a_library_swallowed_ends_the_program_after_all() -> None:
     assert done == ["cleaned up"]
 
 
+def test_a_second_signal_stops_an_action_whose_library_swallowed_the_first() -> None:
+    done: list[str] = []
+
+    def action() -> None:
+        with suppress(SystemExit):
+            signal.raise_signal(signal.SIGINT)
+        # Simulates a second signal after a library (e.g. __del__) dropped the first exit.
+        signal.raise_signal(signal.SIGTERM)
+        done.append("went on")
+
+    with pytest.raises(SystemExit) as caught:
+        run_until_signal(action, lambda: done.append("cleaned up"))
+    # Keeps the first signal's exit code (SIGINT = 130).
+    assert caught.value.code == 130
+    assert done == ["cleaned up"]
+
+
 def test_an_error_without_a_signal_is_unchanged_also_after_an_earlier_stop() -> None:
     with pytest.raises(SystemExit):
         run_until_signal(_stop, lambda: None)

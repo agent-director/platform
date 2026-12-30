@@ -205,7 +205,7 @@ def _dump_name(name: DatabaseName) -> str:
     return f"{name}.dump"
 
 
-_PLAIN_FILES: Final = (*map(_dump_name, DATABASE_NAMES), FACTS_FILE, SET_FILE)
+PLAIN_FILES: Final = (*map(_dump_name, DATABASE_NAMES), FACTS_FILE, SET_FILE)
 # ``upload.json`` goes first, so that it never names a file that is gone.
 _SEALED_FILES: Final = (UPLOAD_FILE, *get_args(SealedName))
 
@@ -251,9 +251,8 @@ def _open_private_directory(path: Path, *, for_plain_data: bool = False) -> int:
         raise BackupSetError(f"cannot use {path}: {exc.strerror}") from None
     fd = _open_own_directory(path)
     try:
-        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
-            with contextlib.suppress(OSError):
-                os.fchmod(fd, 0o700)
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, 0o700)
         if for_plain_data and os.fstat(fd).st_mode & 0o077:
             raise BackupSetError(
                 f"{path} cannot be made private; use a folder on a file system "
@@ -666,7 +665,7 @@ def dump_set(
     """
     work = folder.path
     folder.hold(
-        _PLAIN_FILES,
+        PLAIN_FILES,
         opener=lambda path: _open_private_directory(path, for_plain_data=True),
     )
     # First of all: a run that was killed leaves its plain files behind, and they
@@ -922,7 +921,7 @@ def seal_set(
     function.
     """
     work, out = work_folder.path, out_folder.path
-    work_folder.hold(_PLAIN_FILES, opener=_open_own_directory)
+    work_folder.hold(PLAIN_FILES, opener=_open_own_directory)
     try:
         _require_apart(work, out)
         out_folder.hold(opener=_open_private_directory)
@@ -931,7 +930,7 @@ def seal_set(
         out_folder.clear()
         work_folder.remove((SET_FILE,))
         manifest = _seal(given, work_folder, out_folder, keep_plain=keep_plain)
-        work_folder.remove((SET_FILE,) if keep_plain else _PLAIN_FILES)
+        work_folder.remove((SET_FILE,) if keep_plain else PLAIN_FILES)
     except LockTimeout:
         # Only the output folder is in use, so this run can be repeated.
         raise
