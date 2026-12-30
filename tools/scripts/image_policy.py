@@ -2065,7 +2065,7 @@ def operator_values_images(charts_dir: Path) -> set[str]:
     """The Postgres operator and Spilo images from ``charts/postgres-operator-values.yaml``."""
     path = charts_dir / OPERATOR_VALUES_FILENAME
     if not path.is_file():
-        return set()
+        raise ImagePolicyError(f"{path.name} is missing from exported charts/")
     try:
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError:
@@ -2129,8 +2129,18 @@ def render_chart(
     return load_documents(result.stdout)
 
 
+def _timestamp_sort_key(text: str) -> tuple[int, float, str]:
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return (1, 0.0, text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return (0, parsed.astimezone(UTC).timestamp(), text)
+
+
 def format_date_range(values: Sequence[str]) -> str:
-    ordered = sorted(set(values))
+    ordered = sorted(set(values), key=_timestamp_sort_key)
     if not ordered:
         return "none"
     return ordered[0] if len(ordered) == 1 else f"{ordered[0]} .. {ordered[-1]}"
@@ -2412,6 +2422,7 @@ def _publish_output_bundle(
         shutil.copyfile(policy_values_file, bundle / "image-policy.values.yaml")
         shutil.copyfile(platform_values_file, bundle / "platform.values.yaml")
         shutil.copyfile(substrate_values_file, bundle / "agent-substrate.values.yaml")
+        os.chmod(bundle, 0o755)
         try:
             os.rename(bundle, out)
         except OSError as error:
@@ -2472,6 +2483,8 @@ def approve(
     release: str = "image-policy",
     platform_values: Sequence[Path] = (),
     substrate_values: Sequence[Path] = (),
+    also_platform_values: Sequence[Path] = (),
+    also_substrate_values: Sequence[Path] = (),
     platform_namespace: str = DEFAULT_PLATFORM_NAMESPACE,
     substrate_namespace: str = DEFAULT_SUBSTRATE_NAMESPACE,
     operator_namespace: str | None = None,
@@ -2493,16 +2506,38 @@ def approve(
         if progress is not None
         else (lambda line: print(line, file=sys.stderr))
     )
+    if also is None and (also_platform_values or also_substrate_values):
+        raise ImagePolicyError(
+            "--also-platform-values and --also-substrate-values require --also"
+        )
+    op_namespace = (
+        operator_namespace if operator_namespace is not None else platform_namespace
+    )
     targets = ChartTargets(
         platform_release=platform_release,
         substrate_release=substrate_release,
         platform_namespace=platform_namespace,
         substrate_namespace=substrate_namespace,
-        operator_namespace=(
-            operator_namespace if operator_namespace is not None else platform_namespace
-        ),
+        operator_namespace=op_namespace,
         platform_values=tuple(platform_values),
         substrate_values=tuple(substrate_values),
+    )
+    secondary_targets = ChartTargets(
+        platform_release=platform_release,
+        substrate_release=substrate_release,
+        platform_namespace=platform_namespace,
+        substrate_namespace=substrate_namespace,
+        operator_namespace=op_namespace,
+        platform_values=(
+            tuple(also_platform_values)
+            if also_platform_values
+            else targets.platform_values
+        ),
+        substrate_values=(
+            tuple(also_substrate_values)
+            if also_substrate_values
+            else targets.substrate_values
+        ),
     )
 
     rel = release_module()
@@ -2516,7 +2551,12 @@ def approve(
         raise ImagePolicyError("--also must name a different version than --version")
 
     _validate_output_dir(out)
-    for values_file in (*targets.platform_values, *targets.substrate_values):
+    for values_file in (
+        *targets.platform_values,
+        *targets.substrate_values,
+        *also_platform_values,
+        *also_substrate_values,
+    ):
         if not values_file.is_file():
             raise ImagePolicyError(f"values file does not exist: {values_file}")
 
@@ -2569,7 +2609,7 @@ def approve(
         )
         if secondary is not None:
             _, _, also_docs, also_images = _render_release_workloads(
-                secondary, stage, "also-", targets, runner
+                secondary, stage, "also-", secondary_targets, runner
             )
             all_docs.extend(also_docs)
             all_workload_images |= also_images
@@ -2798,6 +2838,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="operator values file for charts/agent-substrate; repeatable",
     )
     command.add_argument(
+        "--also-platform-values",
+        type=Path,
+        action="append",
+        default=[],
+        help="operator values file for --also charts/platform (defaults to --platform-values); repeatable",
+    )
+    command.add_argument(
+        "--also-substrate-values",
+        type=Path,
+        action="append",
+        default=[],
+        help="operator values file for --also charts/agent-substrate (defaults to --substrate-values); repeatable",
+    )
+    command.add_argument(
         "--platform-namespace",
         default=DEFAULT_PLATFORM_NAMESPACE,
         help="namespace of charts/platform",
@@ -2903,6 +2957,8 @@ def run_command(
             release=args.release,
             platform_values=args.platform_values,
             substrate_values=args.substrate_values,
+            also_platform_values=args.also_platform_values,
+            also_substrate_values=args.also_substrate_values,
             platform_namespace=args.platform_namespace,
             substrate_namespace=args.substrate_namespace,
             operator_namespace=args.operator_namespace,

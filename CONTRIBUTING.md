@@ -466,7 +466,7 @@ Production clusters admit images by digest only. Before installing, upgrading or
    ```sh
    git fetch upstream --tags
    ```
-2. Approve the target release `<new>` (on an upgrade, pass `--also <running>` and `--context <cluster>`; on a first install, omit `--also` and pass `--no-cluster`). Pass your cluster's values files so required values and image overrides are checked:
+2. Approve the target release `<new>` (on an upgrade, pass `--also <running>` and `--context <cluster>`; on a first install, omit `--also` and pass `--no-cluster`). Pass your cluster's values files so required values and image overrides are checked (if `<new>` and `<running>` have incompatible values schemas, pass `--also-platform-values` and/or `--also-substrate-values` for `<running>`):
    ```sh
    mise exec -- uv run --locked tools/scripts/image_policy.py approve \
      --version <new> \
@@ -477,10 +477,12 @@ Production clusters admit images by digest only. Before installing, upgrading or
      --out <dir>
    ```
    With `--context`, `approve` checks `status` first and warns loudly if the policy is in report mode or holds an overdue emergency image. A version older than the newest release tag requires `--allow-older`.
-3. On a first install, create the platform and substrate namespaces before installing the policy:
+3. On a first install, create the platform and substrate namespaces (and the `tailscale-auth` Secret in `platform` unless `caddyTailscale.enabled: false` in your platform values) before installing the policy:
    ```sh
    kubectl --context <cluster> create namespace platform
    kubectl --context <cluster> create namespace agent-substrate
+   kubectl --context <cluster> create secret generic tailscale-auth \
+     --namespace platform --from-literal=TS_AUTHKEY=<tailscale-auth-key>
    ```
 4. Install or upgrade `image-policy` from `<dir>/charts/image-policy`, then prove it is active:
    ```sh
@@ -491,7 +493,7 @@ Production clusters admit images by digest only. Before installing, upgrading or
      --context <cluster> --release image-policy
    ```
    If you carry active emergency images, append `-f /path/to/emergency.yaml` to the `helm upgrade` command.
-5. Install or upgrade the Postgres operator rights, its CRDs, the operator, `charts/platform` and `charts/agent-substrate` from `<dir>/charts/` with the generated values files:
+5. Install or upgrade the Postgres operator rights, its CRDs, the operator, and `charts/platform` from `<dir>/charts/` with the generated values files, copy the database/RustFS credentials and trust ConfigMaps into `agent-substrate`, then install or upgrade `charts/agent-substrate`:
    ```sh
    mise exec -- helm --kube-context <cluster> upgrade --install postgres-operator-rbac <dir>/charts/postgres-operator-rbac \
      --namespace platform --set watchedNamespace=platform
@@ -509,6 +511,15 @@ Production clusters admit images by digest only. Before installing, upgrading or
      -f /path/to/platform-values.yaml \
      -f <dir>/platform.values.yaml \
      --wait --wait-for-jobs --timeout 900s
+   for resource in \
+     secret/agent-substrate.platform-db.credentials.postgresql.acid.zalan.do \
+     secret/platform-rustfs-auth \
+     configmap/platform-db-trust \
+     configmap/platform-rustfs-trust; do
+     kubectl --context <cluster> get "$resource" --namespace platform -o json \
+       | jq 'del(.metadata.uid,.metadata.resourceVersion,.metadata.creationTimestamp,.metadata.managedFields,.metadata.ownerReferences) | .metadata.namespace="agent-substrate" | del(.metadata.annotations."meta.helm.sh/release-name",.metadata.annotations."meta.helm.sh/release-namespace")' \
+       | kubectl --context <cluster> apply --namespace agent-substrate -f -
+   done
    mise exec -- helm --kube-context <cluster> upgrade --install agent-substrate <dir>/charts/agent-substrate \
      --namespace agent-substrate \
      -f /path/to/substrate-values.yaml \
@@ -538,6 +549,7 @@ Production clusters admit images by digest only. Before installing, upgrading or
    mise exec -- uv run --locked tools/scripts/image_policy.py status \
      --context <cluster> --release image-policy
    ```
+   If you still carry active emergency images, append `-f /path/to/emergency.yaml` to the `helm upgrade` command (omitting it revokes them).
 
 #### Rollback
 Approve the older version `<old>` with `--also <running>` and `--allow-older`, apply `<dir>/image-policy.values.yaml` (step 4 above), and only then roll back the workload release. Without approving `<old>` first, the policy refuses the old images. Remember that `helm rollback` of `charts/platform` is never allowed after a database schema migration (see [Database Migrations](#database-migrations)).

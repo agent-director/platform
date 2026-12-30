@@ -4078,8 +4078,17 @@ def write_release_tree(
     op_vals = repo / "charts" / "postgres-operator-values.yaml"
     if operator_values_yaml is not None:
         op_vals.write_text(operator_values_yaml, encoding="utf-8")
-    elif op_vals.exists():
-        op_vals.unlink()
+    else:
+        reg, _, rem = tp_repo.partition("/")
+        op_vals.write_text(
+            "image:\n"
+            f"  registry: {reg}\n"
+            f"  repository: {rem}\n"
+            f"  tag: '{tp_ver}@{tp_digest}'\n"
+            "configGeneral:\n"
+            f"  docker_image: {tp_repo}:{tp_ver}@{tp_digest}\n",
+            encoding="utf-8",
+        )
 
     policy_dir = repo / "charts" / "image-policy"
     if policy_dir.exists():
@@ -4248,7 +4257,14 @@ class FakeApproveEnv:
             return Answer(cmd, 0 if self.gh_logged_in else 1, "", "not logged in")
         if cmd[:4] == ["crane", "auth", "get", "ghcr.io"]:
             if not self.crane_logged_in:
-                return Answer(cmd, 0, '{"Username":"","Secret":""}', "")
+                return Answer(
+                    cmd,
+                    0,
+                    json.dumps(
+                        {"Username": "bot", "Secret": "", "Note": self.crane_secret}
+                    ),
+                    "",
+                )
             return Answer(
                 cmd,
                 0,
@@ -5286,6 +5302,7 @@ def test_approve_atomic_publish_and_race_safety(
     )
     assert (empty_out / "charts" / "marker.txt").read_text() == "ok"
     assert (empty_out / "image-policy.values.yaml").is_file()
+    assert (empty_out.stat().st_mode & 0o777) == 0o755
 
     # 2. Mid-publish failure cleans up staging dir and leaves --out untouched.
     interrupted_out = tmp_path / "interrupted_out"
@@ -5417,8 +5434,9 @@ def test_approve_verify_rendered_policy_refuses_weak_or_drifted_policy() -> None
 
 
 def test_approve_operator_values_images_and_helper_edge_cases(tmp_path: Path) -> None:
-    # Missing file returns empty set.
-    assert image_policy.operator_values_images(tmp_path) == set()
+    # Missing postgres-operator-values.yaml fails closed.
+    with pytest.raises(ImagePolicyError, match="missing"):
+        image_policy.operator_values_images(tmp_path)
 
     # Valid postgres-operator-values.yaml extracts both operator and Spilo images.
     op_file = tmp_path / "postgres-operator-values.yaml"
@@ -5478,13 +5496,120 @@ def test_approve_operator_values_images_and_helper_edge_cases(tmp_path: Path) ->
     with pytest.raises(ImagePolicyError, match="not a YAML mapping"):
         image_policy.first_party_overrides(bad_vals, "1.0.0", {})
 
-    # format_date_range empty, single, and distinct ranges.
+    # format_date_range empty, single, distinct, mixed fractional precision, and mixed UTC offsets.
     assert image_policy.format_date_range([]) == "none"
     assert image_policy.format_date_range(["2026-12-29"]) == "2026-12-29"
     assert (
         image_policy.format_date_range(["2026-12-30", "2026-12-28"])
         == "2026-12-28 .. 2026-12-30"
     )
+    assert (
+        image_policy.format_date_range(
+            ["2026-12-29T10:00:00.500Z", "2026-12-29T10:00:00Z"]
+        )
+        == "2026-12-29T10:00:00Z .. 2026-12-29T10:00:00.500Z"
+    )
+    assert (
+        image_policy.format_date_range(
+            ["2026-12-29T10:30:00Z", "2026-12-29T12:00:00+02:00"]
+        )
+        == "2026-12-29T12:00:00+02:00 .. 2026-12-29T10:30:00Z"
+    )
+
+
+def test_approve_also_values_override_handles_schema_incompatible_upgrade(
+    tmp_path: Path,
+) -> None:
+    env, op_v1 = build_approve_fixture(tmp_path)
+    # Add a strict schema to 0.1.0 that rejects `newKey` required by 0.2.0.
+    approve_git(env.repo, "checkout", "v0.1.0")
+    (env.repo / "charts" / "platform" / "values.schema.json").write_text(
+        json.dumps(
+            {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "requiredRecipient": {"type": "string"},
+                    "unifiedApi": {"type": "object"},
+                    "db": {"type": "object"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    approve_git(env.repo, "add", "charts/platform/values.schema.json")
+    approve_git(env.repo, "commit", "-m", "test: strict v0.1.0 schema")
+    c1 = approve_git(env.repo, "rev-parse", "HEAD")
+    approve_git(env.repo, "tag", "-f", "v0.1.0", c1)
+
+    write_release_tree(
+        env.repo,
+        version="0.2.0",
+        third_party=THIRD_PARTY_V2,
+        include_policy_chart=True,
+        extra_namespace="extra-v2",
+    )
+    (env.repo / "charts" / "platform" / "values.schema.json").unlink()
+    pod_tpl = env.repo / "charts" / "platform" / "templates" / "pod.yaml"
+    pod_tpl.write_text(
+        '{{- if not .Values.newKey -}}{{- fail "newKey is required" -}}{{- end -}}\n'
+        + pod_tpl.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    approve_git(env.repo, "add", "-A")
+    approve_git(env.repo, "commit", "-m", "chore(release): 0.2.0 with newKey")
+    c2 = approve_git(env.repo, "rev-parse", "HEAD")
+    approve_git(env.repo, "tag", "-f", "v0.2.0", c2)
+    approve_git(env.repo, "update-ref", "refs/remotes/upstream/main", c2)
+    env.commits = {"0.1.0": c1, "0.2.0": c2}
+    env.tags = {"0.1.0": c1, "0.2.0": c2}
+
+    op_v2 = tmp_path / "op-platform-v2.yaml"
+    op_v2.write_text(
+        "requiredRecipient: age1testrecipient\nnewKey: enabled\n", encoding="utf-8"
+    )
+
+    # Without --also-platform-values, 0.1.0's schema rejects 0.2.0's newKey.
+    with pytest.raises(ImagePolicyError, match="helm template platform failed"):
+        image_policy.approve(
+            version="0.2.0",
+            also="0.1.0",
+            out=tmp_path / "out_fail",
+            platform_values=[op_v2],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+
+    # Passing --also-platform-values without --also is refused.
+    with pytest.raises(ImagePolicyError, match="require --also"):
+        image_policy.approve(
+            version="0.2.0",
+            out=tmp_path / "out_no_also",
+            platform_values=[op_v2],
+            also_platform_values=[op_v1],
+            root=env.repo,
+            runner=env,
+            sleep=lambda _: None,
+            progress=lambda _: None,
+        )
+
+    # With --also-platform-values, both releases render cleanly against their own schemas.
+    out_ok = tmp_path / "out_ok"
+    image_policy.approve(
+        version="0.2.0",
+        also="0.1.0",
+        out=out_ok,
+        platform_values=[op_v2],
+        also_platform_values=[op_v1],
+        root=env.repo,
+        runner=env,
+        sleep=lambda _: None,
+        progress=lambda _: None,
+    )
+    assert (out_ok / "image-policy.values.yaml").is_file()
 
 
 def test_approve_retrying_runner_and_check_logins_error_branches() -> None:
