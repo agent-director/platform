@@ -128,6 +128,17 @@ def test_temporal_access_imports_no_other_control_plane_package() -> None:
         )
 
 
+def test_run_state_imports_no_other_control_plane_or_db_package() -> None:
+    files = _python_files_under("apps/core/run_state")
+    assert files, "Expected Python files in apps/core/run_state"
+    forbidden = (CONTROL_PLANE_MODULES - {"run_state"}) | DB_MODULES | SANDBOX_MODULES
+    for py_file in files:
+        overlap = _imported_top_level_modules(py_file) & forbidden
+        assert not overlap, (
+            f"{py_file.relative_to(REPO_ROOT)} imports forbidden {overlap}"
+        )
+
+
 def test_core_and_scripts_never_import_sandbox_exec() -> None:
     core_files = _python_files_under("apps/core")
     script_files = _python_files_under("tools/scripts")

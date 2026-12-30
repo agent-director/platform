@@ -2,6 +2,7 @@
 
 from run_state.client import (
     EXTERNAL_STORAGE_THRESHOLD_BYTES,
+    RedactedFailureConverter,
     connect,
     data_converter,
 )
@@ -55,6 +56,7 @@ __all__ = [
     "ObjectNotFound",
     "OpenError",
     "OutputTooLarge",
+    "RedactedFailureConverter",
     "RunObjectError",
     "RunObjectSummary",
     "RunObjects",

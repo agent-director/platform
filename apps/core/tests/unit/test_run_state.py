@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import datetime
 import json
+import ssl
 from collections.abc import Mapping
 from datetime import timedelta
 from io import BytesIO
@@ -21,12 +22,17 @@ from botocore.exceptions import (
     ParamValidationError,
 )
 from botocore.exceptions import SSLError as BotoSSLError
+from botocore.response import StreamingBody
 from botocore.stub import ANY, Stubber
 from temporalio import activity, workflow
 from temporalio.api.common.v1 import Payload
 from temporalio.client import WorkflowFailureError
 from temporalio.contrib.aws.s3driver import S3StorageDriver, S3StorageDriverClient
 from temporalio.contrib.pydantic import PydanticPayloadConverter
+from temporalio.converter import (
+    ActivitySerializationContext,
+    WorkflowSerializationContext,
+)
 from temporalio.exceptions import ApplicationError
 from temporalio.service import TLSConfig
 from temporalio.testing import WorkflowEnvironment
@@ -37,6 +43,7 @@ from contracts.run_types import ObjectRef, RunRequest
 from orchestrator.failures import WITHHELD, WithheldFailureConverter
 from run_state import (
     CONNECT_TIMEOUT_SECONDS,
+    ENCODING_METADATA,
     EXTERNAL_STORAGE_THRESHOLD_BYTES,
     MAX_OBJECT_BYTES,
     READ_TIMEOUT_SECONDS,
@@ -47,6 +54,7 @@ from run_state import (
     ObjectNotFound,
     OpenError,
     OutputTooLarge,
+    RedactedFailureConverter,
     RunObjectError,
     RunObjects,
     RunObjectSummary,
@@ -167,6 +175,79 @@ class _InMemoryBotoS3:
                 "GetObject",
             )
         return {"Body": BytesIO(self.stored[Key])}
+
+    def list_objects_v2(
+        self,
+        *,
+        Bucket: str,
+        Prefix: str = "",
+        Delimiter: str | None = None,
+        StartAfter: str | None = None,
+    ) -> dict[str, Any]:
+        assert Bucket == self.bucket
+        now = datetime.datetime(2026, 12, 29, 12, 0, tzinfo=datetime.UTC)
+        matching = sorted(
+            k
+            for k in self.stored
+            if k.startswith(Prefix) and (StartAfter is None or k > StartAfter)
+        )
+        if not Delimiter:
+            return {
+                "IsTruncated": False,
+                "Contents": [{"Key": k, "LastModified": now} for k in matching],
+            }
+        contents: list[dict[str, Any]] = []
+        common: set[str] = set()
+        for k in matching:
+            rest = k[len(Prefix) :]
+            idx = rest.find(Delimiter)
+            if idx >= 0:
+                common.add(Prefix + rest[: idx + len(Delimiter)])
+            else:
+                contents.append({"Key": k, "LastModified": now})
+        return {
+            "IsTruncated": False,
+            "Contents": contents,
+            "CommonPrefixes": [{"Prefix": p} for p in sorted(common)],
+        }
+
+    def delete_objects(
+        self, *, Bucket: str, Delete: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        assert Bucket == self.bucket
+        deleted: list[dict[str, str]] = []
+        for obj in Delete["Objects"]:
+            key = obj["Key"]
+            self.stored.pop(key, None)
+            deleted.append({"Key": key})
+        return {"Deleted": deleted}
+
+
+def _iter_proto_payloads(msg: Any) -> list[Payload]:
+    """Recursively collect every temporalio Payload message inside a protobuf object."""
+    found: list[Payload] = []
+    if isinstance(msg, Payload):
+        found.append(msg)
+        return found
+    list_fields = getattr(msg, "ListFields", None)
+    if not callable(list_fields):
+        return found
+    for _field, value in list_fields():
+        if isinstance(value, Payload):
+            found.append(value)
+        elif hasattr(value, "ListFields"):
+            found.extend(_iter_proto_payloads(value))
+        elif hasattr(value, "values") and callable(value.values):
+            for v in value.values():
+                found.extend(_iter_proto_payloads(v))
+        elif not isinstance(value, (str, bytes, bytearray)):
+            try:
+                it = iter(value)
+            except TypeError:
+                continue
+            for item in it:
+                found.extend(_iter_proto_payloads(item))
+    return found
 
 
 # --- KeyRing loading, validation, and non-leakage ---
@@ -422,6 +503,56 @@ class TestRunStateCodec:
         with pytest.raises(OpenError):
             await codec.decode([wrong_domain])
 
+        # Decrypted bytes that are not valid protobuf fail closed with OpenError.
+        bad_proto = Payload(
+            metadata={"encoding": ENCODING_METADATA},
+            data=ring.seal(b"\xff\xff\xff\xff\xff", aad=b"temporal-payload-v1"),
+        )
+        with pytest.raises(OpenError):
+            await codec.decode([bad_proto])
+
+    @pytest.mark.asyncio
+    async def test_codec_binds_workflow_context_and_supports_rotation(self) -> None:
+        ring_v1 = KeyRing.from_mapping("k1", {"k1": _KEY_A})
+        ring_v2 = KeyRing.from_mapping("k2", {"k1": _KEY_A, "k2": _KEY_B})
+        plain = Payload(metadata={"encoding": b"json/plain"}, data=b'"hello"')
+
+        wf_a = WorkflowSerializationContext(namespace="prod", workflow_id="run-a")
+        wf_b = WorkflowSerializationContext(namespace="prod", workflow_id="run-b")
+        wf_other_ns = WorkflowSerializationContext(
+            namespace="staging", workflow_id="run-a"
+        )
+        act_a = ActivitySerializationContext(
+            namespace="prod",
+            workflow_id="run-a",
+            workflow_type="RunWorkflow",
+            activity_type="step",
+            activity_id="1",
+            activity_task_queue="q",
+            is_local=False,
+        )
+
+        codec_v1 = RunStateCodec(ring_v1)
+        sealed_a = await codec_v1.with_context(wf_a).encode([plain])
+
+        # Matching workflow or activity context decodes cleanly (including after key rotation).
+        codec_v2 = RunStateCodec(ring_v2)
+        assert await codec_v2.with_context(wf_a).decode(sealed_a) == [plain]
+        assert await codec_v2.with_context(act_a).decode(sealed_a) == [plain]
+
+        # Cross-workflow, cross-namespace, and context-free decode are all refused.
+        with pytest.raises(OpenError):
+            await codec_v2.with_context(wf_b).decode(sealed_a)
+        with pytest.raises(OpenError):
+            await codec_v2.with_context(wf_other_ns).decode(sealed_a)
+        with pytest.raises(OpenError):
+            await codec_v2.decode(sealed_a)
+
+        # Large payload (>64 KiB offload path) round-trips cleanly.
+        big = Payload(metadata={"encoding": b"json/plain"}, data=b"X" * (80 * 1024))
+        sealed_big = await codec_v2.with_context(wf_a).encode([big])
+        assert await codec_v2.with_context(wf_a).decode(sealed_big) == [big]
+
 
 # --- RunObjects with botocore.stub.Stubber ---
 
@@ -462,8 +593,13 @@ class TestRunObjects:
         s3.meta.events.register("provide-client-params.s3.PutObject", _capture_put)
 
         with Stubber(s3) as stubber:
+            from run_state.objects import _key_suffix_input
+
             expected_mac = ring_v1.mac(secret)
-            expected_key = f"runs/run-1/step/out-{expected_mac.split(':', 1)[1]}"
+            expected_suffix = ring_v1.mac(
+                _key_suffix_input("run-1", "step/out", secret)
+            ).split(":", 1)[1]
+            expected_key = f"runs/run-1/step/out-{expected_suffix}"
             stubber.add_response(
                 "put_object",
                 {},
@@ -473,6 +609,11 @@ class TestRunObjects:
             assert ref == ObjectRef(
                 key=expected_key, mac=expected_mac, size=len(secret)
             )
+            # Same plaintext stored under a different run gets a distinct S3 key suffix.
+            other_suffix = ring_v1.mac(
+                _key_suffix_input("run-2", "step/out", secret)
+            ).split(":", 1)[1]
+            assert other_suffix != expected_suffix
 
         assert len(captured) == 1
         stored_ciphertext = captured[0]
@@ -812,14 +953,17 @@ class TestRunObjects:
         t3 = datetime.datetime(2026, 12, 29, 9, 0, tzinfo=datetime.UTC)
 
         with Stubber(s3) as stubber:
+            # Emit newer timestamp (t2) BEFORE older (t1) across pages to prove max() logic.
             stubber.add_response(
                 "list_objects_v2",
                 {
                     "IsTruncated": True,
                     "NextContinuationToken": "page-2",
                     "Contents": [
-                        {"Key": "runs/run-a/s1", "LastModified": t1},
                         {"Key": "runs/run-a/s2", "LastModified": t2},
+                        {"Key": "runs/", "LastModified": t3},
+                        {"Key": "runs/run-a", "LastModified": t3},
+                        {"Key": "runs//bad", "LastModified": t3},
                     ],
                 },
                 {"Bucket": "run-state", "Prefix": "runs/"},
@@ -829,6 +973,7 @@ class TestRunObjects:
                 {
                     "IsTruncated": False,
                     "Contents": [
+                        {"Key": "runs/run-a/s1", "LastModified": t1},
                         {"Key": "runs/run-b/s1", "LastModified": t3},
                     ],
                 },
@@ -851,13 +996,21 @@ class TestRunObjects:
                     "IsTruncated": False,
                     "Contents": [
                         {"Key": "runs/run-a/s2", "LastModified": t2},
+                        {"Key": "runs/run-a-1/s1", "LastModified": t3},
                         {"Key": "runs/run-b/s1", "LastModified": t3},
                     ],
                 },
-                {"Bucket": "run-state", "Prefix": "runs/"},
+                {
+                    "Bucket": "run-state",
+                    "Prefix": "runs/",
+                    "StartAfter": "runs/run-a",
+                },
             )
             after_a = await objects.list_runs(after="run-a")
-            assert after_a == [RunObjectSummary(run_id="run-b", newest_modified=t3)]
+            assert after_a == [
+                RunObjectSummary(run_id="run-a-1", newest_modified=t3),
+                RunObjectSummary(run_id="run-b", newest_modified=t3),
+            ]
 
     @pytest.mark.asyncio
     async def test_s3_storage_driver_client_interface_and_bucket_isolation(
@@ -1201,8 +1354,13 @@ class TestClientFactory:
         api_conv = data_converter(ring, objects=None)
         assert api_conv.payload_converter_class is PydanticPayloadConverter
         assert isinstance(api_conv.payload_codec, RunStateCodec)
-        assert api_conv.failure_converter_class is WithheldFailureConverter
+        assert api_conv.failure_converter_class is RedactedFailureConverter
         assert api_conv.external_storage is None
+
+        explicit_conv = data_converter(
+            ring, objects=None, failure_converter_class=WithheldFailureConverter
+        )
+        assert explicit_conv.failure_converter_class is WithheldFailureConverter
 
         worker_conv = data_converter(ring, objects=objects)
         assert worker_conv.external_storage is not None
@@ -1270,7 +1428,52 @@ class TestClientFactory:
             await connect("", "default", conv)
 
         with pytest.raises(ValueError):
+            await connect("   ", "default", conv)
+
+        with pytest.raises(ValueError):
             await connect("temporal:7233", "", conv)
+
+        with pytest.raises(ValueError):
+            await connect("temporal:7233", "   ", conv)
+
+        # Reject scheme-prefixed URLs so Temporal cannot silently downgrade TLS.
+        for bad_url in ("http://temporal:7233", "https://temporal:7233"):
+            with pytest.raises(ValueError):
+                await connect(bad_url, "default", conv, tls=True, api_key=sample_bearer)
+            with pytest.raises(ValueError):
+                await connect(bad_url, "default", conv, tls=False)
+
+        with pytest.raises(ValueError):
+            await connect("temporal:7233", "default", conv, tls=bad_tls)
+
+        # Without api_key: tls=None maps to tls=False; tls=True forwards tls=True.
+        with patch(
+            "run_state.client.Client.connect", new=AsyncMock(return_value=fake_client)
+        ) as mock_plain:
+            assert await connect("temporal:7233", "default", conv) is fake_client
+            mock_plain.assert_awaited_once_with(
+                "temporal:7233",
+                namespace="default",
+                data_converter=conv,
+                tls=False,
+                connect_timeout=None,
+                api_key=None,
+            )
+
+        with patch(
+            "run_state.client.Client.connect", new=AsyncMock(return_value=fake_client)
+        ) as mock_tls:
+            assert (
+                await connect("temporal:7233", "default", conv, tls=True) is fake_client
+            )
+            mock_tls.assert_awaited_once_with(
+                "temporal:7233",
+                namespace="default",
+                data_converter=conv,
+                tls=True,
+                connect_timeout=None,
+                api_key=None,
+            )
 
         tls_cfg = TLSConfig()
         with patch(
@@ -1328,11 +1531,17 @@ class TestClientFactory:
             result = await handle.result()
             assert result == f"activity-saw:{input_secret}"
 
-            # Inspect raw history bytes and raw memo payloads (un-decoded).
+            # Inspect raw protobuf Payload objects in history (not just base64 JSON).
             history = await handle.fetch_history()
-            raw_history = history.to_json()
-            assert input_secret not in raw_history
-            assert memo_secret not in raw_history
+            history_payloads = [
+                p for ev in history.events for p in _iter_proto_payloads(ev)
+            ]
+            assert len(history_payloads) >= 2
+            for p in history_payloads:
+                assert p.metadata.get("encoding") == ENCODING_METADATA
+                raw_p = p.SerializeToString()
+                assert input_secret.encode() not in raw_p
+                assert memo_secret.encode() not in raw_p
 
             desc = await handle.describe()
             raw_memo_bytes = b"".join(
@@ -1355,8 +1564,23 @@ class TestClientFactory:
             assert len(mem_s3.stored) >= 1
             for stored_bytes in mem_s3.stored.values():
                 assert b"PLANTED_LARGE_SECRET_DELTA_" not in stored_bytes
-            large_history = (await large_handle.fetch_history()).to_json()
-            assert "PLANTED_LARGE_SECRET_DELTA_" not in large_history
+            large_history = await large_handle.fetch_history()
+            large_payloads = [
+                p for ev in large_history.events for p in _iter_proto_payloads(ev)
+            ]
+            assert len(large_payloads) >= 2
+            for p in large_payloads:
+                assert b"PLANTED_LARGE_SECRET_DELTA_" not in p.SerializeToString()
+
+            # Real S3StorageDriver keys are deleted by delete_run via wt/ discovery,
+            # while another run's objects remain untouched.
+            mem_s3.stored["runs/run-other/keep-1"] = b"keep"
+            deleted = await objects.delete_run(
+                "run-large-1", namespace=env.client.namespace
+            )
+            assert deleted >= 1
+            assert not any("run-large-1" in k for k in mem_s3.stored)
+            assert "runs/run-other/keep-1" in mem_s3.stored
 
             # 3) Failing workflow with secret in error message: withheld from history.
             fail_handle = await env.client.start_workflow(
@@ -1371,3 +1595,266 @@ class TestClientFactory:
             fail_history = (await fail_handle.fetch_history()).to_json()
             assert error_secret not in fail_history
             assert WITHHELD in fail_history
+
+
+class TestEdgeCasesAndHardening:
+    def test_keyring_header_and_from_file_oserror_edge_cases(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ring = KeyRing.from_mapping("k1", {"k1": _KEY_A})
+        # key_id_len == 0, key_id_len == 65 (> MAX_KEY_ID_LEN), non-ASCII key_id, invalid regex key_id.
+        for bad_token in (
+            bytes((1, 0)) + b"\x00" * 30,
+            bytes((1, 65)) + b"a" * 65 + b"\x00" * 28,
+            bytes((1, 2)) + b"\xff\xfe" + b"\x00" * 28,
+            bytes((1, 2)) + b"k:" + b"\x00" * 28,
+        ):
+            with pytest.raises(OpenError):
+                ring.open(bad_token)
+
+        # Wrong key length / non-bytes in from_mapping.
+        with pytest.raises(KeyRingError):
+            KeyRing.from_mapping("k1", {"k1": b"short"})
+        bad_val: Any = "not-bytes"
+        with pytest.raises(KeyRingError):
+            KeyRing.from_mapping("k1", {"k1": bad_val})
+
+        # OSError during from_file fails closed with KeyRingError.
+        key_file = tmp_path / "unreadable.json"
+        key_file.write_text("{}", "utf-8")
+
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise PermissionError("denied")
+
+        monkeypatch.setattr(Path, "open", _boom)
+        with pytest.raises(KeyRingError) as exc_info:
+            KeyRing.from_file(key_file)
+        assert "denied" not in str(exc_info.value)
+
+    def test_s3_percent_encode_special_and_utf8_chars(self) -> None:
+        from run_state.objects import _s3_percent_encode
+
+        assert _s3_percent_encode("ns/with:space%20") == "ns%2Fwith%3Aspace%2520"
+        assert _s3_percent_encode("caf\u00e9") == "caf%C3%A9"
+        assert _s3_percent_encode("safe-Name_1.0!*'()") == "safe-Name_1.0!*'()"
+
+    @pytest.mark.asyncio
+    async def test_truncated_streaming_body_retries_as_incomplete_read(self) -> None:
+        ring = KeyRing.from_mapping("k1", {"k1": _KEY_A})
+        s3 = _make_s3_client()
+        objects = RunObjects(s3, "run-state", ring, initial_backoff=0.001)
+        key = "runs/run-1/out-1"
+        sealed = ring.seal(
+            b"recovered-after-truncation", aad=f"run-object-v1:{key}".encode()
+        )
+        ref = ObjectRef(
+            key=key,
+            mac=ring.mac(b"recovered-after-truncation"),
+            size=len(b"recovered-after-truncation"),
+        )
+        # First response declares Content-Length=100 but only yields 10 bytes -> IncompleteReadError -> retry.
+        truncated_body = StreamingBody(BytesIO(b"0123456789"), content_length=100)
+        full_body = StreamingBody(BytesIO(sealed), content_length=len(sealed))
+        waits: list[int] = []
+        with Stubber(s3) as stubber:
+            stubber.add_response(
+                "get_object",
+                {"Body": truncated_body},
+                {"Bucket": "run-state", "Key": key},
+            )
+            stubber.add_response(
+                "get_object",
+                {"Body": full_body},
+                {"Bucket": "run-state", "Key": key},
+            )
+            got = await objects.get(
+                ref, "run-1", deadline=5.0, waiting=lambda: waits.append(1)
+            )
+        assert got == b"recovered-after-truncation"
+        assert waits == [1]
+
+    @pytest.mark.asyncio
+    async def test_objects_error_classification_init_bounds_and_non_bytes_body(
+        self,
+    ) -> None:
+        ring = KeyRing.from_mapping("k1", {"k1": _KEY_A})
+        s3 = _make_s3_client()
+
+        # __init__ validation bounds.
+        with pytest.raises(ValueError):
+            RunObjects(s3, "   ", ring)
+        with pytest.raises(ValueError):
+            RunObjects(s3, "run-state", ring, max_bytes=0)
+        with pytest.raises(ValueError):
+            RunObjects(s3, "run-state", ring, default_deadline=-1.0)
+        with pytest.raises(ValueError):
+            RunObjects(s3, "run-state", ring, initial_backoff=0.0)
+
+        objects = RunObjects(s3, "run-state", ring, initial_backoff=0.001)
+        # Negative ObjectRef.size rejected before S3 call.
+        neg_ref = ObjectRef(key="runs/run-1/out-1", mac=ring.mac(b"x"), size=-1)
+        with Stubber(s3), pytest.raises(ObjectIntegrityError):
+            await objects.get(neg_ref, "run-1")
+
+        # HTTP 400 fails immediately without retry.
+        ref = ObjectRef(key="runs/run-1/out-1", mac=ring.mac(b"x"), size=1)
+        waits: list[int] = []
+        with Stubber(s3) as stubber:
+            stubber.add_client_error(
+                "get_object", service_error_code="InvalidRequest", http_status_code=400
+            )
+            with pytest.raises(RunObjectError):
+                await objects.get(ref, "run-1", waiting=lambda: waits.append(1))
+        assert waits == []
+
+        # HTTP 429 / SlowDown retries and succeeds.
+        sealed = ring.seal(b"x", aad=b"run-object-v1:runs/run-1/out-1")
+        with Stubber(s3) as stubber:
+            stubber.add_client_error(
+                "get_object", service_error_code="SlowDown", http_status_code=429
+            )
+            stubber.add_response(
+                "get_object",
+                {"Body": BytesIO(sealed)},
+                {"Bucket": "run-state", "Key": "runs/run-1/out-1"},
+            )
+            assert (
+                await objects.get(
+                    ref, "run-1", deadline=5.0, waiting=lambda: waits.append(1)
+                )
+                == b"x"
+            )
+        assert waits == [1]
+
+        # Stdlib ssl.SSLError fails immediately without retry.
+        waits.clear()
+        with (
+            patch.object(s3, "get_object", side_effect=ssl.SSLError("tls fail")),
+            pytest.raises(RunObjectError),
+        ):
+            await objects.get(ref, "run-1", waiting=lambda: waits.append(1))
+        assert waits == []
+
+        # Non-bytes body rejected.
+        class _BadBody:
+            def read(self, _n: int = -1) -> Any:
+                return "not-bytes"
+
+            def close(self) -> None:
+                pass
+
+        with (
+            patch.object(s3, "get_object", return_value={"Body": _BadBody()}),
+            pytest.raises(ObjectIntegrityError),
+        ):
+            await objects.get(ref, "run-1")
+
+        # Empty bucket returns [].
+        with Stubber(s3) as stubber:
+            stubber.add_response(
+                "list_objects_v2",
+                {"IsTruncated": False},
+                {"Bucket": "run-state", "Prefix": "runs/"},
+            )
+            assert await objects.list_runs() == []
+
+    @pytest.mark.asyncio
+    async def test_delete_run_discovers_workflow_types_and_deduplicates_null(
+        self,
+    ) -> None:
+        ring = KeyRing.from_mapping("k1", {"k1": _KEY_A})
+        s3 = _make_s3_client()
+        objects = RunObjects(s3, "run-state", ring, temporal_namespace="ns/1")
+        now = datetime.datetime(2026, 12, 29, 12, 0, tzinfo=datetime.UTC)
+
+        with Stubber(s3) as stubber:
+            stubber.add_response(
+                "list_objects_v2",
+                {"IsTruncated": False},
+                {"Bucket": "run-state", "Prefix": "runs/run-1/"},
+            )
+            # Delimiter discovery returns two workflow types; wt/null/ is appended automatically.
+            stubber.add_response(
+                "list_objects_v2",
+                {
+                    "IsTruncated": False,
+                    "CommonPrefixes": [
+                        {"Prefix": "v0/ns/ns%2F1/wt/RunWorkflow/"},
+                        {"Prefix": "v0/ns/ns%2F1/wt/AgentWorkflow/"},
+                    ],
+                },
+                {
+                    "Bucket": "run-state",
+                    "Prefix": "v0/ns/ns%2F1/wt/",
+                    "Delimiter": "/",
+                },
+            )
+            for wt in ("RunWorkflow", "AgentWorkflow", "null"):
+                key = f"v0/ns/ns%2F1/wt/{wt}/wi/run-1/ri/r1/d/sha256/aa"
+                stubber.add_response(
+                    "list_objects_v2",
+                    {
+                        "IsTruncated": False,
+                        "Contents": [{"Key": key, "LastModified": now}],
+                    },
+                    {
+                        "Bucket": "run-state",
+                        "Prefix": f"v0/ns/ns%2F1/wt/{wt}/wi/run-1/",
+                    },
+                )
+                stubber.add_response(
+                    "delete_objects",
+                    {"Deleted": [{"Key": key}]},
+                    {
+                        "Bucket": "run-state",
+                        "Delete": {"Objects": [{"Key": key}], "Quiet": True},
+                    },
+                )
+            assert await objects.delete_run("run-1") == 3
+
+        # Explicit workflow_type="null" deduplicates so wt/null/ is only listed once.
+        with Stubber(s3) as stubber:
+            stubber.add_response(
+                "list_objects_v2",
+                {"IsTruncated": False},
+                {"Bucket": "run-state", "Prefix": "runs/run-1/"},
+            )
+            stubber.add_response(
+                "list_objects_v2",
+                {"IsTruncated": False},
+                {
+                    "Bucket": "run-state",
+                    "Prefix": "v0/ns/ns%2F1/wt/null/wi/run-1/",
+                },
+            )
+            assert await objects.delete_run("run-1", workflow_type="null") == 0
+
+    @pytest.mark.asyncio
+    async def test_shared_deadline_bounds_multi_page_list_runs(self) -> None:
+        ring = KeyRing.from_mapping("k1", {"k1": _KEY_A})
+        s3 = _make_s3_client()
+        objects = RunObjects(
+            s3, "run-state", ring, initial_backoff=0.02, max_backoff=0.05
+        )
+        now = datetime.datetime(2026, 12, 29, 12, 0, tzinfo=datetime.UTC)
+
+        with Stubber(s3) as stubber:
+            stubber.add_response(
+                "list_objects_v2",
+                {
+                    "IsTruncated": True,
+                    "NextContinuationToken": "p2",
+                    "Contents": [{"Key": "runs/run-1/a", "LastModified": now}],
+                },
+                {"Bucket": "run-state", "Prefix": "runs/"},
+            )
+            stubber.add_client_error(
+                "list_objects_v2",
+                service_error_code="ServiceUnavailable",
+                http_status_code=503,
+            )
+            # With deadline=0.0, page 2 fails immediately after its first 503 without retrying.
+            waits: list[int] = []
+            with pytest.raises(RunObjectError):
+                await objects.list_runs(deadline=0.0, waiting=lambda: waits.append(1))
+        assert waits == []

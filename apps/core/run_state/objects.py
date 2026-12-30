@@ -48,6 +48,9 @@ DEFAULT_INITIAL_BACKOFF_SECONDS: Final = 0.5
 DEFAULT_DEADLINE_SECONDS: Final = 60.0
 _DELETE_BATCH_SIZE: Final = 1000
 _OBJECT_AAD_PREFIX: Final = "run-object-v1:"
+_OBJECT_KEY_MAC_PREFIX: Final = b"run-object-key-v1:"
+_OFFLOAD_THRESHOLD_BYTES: Final = 64 * 1024
+_READ_CHUNK_BYTES: Final = 256 * 1024
 _MAX_ENVELOPE_OVERHEAD: Final = 2 + MAX_KEY_ID_LEN + NONCE_BYTES + TAG_BYTES
 
 _RUN_ID_RE: Final = re.compile(r"[A-Za-z0-9._-]{1,128}")
@@ -109,7 +112,7 @@ def default_s3_config(
     connect_timeout: float = CONNECT_TIMEOUT_SECONDS,
     read_timeout: float = READ_TIMEOUT_SECONDS,
 ) -> Config:
-    """Return a botocore Config with 5 s connect, 30 s read timeouts, and single attempt."""
+    """Return a botocore Config (defaulting to 5 s connect, 30 s read) with single attempt."""
     return Config(
         connect_timeout=connect_timeout,
         read_timeout=read_timeout,
@@ -176,6 +179,20 @@ def _object_aad(key: str) -> bytes:
     return f"{_OBJECT_AAD_PREFIX}{key}".encode()
 
 
+def _key_suffix_input(run_id: str, name: str, data: bytes) -> bytes:
+    """Frame ``(run_id, name, data)`` unambiguously so S3 key suffixes do not leak cross-run equality."""
+    run_bytes = run_id.encode("utf-8")
+    name_bytes = name.encode("utf-8")
+    return (
+        _OBJECT_KEY_MAC_PREFIX
+        + len(run_bytes).to_bytes(4, "big")
+        + run_bytes
+        + len(name_bytes).to_bytes(4, "big")
+        + name_bytes
+        + data
+    )
+
+
 def _classify_client_error(exc: ClientError) -> tuple[bool, RunObjectError]:
     """Return ``(is_retryable, sanitized_error)`` for a botocore ClientError."""
     response = exc.response if isinstance(exc.response, Mapping) else None
@@ -197,18 +214,31 @@ def _classify_client_error(exc: ClientError) -> tuple[bool, RunObjectError]:
 
 
 def _read_body_bounded(body: Any, max_bytes: int) -> bytes:
-    """Read an S3 StreamingBody up to ``max_bytes`` bytes, closing it afterwards."""
+    """Read an S3 StreamingBody up to ``max_bytes`` bytes until EOF, closing it afterwards.
+
+    Reads in chunks until EOF so botocore's ``StreamingBody._verify_content_length()``
+    executes and raises retryable ``IncompleteReadError`` on truncated HTTP responses.
+    """
+    chunks: list[bytes] = []
+    total = 0
     try:
-        data = body.read(max_bytes + 1)
+        while True:
+            remaining = (max_bytes + 1) - total
+            chunk_size = min(_READ_CHUNK_BYTES, remaining)
+            chunk = body.read(chunk_size)
+            if not isinstance(chunk, bytes):
+                raise ObjectIntegrityError("object storage returned non-bytes body")
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ObjectIntegrityError("stored object exceeds maximum allowed size")
+            chunks.append(chunk)
     finally:
         close = getattr(body, "close", None)
         if callable(close):
             close()
-    if not isinstance(data, bytes):
-        raise ObjectIntegrityError("object storage returned non-bytes body")
-    if len(data) > max_bytes:
-        raise ObjectIntegrityError("stored object exceeds maximum allowed size")
-    return data
+    return b"".join(chunks)
 
 
 class RunObjects(S3StorageDriverClient):
@@ -266,18 +296,25 @@ class RunObjects(S3StorageDriverClient):
         """Return no diagnostic metadata so S3Driver errors never leak configuration."""
         return {}
 
+    def _compute_end_time(self, deadline: float | None) -> float:
+        loop = asyncio.get_running_loop()
+        limit = self._default_deadline if deadline is None else deadline
+        return loop.time() + max(0.0, limit)
+
     async def _run_with_retry(
         self,
         fn: Callable[..., Any],
         /,
         *args: Any,
         deadline: float | None = None,
+        end_time: float | None = None,
         waiting: WaitingCallback | None = None,
         **kwargs: Any,
     ) -> Any:
         loop = asyncio.get_running_loop()
-        limit = self._default_deadline if deadline is None else deadline
-        end_time = loop.time() + max(0.0, limit)
+        resolved_end = (
+            self._compute_end_time(deadline) if end_time is None else end_time
+        )
         delay = self._initial_backoff
 
         while True:
@@ -295,7 +332,7 @@ class RunObjects(S3StorageDriverClient):
             except BotoCoreError:
                 raise RunObjectError("object storage client error") from None
 
-            remaining = end_time - loop.time()
+            remaining = resolved_end - loop.time()
             if remaining <= 0:
                 raise last_error from None
 
@@ -304,13 +341,37 @@ class RunObjects(S3StorageDriverClient):
                 if inspect.isawaitable(res):
                     await res
 
-            remaining = end_time - loop.time()
+            remaining = resolved_end - loop.time()
             if remaining <= 0:
                 raise last_error from None
 
             pause = min(remaining, random.uniform(delay / 2, delay))
             await asyncio.sleep(pause)
             delay = min(self._max_backoff, delay * 2)
+
+    def _prepare_put(
+        self, valid_run_id: str, valid_name: str, data: bytes
+    ) -> tuple[str, str, bytes]:
+        mac = self._keys.mac(data)
+        key_mac = self._keys.mac(_key_suffix_input(valid_run_id, valid_name, data))
+        digest = key_mac.split(":", 1)[1]
+        key = f"runs/{valid_run_id}/{valid_name}-{digest}"
+        sealed = self._keys.seal(data, aad=_object_aad(key))
+        return key, mac, sealed
+
+    def _open_and_verify(self, sealed: bytes, ref: ObjectRef) -> bytes:
+        try:
+            plaintext = self._keys.open(sealed, aad=_object_aad(ref.key))
+        except OpenError:
+            raise ObjectIntegrityError("run object authentication failed") from None
+
+        if len(plaintext) > self._max_bytes:
+            raise ObjectIntegrityError("run object exceeds maximum allowed size")
+        if not self._keys.mac_matches(plaintext, ref.mac):
+            raise ObjectIntegrityError("run object MAC mismatch")
+        if len(plaintext) != ref.size:
+            raise ObjectIntegrityError("run object size mismatch")
+        return plaintext
 
     async def put(
         self,
@@ -321,7 +382,7 @@ class RunObjects(S3StorageDriverClient):
         deadline: float | None = None,
         waiting: WaitingCallback | None = None,
     ) -> ObjectRef:
-        """Seal ``data`` and store it at ``runs/<run_id>/<name>-<mac_digest>``."""
+        """Seal ``data`` and store it at ``runs/<run_id>/<name>-<scoped_digest>``."""
         valid_run_id = _validate_run_id(run_id)
         valid_name = _validate_object_name(name)
         if not isinstance(data, bytes):
@@ -329,10 +390,12 @@ class RunObjects(S3StorageDriverClient):
         if len(data) > self._max_bytes:
             raise OutputTooLarge("run object exceeds maximum allowed size")
 
-        mac = self._keys.mac(data)
-        digest = mac.split(":", 1)[1]
-        key = f"runs/{valid_run_id}/{valid_name}-{digest}"
-        sealed = self._keys.seal(data, aad=_object_aad(key))
+        if len(data) >= _OFFLOAD_THRESHOLD_BYTES:
+            key, mac, sealed = await asyncio.to_thread(
+                self._prepare_put, valid_run_id, valid_name, data
+            )
+        else:
+            key, mac, sealed = self._prepare_put(valid_run_id, valid_name, data)
 
         await self._run_with_retry(
             self._client.put_object,
@@ -373,24 +436,16 @@ class RunObjects(S3StorageDriverClient):
             deadline=deadline,
             waiting=waiting,
         )
-        try:
-            plaintext = self._keys.open(sealed, aad=_object_aad(ref.key))
-        except OpenError:
-            raise ObjectIntegrityError("run object authentication failed") from None
-
-        if len(plaintext) > self._max_bytes:
-            raise ObjectIntegrityError("run object exceeds maximum allowed size")
-        if not self._keys.mac_matches(plaintext, ref.mac):
-            raise ObjectIntegrityError("run object MAC mismatch")
-        if len(plaintext) != ref.size:
-            raise ObjectIntegrityError("run object size mismatch")
-        return plaintext
+        if len(sealed) >= _OFFLOAD_THRESHOLD_BYTES:
+            return await asyncio.to_thread(self._open_and_verify, sealed, ref)
+        return self._open_and_verify(sealed, ref)
 
     async def _iter_objects(
         self,
         prefix: str,
         *,
-        deadline: float | None = None,
+        start_after: str | None = None,
+        end_time: float,
         waiting: WaitingCallback | None = None,
     ) -> AsyncIterator[Mapping[str, Any]]:
         token: str | None = None
@@ -398,9 +453,11 @@ class RunObjects(S3StorageDriverClient):
             list_kwargs: dict[str, Any] = {"Bucket": self._bucket, "Prefix": prefix}
             if token is not None:
                 list_kwargs["ContinuationToken"] = token
+            elif start_after is not None:
+                list_kwargs["StartAfter"] = start_after
             page = await self._run_with_retry(
                 self._client.list_objects_v2,
-                deadline=deadline,
+                end_time=end_time,
                 waiting=waiting,
                 **list_kwargs,
             )
@@ -415,11 +472,48 @@ class RunObjects(S3StorageDriverClient):
                 )
             token = next_token
 
+    async def _list_common_prefixes(
+        self,
+        prefix: str,
+        *,
+        end_time: float,
+        waiting: WaitingCallback | None = None,
+    ) -> list[str]:
+        prefixes: list[str] = []
+        token: str | None = None
+        while True:
+            list_kwargs: dict[str, Any] = {
+                "Bucket": self._bucket,
+                "Prefix": prefix,
+                "Delimiter": "/",
+            }
+            if token is not None:
+                list_kwargs["ContinuationToken"] = token
+            page = await self._run_with_retry(
+                self._client.list_objects_v2,
+                end_time=end_time,
+                waiting=waiting,
+                **list_kwargs,
+            )
+            for entry in page.get("CommonPrefixes") or []:
+                cp = entry.get("Prefix")
+                if isinstance(cp, str) and cp.startswith(prefix):
+                    prefixes.append(cp)
+            if not page.get("IsTruncated"):
+                break
+            next_token = page.get("NextContinuationToken")
+            if not isinstance(next_token, str) or not next_token or next_token == token:
+                raise RunObjectError(
+                    "object storage truncated listing without a new continuation token"
+                )
+            token = next_token
+        return prefixes
+
     async def _delete_prefix(
         self,
         prefix: str,
         *,
-        deadline: float | None = None,
+        end_time: float,
         waiting: WaitingCallback | None = None,
     ) -> int:
         deleted = 0
@@ -434,7 +528,7 @@ class RunObjects(S3StorageDriverClient):
                 self._client.delete_objects,
                 Bucket=self._bucket,
                 Delete=payload,
-                deadline=deadline,
+                end_time=end_time,
                 waiting=waiting,
             )
             errors = resp.get("Errors") or []
@@ -449,7 +543,7 @@ class RunObjects(S3StorageDriverClient):
             return len(batch)
 
         async for item in self._iter_objects(
-            prefix, deadline=deadline, waiting=waiting
+            prefix, end_time=end_time, waiting=waiting
         ):
             key = item.get("Key")
             if isinstance(key, str) and key.startswith(prefix):
@@ -471,27 +565,49 @@ class RunObjects(S3StorageDriverClient):
         deadline: float | None = None,
         waiting: WaitingCallback | None = None,
     ) -> int:
-        """Delete all objects for ``run_id`` under ``runs/<run_id>/`` and Temporal external storage."""
+        """Delete objects for ``run_id`` under ``runs/<run_id>/`` and workflow-scoped Temporal prefixes.
+
+        When ``namespace`` (or ``self._temporal_namespace``) is set:
+        - If ``workflow_type`` is provided, deletes ``v0/ns/<ns>/wt/<wt>/wi/<run_id>/`` and
+          ``v0/ns/<ns>/wt/null/wi/<run_id>/`` (Temporal's ``S3StorageDriver`` writes
+          client-originated signals/queries/updates under ``wt/null``).
+        - If ``workflow_type`` is omitted, discovers all ``v0/ns/<ns>/wt/*/`` prefixes via
+          ``Delimiter="/"`` and deletes ``<wt_prefix>wi/<run_id>/`` for every discovered type
+          (plus ``wt/null``).
+
+        Activity heartbeats (>= external storage threshold, under ``at/``) and >1,024-byte
+        fallback keys (under ``v0/ns/<ns>/d/sha256/``) do not carry ``run_id`` in S3 keys
+        and are left to bucket lifecycle rules / maintenance sweeps.
+        """
         valid_run_id = _validate_run_id(run_id)
         ns = self._temporal_namespace if namespace is None else namespace
         wt = self._temporal_workflow_type if workflow_type is None else workflow_type
         if wt and not ns:
             raise ValueError("workflow_type requires namespace for delete_run")
+        end_time = self._compute_end_time(deadline)
         deleted = await self._delete_prefix(
-            f"runs/{valid_run_id}/", deadline=deadline, waiting=waiting
+            f"runs/{valid_run_id}/", end_time=end_time, waiting=waiting
         )
         if ns:
             enc_ns = _s3_percent_encode(ns)
             enc_run_id = _s3_percent_encode(valid_run_id)
-            workflow_types: list[str] = []
+            wt_root = f"v0/ns/{enc_ns}/wt/"
+            null_prefix = f"{wt_root}null/"
+            wt_prefixes: list[str] = []
             if wt:
-                workflow_types.append(_s3_percent_encode(wt))
-            if "null" not in workflow_types:
-                workflow_types.append("null")
-            for enc_wt in workflow_types:
-                temporal_prefix = f"v0/ns/{enc_ns}/wt/{enc_wt}/wi/{enc_run_id}/"
+                wt_prefixes.append(f"{wt_root}{_s3_percent_encode(wt)}/")
+            else:
+                wt_prefixes.extend(
+                    await self._list_common_prefixes(
+                        wt_root, end_time=end_time, waiting=waiting
+                    )
+                )
+            if null_prefix not in wt_prefixes:
+                wt_prefixes.append(null_prefix)
+            for wt_prefix in wt_prefixes:
+                temporal_prefix = f"{wt_prefix}wi/{enc_run_id}/"
                 deleted += await self._delete_prefix(
-                    temporal_prefix, deadline=deadline, waiting=waiting
+                    temporal_prefix, end_time=end_time, waiting=waiting
                 )
         return deleted
 
@@ -502,11 +618,22 @@ class RunObjects(S3StorageDriverClient):
         deadline: float | None = None,
         waiting: WaitingCallback | None = None,
     ) -> list[RunObjectSummary]:
-        """Page through runs in ``runs/`` with each run's newest object timestamp."""
+        """Scan all S3 listing pages under ``runs/`` and return matching runs sorted by ``run_id``.
+
+        Each summary carries the run's newest ``LastModified`` timestamp. When ``after`` is
+        provided, uses S3 ``StartAfter`` (without a trailing slash so IDs sharing a prefix
+        with ``-`` or ``.`` are not skipped) and filters out ``run_id <= after`` during scan.
+        """
+        if after is not None:
+            _validate_run_id(after)
+        end_time = self._compute_end_time(deadline)
         newest: dict[str, datetime.datetime] = {}
 
         async for item in self._iter_objects(
-            "runs/", deadline=deadline, waiting=waiting
+            "runs/",
+            start_after=f"runs/{after}" if after is not None else None,
+            end_time=end_time,
+            waiting=waiting,
         ):
             key = item.get("Key")
             modified = item.get("LastModified")
@@ -516,6 +643,8 @@ class RunObjects(S3StorageDriverClient):
             if len(parts) < 3 or parts[0] != "runs" or not parts[1]:
                 continue
             rid = parts[1]
+            if after is not None and rid <= after:
+                continue
             prev = newest.get(rid)
             if prev is None or modified > prev:
                 newest[rid] = modified
@@ -523,7 +652,6 @@ class RunObjects(S3StorageDriverClient):
         return [
             RunObjectSummary(run_id=rid, newest_modified=newest[rid])
             for rid in sorted(newest)
-            if after is None or rid > after
         ]
 
     # --- S3StorageDriverClient implementation for Temporal ExternalStorage ---
@@ -570,24 +698,3 @@ class RunObjects(S3StorageDriverClient):
             return _read_body_bounded(response["Body"], MAX_EXTERNAL_PAYLOAD_BYTES)
 
         return await self._run_with_retry(_fetch)
-
-
-__all__ = [
-    "CONNECT_TIMEOUT_SECONDS",
-    "DEFAULT_DEADLINE_SECONDS",
-    "DEFAULT_INITIAL_BACKOFF_SECONDS",
-    "MAX_BACKOFF_SECONDS",
-    "MAX_EXTERNAL_PAYLOAD_BYTES",
-    "MAX_OBJECT_BYTES",
-    "READ_TIMEOUT_SECONDS",
-    "ObjectAccessDenied",
-    "ObjectIntegrityError",
-    "ObjectNotFound",
-    "OutputTooLarge",
-    "RunObjectError",
-    "RunObjectSummary",
-    "RunObjects",
-    "WaitingCallback",
-    "create_s3_client",
-    "default_s3_config",
-]

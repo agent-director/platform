@@ -7,6 +7,7 @@ representation ever includes key material or payload content.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -24,7 +25,13 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from temporalio.api.common.v1 import Payload
-from temporalio.converter import PayloadCodec
+from temporalio.converter import (
+    ActivitySerializationContext,
+    PayloadCodec,
+    SerializationContext,
+    WithSerializationContext,
+    WorkflowSerializationContext,
+)
 
 KEY_BYTES: Final = 32
 NONCE_BYTES: Final = 12
@@ -32,13 +39,14 @@ TAG_BYTES: Final = 16
 FORMAT_VERSION: Final = 1
 MAX_KEY_FILE_BYTES: Final = 1024 * 1024
 MAX_KEY_ID_LEN: Final = 64
+_OFFLOAD_THRESHOLD_BYTES: Final = 64 * 1024
 
 ENCODING_METADATA: Final = b"binary/agent-director-run-state-v1"
 _TEMPORAL_PAYLOAD_AAD: Final = b"temporal-payload-v1"
 _ENC_INFO_PREFIX: Final = b"agent-director:run-state:aes256gcm:v1:"
 _MAC_INFO_PREFIX: Final = b"agent-director:run-state:hmac-sha256:v1:"
 
-_KEY_ID_RE: Final = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_KEY_ID_RE: Final = re.compile(rf"[A-Za-z0-9._-]{{1,{MAX_KEY_ID_LEN}}}")
 _HEX_DIGEST_RE: Final = re.compile(r"[0-9a-f]{64}")
 
 
@@ -78,7 +86,9 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]
 
 def _validate_key_id(key_id: object) -> str:
     if not isinstance(key_id, str) or _KEY_ID_RE.fullmatch(key_id) is None:
-        raise KeyRingError("run-state key id must match [A-Za-z0-9._-]{1,64}")
+        raise KeyRingError(
+            f"run-state key id must match [A-Za-z0-9._-]{{1,{MAX_KEY_ID_LEN}}}"
+        )
     return key_id
 
 
@@ -245,7 +255,7 @@ class KeyRing:
 
         header = token[:header_len]
         nonce = token[2 + key_id_len : header_len]
-        ciphertext = token[header_len:]
+        ciphertext = memoryview(token)[header_len:]
         try:
             return derived.aesgcm.decrypt(nonce, ciphertext, header + aad)
         except InvalidTag:
@@ -277,28 +287,64 @@ class KeyRing:
         return hmac.compare_digest(actual, digest)
 
 
-class RunStateCodec(PayloadCodec):
-    """Temporal PayloadCodec that seals every payload and refuses unsealed payloads."""
+def _temporal_payload_aad(context: SerializationContext | None) -> bytes:
+    """Derive unambiguous AAD binding Temporal payloads to ``(namespace, workflow_id)``."""
+    if isinstance(
+        context, (WorkflowSerializationContext, ActivitySerializationContext)
+    ):
+        ns = context.namespace
+        wf_id = context.workflow_id or ""
+        if ns and wf_id:
+            ns_bytes = ns.encode("utf-8")
+            wf_bytes = wf_id.encode("utf-8")
+            return (
+                _TEMPORAL_PAYLOAD_AAD
+                + b":wf:"
+                + len(ns_bytes).to_bytes(4, "big")
+                + ns_bytes
+                + len(wf_bytes).to_bytes(4, "big")
+                + wf_bytes
+            )
+    return _TEMPORAL_PAYLOAD_AAD
 
-    def __init__(self, keys: KeyRing) -> None:
+
+class RunStateCodec(PayloadCodec, WithSerializationContext):
+    """Temporal PayloadCodec that seals every payload and refuses unsealed payloads.
+
+    Implements ``WithSerializationContext`` so workflow and activity payloads are bound
+    to ``(namespace, workflow_id)`` via AES-GCM associated data, preventing cross-run
+    ciphertext substitution.
+    """
+
+    def __init__(
+        self,
+        keys: KeyRing,
+        *,
+        context: SerializationContext | None = None,
+    ) -> None:
         self._keys = keys
+        self._aad = _temporal_payload_aad(context)
 
-    async def encode(self, payloads: Sequence[Payload]) -> list[Payload]:
+    def with_context(self, context: SerializationContext) -> RunStateCodec:  # pyrefly: ignore[missing-override-decorator]
+        """Return a codec bound to ``context``'s ``(namespace, workflow_id)`` AAD."""
+        return RunStateCodec(self._keys, context=context)
+
+    def _encode_sync(self, payloads: Sequence[Payload]) -> list[Payload]:
         encoded: list[Payload] = []
         for payload in payloads:
             raw = payload.SerializeToString()
-            sealed = self._keys.seal(raw, aad=_TEMPORAL_PAYLOAD_AAD)
+            sealed = self._keys.seal(raw, aad=self._aad)
             encoded.append(
                 Payload(metadata={"encoding": ENCODING_METADATA}, data=sealed)
             )
         return encoded
 
-    async def decode(self, payloads: Sequence[Payload]) -> list[Payload]:
+    def _decode_sync(self, payloads: Sequence[Payload]) -> list[Payload]:
         decoded: list[Payload] = []
         for payload in payloads:
             if payload.metadata.get("encoding") != ENCODING_METADATA:
                 raise OpenError("unsealed Temporal payload refused")
-            raw = self._keys.open(payload.data, aad=_TEMPORAL_PAYLOAD_AAD)
+            raw = self._keys.open(payload.data, aad=self._aad)
             inner = Payload()
             try:
                 inner.ParseFromString(raw)
@@ -306,3 +352,15 @@ class RunStateCodec(PayloadCodec):
                 raise OpenError("malformed decrypted Temporal payload") from None
             decoded.append(inner)
         return decoded
+
+    async def encode(self, payloads: Sequence[Payload]) -> list[Payload]:
+        total_bytes = sum(len(p.data) for p in payloads)
+        if total_bytes >= _OFFLOAD_THRESHOLD_BYTES:
+            return await asyncio.to_thread(self._encode_sync, payloads)
+        return self._encode_sync(payloads)
+
+    async def decode(self, payloads: Sequence[Payload]) -> list[Payload]:
+        total_bytes = sum(len(p.data) for p in payloads)
+        if total_bytes >= _OFFLOAD_THRESHOLD_BYTES:
+            return await asyncio.to_thread(self._decode_sync, payloads)
+        return self._decode_sync(payloads)
