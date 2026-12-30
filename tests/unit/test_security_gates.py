@@ -1113,6 +1113,7 @@ def test_hook_installation_and_parallel_priority_tiers() -> None:
     assert hooks["betterleaks"]["entry"] == "make scan-secrets-staged"
     assert hooks["pytest"]["entry"] == "make pytest-unit"
     assert hooks["pytest"]["stages"] == ["pre-push", "manual"]
+    assert hooks["pytest"]["always_run"] is True
     for name in (
         "betterleaks",
         "detect-private-key",
@@ -1164,12 +1165,21 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     assert "!{workspaceRoot}/libs/db/**/*.md" in python_ws
     assert "!{workspaceRoot}/libs/contracts/**/*.md" in python_ws
 
+    default_test_inputs = nx_cfg["targetDefaults"]["test"]["inputs"]
     contracts_proj = json.loads((ROOT / "libs/contracts/project.json").read_text())
     contracts_test_inputs = contracts_proj["targets"]["test"]["inputs"]
+    assert contracts_test_inputs[: len(default_test_inputs)] == default_test_inputs
     assert "{projectRoot}/README.md" in contracts_test_inputs
     assert contracts_test_inputs.index(
         "{projectRoot}/README.md"
     ) > contracts_test_inputs.index("pythonWorkspace")
+
+    core_proj = json.loads((ROOT / "apps/core/project.json").read_text())
+    core_test_inputs = core_proj["targets"]["test"]["inputs"]
+    assert core_test_inputs[: len(default_test_inputs)] == default_test_inputs
+    assert (
+        "{workspaceRoot}/charts/platform/files/litellm_config.yaml" in core_test_inputs
+    )
 
     nxignore = {
         line.strip()
@@ -1296,6 +1306,8 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
 
 
 def test_nx_cache_directory_is_shared_locally_and_workspace_local_in_ci() -> None:
+    # Probes pinned Nx 24 internal cache/DB resolution modules directly because
+    # Nx exposes no public CLI command to report its resolved shared layout.
     probe = (
         "const cd = require('./node_modules/nx/dist/src/utils/cache-directory'); "
         "const db = require('./node_modules/nx/dist/src/utils/db-connection'); "
@@ -1310,9 +1322,7 @@ def test_nx_cache_directory_is_shared_locally_and_workspace_local_in_ci() -> Non
 
     def run_probe(ci_value: str | None) -> dict[str, object]:
         env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in {"CI", "NX_CACHE_DIRECTORY", "NX_WORKSPACE_DATA_DIRECTORY"}
+            k: v for k, v in os.environ.items() if k != "CI" and not k.startswith("NX_")
         }
         if ci_value is not None:
             env["CI"] = ci_value
