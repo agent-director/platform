@@ -560,7 +560,7 @@ Approve the older version `<old>` with `--also <running>` and `--allow-older`, a
     --context <cluster> --release image-policy --all
   ```
   `emergency.yaml` is the permanent record, and `status` flags the entry as `PROBLEM: OVERDUE` once `review_by` passes.
-- **Last resort (report-only mode):** repeat step 4 with `--set enforcement.mode=report --set-string enforcement.reason="<why>"`. `status` exits 3 until you run the upgrade again without those flags.
+- **Last resort (report-only mode):** repeat step 4's `helm upgrade` with `--set enforcement.mode=report --set-string enforcement.reason="<why>"`, and pass `--allow-report` to step 4's `wait-active`. `status` exits 3 until you run the upgrade again without those flags.
 
 #### After a manual change to the binding
 If someone patched `validationActions` with `kubectl`, Helm loses ownership of the field and subsequent upgrades fail (even with `--force-conflicts`). Patch `validationActions` to exactly `["Audit"]` and immediately run the `image-policy` Helm upgrade from step 4, then `wait-active` and `status`:
