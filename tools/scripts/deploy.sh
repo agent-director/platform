@@ -611,11 +611,17 @@ print(identity.to_public())
 }
 
 kube_api_server_endpoints() {
-    local raw
-    raw=$(kube get endpointslice --namespace default --selector kubernetes.io/service-name=kubernetes -o json) \
-        || fail 'Could not read the EndpointSlices of Service kubernetes in namespace default.'
+    local require_cidrs="${1:-required}" raw
+    if ! raw=$(kube get endpointslice --namespace default --selector kubernetes.io/service-name=kubernetes -o json); then
+        if [[ "$require_cidrs" == optional ]]; then
+            printf '[]\t6443\n'
+            return 0
+        fi
+        fail 'Could not read the EndpointSlices of Service kubernetes in namespace default.'
+    fi
     run uv run --locked --no-sync python -c '
 import ipaddress, json, sys
+require_cidrs = sys.argv[1] != "optional"
 data = json.load(sys.stdin)
 cidrs = []
 seen = set()
@@ -631,32 +637,44 @@ for item in data.get("items") or []:
             if cidr not in seen:
                 seen.add(cidr)
                 cidrs.append(cidr)
-if not cidrs:
+if require_cidrs and not cidrs:
     sys.exit("No endpoint addresses found for Service kubernetes in namespace default.")
 https_ports = [p for is_https, p in ports if is_https]
 chosen_port = https_ports[0] if https_ports else (ports[0][1] if ports else 6443)
 encoded = json.dumps(cidrs, separators=(",", ":"))
 sys.stdout.write(f"{encoded}\t{chosen_port}\n")
-' <<< "$raw" || fail 'Could not determine networkPolicy.kubeApiServer.cidrs from Service kubernetes in namespace default.'
+' "$require_cidrs" <<< "$raw" || fail 'Could not determine networkPolicy.kubeApiServer.cidrs from Service kubernetes in namespace default.'
 }
 
-deploy_values_has_kube_api_field() {
-    [[ -n "${DEPLOY_VALUES:-}" && -f "$DEPLOY_VALUES" ]] || return 1
+deploy_values_kube_api_overrides() {
+    if [[ -z "${DEPLOY_VALUES:-}" || ! -f "$DEPLOY_VALUES" ]]; then
+        printf 'false\tfalse\n'
+        return 0
+    fi
     run uv run --locked --no-sync python -c '
 import sys, yaml
-with open(sys.argv[1], encoding="utf-8") as handle:
-    docs = [d for d in yaml.safe_load_all(handle) if isinstance(d, dict)]
-field = sys.argv[2]
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        docs = [d for d in yaml.safe_load_all(handle) if isinstance(d, dict)]
+except (OSError, yaml.YAMLError):
+    sys.stdout.write("false\tfalse\n")
+    sys.exit(0)
+has_cidrs = False
+has_port = False
 for data in docs:
-    section = (data.get("networkPolicy") or {}).get("kubeApiServer") or {}
-    val = section.get(field)
-    if field == "cidrs":
-        if isinstance(val, list) and len(val) > 0:
-            sys.exit(0)
-    elif val is not None:
-        sys.exit(0)
-sys.exit(1)
-' "$DEPLOY_VALUES" "$1"
+    netpol = data.get("networkPolicy")
+    if not isinstance(netpol, dict) or "kubeApiServer" not in netpol:
+        continue
+    section = netpol.get("kubeApiServer")
+    if not isinstance(section, dict):
+        continue
+    if "cidrs" in section:
+        val = section.get("cidrs")
+        has_cidrs = isinstance(val, list) and len(val) > 0
+    if "port" in section:
+        has_port = section.get("port") is not None
+sys.stdout.write(f"{str(has_cidrs).lower()}\t{str(has_port).lower()}\n")
+' "$DEPLOY_VALUES"
 }
 
 build_platform_options() {
@@ -682,12 +700,13 @@ build_platform_options() {
         platform_args+=(--set-json "dbMigrator.backupEncryption.recipients=[\"$recipient\"]")
     fi
     if [[ "$PROFILE" == full ]]; then
-        local has_cidrs=false has_port=false
-        if deploy_values_has_kube_api_field cidrs; then has_cidrs=true; fi
-        if deploy_values_has_kube_api_field port; then has_port=true; fi
+        local override_flags has_cidrs has_port
+        override_flags=$(deploy_values_kube_api_overrides)
+        IFS=$'\t' read -r has_cidrs has_port <<< "$override_flags"
         if [[ "$has_cidrs" == false || "$has_port" == false ]]; then
-            local kube_api_endpoints kube_api_cidrs kube_api_port
-            kube_api_endpoints=$(kube_api_server_endpoints)
+            local kube_api_endpoints kube_api_cidrs kube_api_port mode=required
+            if [[ "$has_cidrs" == true ]]; then mode=optional; fi
+            kube_api_endpoints=$(kube_api_server_endpoints "$mode")
             IFS=$'\t' read -r kube_api_cidrs kube_api_port <<< "$kube_api_endpoints"
             if [[ "$has_cidrs" == false ]]; then
                 platform_args+=(--set-json "networkPolicy.kubeApiServer.cidrs=$kube_api_cidrs")

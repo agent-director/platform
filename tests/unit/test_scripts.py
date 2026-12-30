@@ -4595,6 +4595,27 @@ def test_deploy_respects_kube_api_server_cidrs_in_deploy_values(
     assert "networkPolicy.kubeApiServer.port=443" in platform_upgrades[0]
     assert f"-f {override}" in platform_upgrades[0]
 
+    # When cidrs is provided, an EndpointSlice lookup failure falls back to default port 6443.
+    harness.env["FAIL_STAGE"] = "endpointslice"
+    fallback = harness.run("deploy.sh", "deploy")
+    assert fallback.returncode == 0, fallback.stderr
+
+    # Multi-doc last-document-wins: doc 2 clearing cidrs: [] re-enables discovery.
+    harness.env.pop("FAIL_STAGE", None)
+    override.write_text(
+        "---\nnetworkPolicy:\n  kubeApiServer:\n    cidrs:\n      - 10.20.30.40/32\n"
+        "---\nnetworkPolicy:\n  kubeApiServer:\n    cidrs: []\n",
+        encoding="utf-8",
+    )
+    cleared = harness.run("deploy.sh", "deploy")
+    assert cleared.returncode == 0, cleared.stderr
+    cleared_upgrades = [
+        cmd
+        for cmd in harness.commands
+        if cmd.startswith("helm upgrade --install release-unit charts/platform ")
+    ]
+    assert 'networkPolicy.kubeApiServer.cidrs=["10.0.0.1/32"]' in cleared_upgrades[-1]
+
 
 @pytest.mark.parametrize(
     ("env_updates", "expected_error"),

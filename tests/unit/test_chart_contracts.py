@@ -6693,6 +6693,23 @@ def test_token_guard_is_wired_only_on_the_frontend(chart_dir: str) -> None:
             "periodSeconds": 5,
             "failureThreshold": 720,
         }
+        guard_startup_seconds = (
+            guard["startupProbe"]["periodSeconds"]
+            * guard["startupProbe"]["failureThreshold"]
+        )
+        namespace_job = temporal_jobs(documents)[f"{RELEASE}-temporal-namespace-1"]
+        assert namespace_job["spec"]["activeDeadlineSeconds"] >= guard_startup_seconds
+        assert namespace_job["spec"]["activeDeadlineSeconds"] == guard_startup_seconds
+
+        longer_docs = render(
+            Path(chart_dir), {"temporal.schema.activeDeadlineSeconds": 4200}
+        )
+        assert (
+            temporal_jobs(longer_docs)[f"{RELEASE}-temporal-namespace-1"]["spec"][
+                "activeDeadlineSeconds"
+            ]
+            == 4200
+        )
         assert guard["readinessProbe"] == {
             "httpGet": {"path": "/ready", "port": "guard-probe"},
             "periodSeconds": 5,

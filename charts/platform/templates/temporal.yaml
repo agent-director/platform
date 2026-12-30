@@ -9,6 +9,9 @@
 {{- $roles := include "platform.temporalRoles" . | fromJsonArray -}}
 {{- $frontend := first $roles -}}
 {{- $metricsPort := include "platform.temporalMetricsPort" . | int -}}
+{{- $guardStartupPeriod := 5 -}}
+{{- $guardStartupThreshold := 720 -}}
+{{- $guardStartupSeconds := mul $guardStartupPeriod $guardStartupThreshold -}}
 {{- /* The servers read their certificates only at start, and the Secret can change under the same name. The checksum comes first in the merge, so podAnnotations cannot replace it. */ -}}
 {{- $serverAnnotations := merge (dict "checksum/temporal-tls" (include "platform.temporalInternodeTLSChecksum" .)) (deepCopy .Values.temporal.server.podAnnotations) -}}
 {{- $schemaStores := list
@@ -130,8 +133,8 @@ spec:
             httpGet:
               path: /started
               port: guard-probe
-            periodSeconds: 5
-            failureThreshold: 720
+            periodSeconds: {{ $guardStartupPeriod }}
+            failureThreshold: {{ $guardStartupThreshold }}
           readinessProbe:
             httpGet:
               path: /ready
@@ -398,7 +401,7 @@ metadata:
 spec:
   ttlSecondsAfterFinished: 86400
   backoffLimit: {{ .Values.temporal.schema.backoffLimit }}
-  activeDeadlineSeconds: {{ .Values.temporal.schema.activeDeadlineSeconds }}
+  activeDeadlineSeconds: {{ max (int .Values.temporal.schema.activeDeadlineSeconds) $guardStartupSeconds }}
   template:
     metadata:
       labels:
