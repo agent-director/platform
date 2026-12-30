@@ -182,6 +182,7 @@ from agent_director_db import cli, backup_types, migrate
 loaded = [m for m in sys.modules if m.startswith("agent_director_db.backup")]
 assert sorted(loaded) == ["agent_director_db.backup_types"], loaded
 assert "agent_director_db.restore_load" not in sys.modules
+assert "agent_director_db.offsite" not in sys.modules
 for name in ("pyrage", "boto3", "botocore", "cryptography", "ruamel"):
     assert name not in sys.modules, name
 """

@@ -677,3 +677,208 @@ def test_write_stderr_suppresses_broken_pipe() -> None:
         text=True,
     )
     assert result.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["upload"],
+        ["upload", "--from", "/s", "--tier", "invalid", "--credentials", "/c"],
+        ["upload", "--from", "/s", "--tier", "recent"],
+        [
+            "upload",
+            "--from",
+            "/s",
+            "--tier",
+            "recent",
+            "--credentials",
+            "/c",
+            "--timeout",
+            "0",
+        ],
+        [
+            "upload",
+            "--from",
+            "/s",
+            "--tier",
+            "recent",
+            "--credentials",
+            "/c",
+            "--proof",
+            "bogus",
+        ],
+        ["probe-target"],
+        ["probe-target", "--credentials", "/c"],
+        ["probe-target", "--credentials", "/c", "--bucket", "b", "--timeout", "inf"],
+    ],
+)
+def test_backup_upload_and_probe_invalid_arguments_exit_2(args: list[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["backup", *args])
+    assert excinfo.value.code == 2
+
+
+def test_backup_upload_daily_requires_monthly_bucket_and_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    creds = tmp_path / "creds"
+    creds.mkdir(mode=0o700)
+    (creds / "accessKey").write_text("ak\n", encoding="utf-8")
+    (creds / "secretKey").write_text("sk\n", encoding="utf-8")
+    src = tmp_path / "src"
+    src.mkdir(mode=0o700)
+    monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
+    monkeypatch.setenv("DB_BACKUP_BUCKET", "daily-bucket")
+    monkeypatch.delenv("DB_BACKUP_MONTHLY_BUCKET", raising=False)
+    code = cli.main(
+        [
+            "backup",
+            "upload",
+            "--from",
+            str(src),
+            "--tier",
+            "daily",
+            "--credentials",
+            str(creds),
+        ]
+    )
+    assert code == 1
+
+
+def test_backup_upload_happy_path_and_error_mappings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_director_db import offsite
+    from agent_director_db.backup_types import BackupUploadError
+
+    creds = tmp_path / "creds"
+    creds.mkdir(mode=0o700)
+    (creds / "accessKey").write_text("ak\n", encoding="utf-8")
+    (creds / "secretKey").write_text("sk\n", encoding="utf-8")
+    src = tmp_path / "src"
+    src.mkdir(mode=0o700)
+    monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
+    monkeypatch.setenv("DB_BACKUP_BUCKET", "recent-bucket")
+
+    def ok(_folder: object, _config: object) -> offsite.UploadReport:
+        return offsite.UploadReport(
+            tier="recent",
+            prefix="home/1/20261230T000000Z-abcdef12/",
+            uploads=(
+                offsite.TargetUpload(
+                    role="recent",
+                    bucket="recent-bucket",
+                    prefix="home/1/20261230T000000Z-abcdef12/",
+                    keys=("home/1/20261230T000000Z-abcdef12/platform.dump.age",),
+                ),
+            ),
+        )
+
+    base = [
+        "backup",
+        "upload",
+        "--from",
+        str(src),
+        "--tier",
+        "recent",
+        "--credentials",
+        str(creds),
+    ]
+    monkeypatch.setattr(offsite, "upload_set", ok)
+    assert cli.main(base) == 0
+
+    def upload_fail(_folder: object, _config: object) -> offsite.UploadReport:
+        raise BackupUploadError("boom")
+
+    monkeypatch.setattr(offsite, "upload_set", upload_fail)
+    assert cli.main(base) == 1
+
+    def lock_fail(_folder: object, _config: object) -> offsite.UploadReport:
+        raise LockTimeout("locked")
+
+    monkeypatch.setattr(offsite, "upload_set", lock_fail)
+    assert cli.main(base) == 75
+
+
+def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_director_db import offsite
+
+    creds = tmp_path / "creds"
+    creds.mkdir(mode=0o700)
+    (creds / "accessKey").write_text("ak\n", encoding="utf-8")
+    (creds / "secretKey").write_text("sk\n", encoding="utf-8")
+    monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
+    monkeypatch.setenv("DB_BACKUP_BUCKET", "must-be-ignored")
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["backup", "probe-target", "--credentials", str(creds)])
+    assert excinfo.value.code == 2
+
+    def fake_probe(**kwargs: object) -> offsite.ProbeReport:
+        assert kwargs["bucket"] == "throwaway-probe"
+        step = offsite.ProbeStep(status="ok", http_status=200)
+        return offsite.ProbeReport(
+            bucket="throwaway-probe",
+            prefix="probe-20261230T000000Z-12345678/",
+            versioning_enabled=True,
+            etag_matches_md5=True,
+            valid_md5_put=step,
+            bad_md5_put=offsite.ProbeStep(status="refused", http_status=400),
+            checksum_sha256_put=offsite.ProbeStep(status="refused", http_status=400),
+            if_none_match=offsite.ProbeStep(status="overwrote", http_status=200),
+            write_key_list=offsite.ProbeStep(status="denied", http_status=403),
+            write_key_get=offsite.ProbeStep(status="denied", http_status=403),
+            write_key_delete_version=offsite.ProbeStep(
+                status="denied", http_status=403
+            ),
+            overwrite_put=step,
+            delete_by_name=offsite.ProbeStep(status="hidden", http_status=200),
+            read_key_list_versions=None,
+            read_key_get_v1=None,
+            read_key_saw_v1=None,
+            recommended_proof="etag-md5",
+            recommended_if_none_match=False,
+            passed=True,
+        )
+
+    monkeypatch.setattr(offsite, "probe_target", fake_probe)
+    code = cli.main(
+        [
+            "backup",
+            "probe-target",
+            "--credentials",
+            str(creds),
+            "--bucket",
+            "throwaway-probe",
+        ]
+    )
+    assert code == 0
+    import json
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["bucket"] == "throwaway-probe"
+    assert payload["passed"] is True
+    assert payload["recommended_proof"] == "etag-md5"
+
+    def fake_probe_fail(**kwargs: object) -> offsite.ProbeReport:
+        report = fake_probe(**kwargs)
+        import dataclasses
+
+        return dataclasses.replace(report, passed=False)
+
+    monkeypatch.setattr(offsite, "probe_target", fake_probe_fail)
+    code_fail = cli.main(
+        [
+            "backup",
+            "probe-target",
+            "--credentials",
+            str(creds),
+            "--bucket",
+            "throwaway-probe",
+        ]
+    )
+    assert code_fail == 1

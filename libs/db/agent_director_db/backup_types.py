@@ -2,13 +2,23 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Protocol
 
 DEFAULT_DUMP_TIMEOUT_S = 600.0
+DEFAULT_UPLOAD_TIMEOUT_S = 600.0
 DEFAULT_BACKUP_LOCK_TIMEOUT_S = 300
 DEFAULT_CHECK_TIMEOUT_S = 1200.0
 DEFAULT_CHECK_MAX_BYTES = 2 * 1024**3
 DEFAULT_VIKUNJA_DATABASE = "vikunja"
+
+
+class UploadProof(StrEnum):
+    """How a single-request S3 PutObject upload is verified on a 2xx response."""
+
+    SHA256_ECHO = "sha256-echo"
+    ETAG_MD5 = "etag-md5"
+    CONTENT_MD5_ONLY = "content-md5-only"
 
 
 @dataclass(frozen=True)

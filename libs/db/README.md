@@ -41,6 +41,7 @@
 | `agent_director_db/backup.py` | `BackupConfig`, `PgDumpBackup`, `S3ObjectWriter`, `run_backup_selftest`, and the dump steps that `backup_set` shares, such as `check_server`, `dump_database` and `verify_archive` (needs the `ops` extra) |
 | `agent_director_db/backup_crypto.py` | Recipient validation, streaming age encryption and single-pass digests (needs the `ops` extra) |
 | `agent_director_db/backup_set.py` | `dump_set` and `seal_set` behind `director-db backup`, and the strict models of `facts.json`, `set.json` and `upload.json` (needs the `ops` extra; see "Backup sets") |
+| `agent_director_db/offsite.py` | `upload_set`, `probe_target`, `OffsiteProfile`, `B2_DEFAULT_PROFILE`, `OffsiteConfig`, `S3Credentials`, `Tier`, and `load_credentials` behind `director-db backup upload` and `backup probe-target` (needs the `ops` extra; see "Off-site copies") |
 | `agent_director_db/restore_load.py` | `load` (the shared archive filter and `pg_restore` wrapper) and `check_set` behind `director-db backup check` (needs the `ops` extra; see "Restore check") |
 | `agent_director_db/digests.py` | `snapshot_digests`: the row count and content hash of every table in one exported snapshot; `compare` |
 | `agent_director_db/yamlio/` | The definitions export and import (needs the `ops` extra; see "Definitions export and import") |
@@ -63,7 +64,7 @@ Connections are described only by libpq variables: `PGHOST` (a hostname or an ab
 | `director-db heads` | Print the revision heads; opens no database connection |
 | `director-db revision -m MSG [--autogenerate]` | Developer only: create `NNNN_<slug>` on a database at head and rewrite `SCHEMA_HEAD` |
 | `director-db export`, `pack`, `import`, `first-run-restore` | Move a catalogue or records between databases (see "Definitions export and import" and "First-run records restore") |
-| `director-db backup dump`, `backup seal`, `backup check` | Dump both databases with a digest of every table, encrypt them as one set, and test-restore the plain dumps into the scratch database (see "Backup sets" and "Restore check") |
+| `director-db backup dump`, `backup seal`, `backup check`, `backup upload`, `backup probe-target` | Dump both databases with a digest of every table, encrypt them as one set, test-restore the plain dumps into the scratch database, upload a sealed set off-site, and measure a throwaway S3 target bucket (see "Backup sets", "Restore check" and "Off-site copies") |
 | `director-db vikunja prepare --expected-head ID --expected-count N [--lock-timeout SECONDS] [--dump-timeout SECONDS]` | Inspect `public.migration` in the Vikunja database, refuse unmanaged or ahead schemas, and take an encrypted backup before pending migrations (see "Vikunja database tooling") |
 | `director-db vikunja provision --token-dir DIR [--lock-timeout SECONDS]` | Validate token files, check `public.users` and `public.api_tokens`, and reconcile the Vikunja owner and bot accounts and their token hashes in one transaction (see "Vikunja database tooling") |
 
@@ -453,7 +454,7 @@ To see it: `SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE 
 
 ## Backup sets
 
-`director-db backup` backs up the platform and Vikunja databases together, as one *set*. The decisions behind it are in [ADR 013](../../docs/adr/013-backup-and-restore.md). A set is independent of the pre-migration backup above, which stays the restore point of one upgrade. Nothing runs these commands on a schedule, uploads their output or restores a set yet; "Restoring a set" below says what is known so far.
+`director-db backup` backs up the platform and Vikunja databases together, as one *set*. The decisions behind it are in [ADR 013](../../docs/adr/013-backup-and-restore.md). A set is independent of the pre-migration backup above, which stays the restore point of one upgrade. Nothing runs these commands on a schedule or restores a set yet; "Off-site copies" describes uploading a sealed set, and "Restoring a set" below says what is known so far about restore.
 
 The work is split into two commands so that no process needs both a database login and what comes after it. In two containers that share the work folder, only the one of `dump` gets a login. In the one-off pod of "Running commands in the cluster", `seal` inherits the login of the pod and does not use it.
 
@@ -529,6 +530,65 @@ director-db backup check --work DIR [--max-bytes BYTES] [--lock-timeout SECONDS]
 Before loading, the check revokes `PUBLIC` access on the scratch database (`REVOKE ALL ON DATABASE ... FROM PUBLIC`) and empties it with `DROP OWNED BY <scratch_role> CASCADE`, so leftovers from an earlier killed run do not disturb the next check. Each archive is loaded through `restore_load.load(..., privileges=False)` (`pg_restore --no-owner --no-privileges --exit-on-error` with the shared archive filter, never `--create`, `--clean` or `--role`), then hashed with `digests.snapshot_digests` and compared with `facts.json`. Size violations exit `1` before connecting to the scratch database (after deleting the plain files); differences and damaged or truncated archives exit `1` after emptying the scratch database and deleting the plain files. Retryable lock timeouts and transient database errors exit `75` and keep the plain files so the check can be retried.
 
 On success, the check records its result in the scratch database's comment (`COMMENT ON DATABASE <scratch> IS 'agent-director restore-check v1 status=ok checked_at=<UTC> taken_at=<UTC> databases=<names>'`, readable cluster-wide from `pg_shdescription` without connecting to `restore_check`) and appends the same summary line to `/dev/termination-log`.
+
+### Off-site copies
+
+```sh
+director-db backup upload --from DIR --tier {recent,daily} --credentials DIR
+                          [--monthly-credentials DIR] [--endpoint URL] [--region REGION]
+                          [--bucket NAME] [--monthly-bucket NAME] [--ca-bundle PATH]
+                          [--proof {sha256-echo,etag-md5,content-md5-only}]
+                          [--if-none-match | --no-if-none-match] [--storage-class CLASS]
+                          [--timeout SECONDS]
+director-db backup probe-target --credentials DIR --bucket NAME
+                                [--read-credentials DIR] [--endpoint URL]
+                                [--region REGION] [--ca-bundle PATH] [--timeout SECONDS]
+```
+
+Both commands need no database (`PG*` variables are neither read nor required) and import `agent_director_db/offsite.py` lazily so the other CLI commands do not load the `ops` extra. Both accept `--endpoint` (default `$DB_BACKUP_S3_ENDPOINT`, must be `https://`), `--region` (default `$AWS_REGION` or `us-east-1`), and `--ca-bundle` (default `$AWS_CA_BUNDLE`; when omitted, the system trust store is used). `upload` also reads `$DB_BACKUP_OFFSITE_IF_NONE_MATCH` (`true`/`false`/`1`/`0`/`yes`/`no`) when neither `--if-none-match` nor `--no-if-none-match` is passed.
+
+**Object naming and tiers.** `upload` reads `upload.json` from `--from` and uploads every listed file in exact manifest order, with `set.json.age` last, under `<installation>/<system_identifier>/<UTC time>-<8 hex>/`.
+
+- `--tier recent` uploads to `--bucket` (default `$DB_BACKUP_BUCKET`) only. Passing `--monthly-bucket` or `--monthly-credentials` is refused.
+- `--tier daily` uploads to `--bucket` (default `$DB_BACKUP_BUCKET`) and requires both `--monthly-bucket` (default `$DB_BACKUP_MONTHLY_BUCKET`, which must differ from `--bucket`) and `--monthly-credentials` on every run, even on UTC days 4 through 31. When `taken_at` in `upload.json` (in UTC) falls on day 1, 2, or 3, a second copy is also uploaded to the monthly bucket.
+- With `--if-none-match` enabled, the monthly prefix becomes `<installation>/<system_identifier>/<YYYY-MM>/`. If the first file returns `412 PreconditionFailed` on attempt 1, that target is skipped (`skipped-existing`); if a later file returns `412` on attempt 1 after an earlier file was already uploaded in the same run, `upload` fails rather than sealing a partial or mixed set.
+- With `--if-none-match` disabled (the default until measured), the monthly copy uses the normal `<UTC time>-<8 hex>/` prefix, so up to 3 monthly copies are kept per month (UTC days 1, 2, and 3).
+
+**Proof of success.** `--proof` (or `$DB_BACKUP_OFFSITE_PROOF`) controls how a `PutObject` 2xx response is verified:
+
+- `sha256-echo`: requires the server to echo a `ChecksumSHA256` matching the SHA-256 sent.
+- `etag-md5`: requires a single-part ETag (after stripping one optional pair of surrounding double quotes and lowercasing, containing no `-`) matching the MD5 of the uploaded bytes.
+- `content-md5-only`: accepts a bare 2xx response without an echoed checksum or matching ETag. Use it only if a target offers nothing stronger and is proven (for example by `probe-target`) to refuse a wrong `Content-MD5`.
+
+**Backblaze B2 profile.** Provider-specific S3 defaults live in `OffsiteProfile` / `B2_DEFAULT_PROFILE` in `agent_director_db/offsite.py`. Defaults marked *not measured yet* are conservative placeholders until measured against a real Backblaze B2 bucket with `probe-target`:
+
+| Field | Default | Status |
+|---|---|---|
+| `proof` | `etag-md5` | not measured yet |
+| `if_none_match` | `False` | not measured yet (avoids partial `<YYYY-MM>/` collisions across days 1–3) |
+| `max_single_put_bytes` | `5 * 1024**3` (5 GiB) | S3 single-request `PutObject` limit |
+| `part_size_bytes` | `100 * 1024 * 1024` (100 MiB) | not measured yet (intended multipart part size for future large sets; B2 and S3 allow at most 10,000 parts) |
+| `timeout_s` | `600.0` | not measured yet (one deadline shared by all files and targets in a run) |
+| `connect_timeout_s` | `10.0` | not measured yet (per-socket connect timeout) |
+| `upload_attempts` / `upload_backoff_s` | `3` / `1.0` | shared with `agent_director_db/backup.py` |
+| `storage_class` | `None` | optional override via `--storage-class` or `$DB_BACKUP_OFFSITE_STORAGE_CLASS` |
+| `lock_days_recent` / `lock_days_daily` / `lock_days_monthly` | `2` / `30` / `365` | bucket retention lock period defaults |
+| `required_write_capabilities` | `("writeFiles", "listAllBucketNames")` | documented upload key capabilities |
+
+**Credentials and folder checks.** `--credentials`, `--monthly-credentials` and `--read-credentials` each name a directory holding two regular files: `accessKey` and `secretKey` (each one printable UTF-8 line, at most 1024 bytes). Symlinks are allowed inside credential directories so Kubernetes Secret mounts (via `..data`) work. Values are hidden from `repr` and never appear in logs, error messages or stdout.
+
+`--from` may be mounted read-only. `upload` opens it with `O_DIRECTORY | O_NOFOLLOW`, requires it to belong to the invoking user, and holds a non-blocking exclusive `flock` on it for the run. Before uploading anything, it reads `upload.json` (at most 64 KiB) and refuses unexpected or missing files, non-regular files or symlinks, empty files, files larger than `max_single_put_bytes`, files that do not start with the `age` v1 header (`age-encryption.org/v1\n`), and SHA-256 or MD5 mismatches against `upload.json`. On success, it logs and appends a summary line (`offsite upload tier=<tier> <role>:s3://<bucket>/<prefix>(<count>|skipped-existing) ...`) to `/dev/termination-log`.
+
+**Measuring a B2 target (`probe-target`).** Run this one command against a throwaway bucket (for example, one with a 1-day Object Lock) once a Backblaze B2 account exists to measure its S3 checksum, `If-None-Match`, write-key, and Object Lock behaviour:
+
+```sh
+director-db backup probe-target --endpoint https://<s3-endpoint> --bucket <throwaway-bucket> \
+  --credentials <write-key-dir> [--read-credentials <read-key-dir>]
+```
+
+`--bucket` is required explicitly and never falls back to `$DB_BACKUP_BUCKET`. The probe writes under a unique `probe-<UTC>-<8 hex>/` prefix, scopes all list calls to that prefix with `MaxKeys=10`, and checks valid `Content-MD5` upload, versioning (`VersionId`), ETag-vs-MD5, wrong `Content-MD5` refusal, `ChecksumSHA256` echo, `If-None-Match: *` behaviour, write-key denial of list/get/delete-version, overwrite plus delete-by-name, and (with `--read-credentials`) whether the original `v1` version survived intact. It prints a sanitized JSON `ProbeReport` to stdout (no credentials, raw responses, `str(exc)`, or payload bytes) including `recommended_proof`, `recommended_if_none_match`, and `passed`.
+
+**Exit codes.** `0` on success (`probe-target` exits `0` only when `passed` is true), `1` on error (configuration, verification, upload failure, timeout budget expiry, or `probe-target` reporting `passed: false`), `2` on invalid arguments (argparse), `75` (`EX_TEMPFAIL`) when another command holds the `flock` lock on `--from`, and `129` (`SIGHUP`), `130` (`SIGINT`), `131` (`SIGQUIT`) or `143` (`SIGTERM`) when interrupted by a signal.
 
 ## Identity schema
 

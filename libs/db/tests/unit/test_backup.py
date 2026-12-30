@@ -478,6 +478,163 @@ def test_the_backup_module_never_uses_managed_transfers_or_listing() -> None:
         assert forbidden not in code, forbidden
 
 
+def test_build_s3_client_uses_system_trust_store_when_ca_bundle_is_none() -> None:
+    conn = backup.S3ConnectionConfig(
+        endpoint="https://s3.example.test",
+        bucket="platform-db-backups",
+        access_key_id="writer-key",
+        secret_access_key="writer-secret",
+        ca_bundle=None,
+    )
+    client = backup.build_s3_client(conn)
+    assert client._endpoint.http_session._verify is True
+
+
+@pytest.mark.parametrize("etag_style", ["quoted", "unquoted"])
+def test_put_etag_md5_accepts_quoted_and_unquoted_matching_etag(
+    environ: dict[str, str], tmp_path: Path, etag_style: str
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    md5_hex = base64.b64decode(md5_b64).hex().lower()
+    etag = f'"{md5_hex}"' if etag_style == "quoted" else md5_hex
+    client = backup.build_s3_client(backup_config(environ))
+    writer = backup.S3ObjectWriter(
+        backup_config(environ), client=client, proof=backup_types.UploadProof.ETAG_MD5
+    )
+    with Stubber(client) as stubber:
+        stubber.add_response(
+            "put_object",
+            {"ETag": etag},
+            {
+                "Bucket": "platform-db-backups",
+                "Key": "k.dump.age",
+                "Body": ANY,
+                "ContentLength": path.stat().st_size,
+                "ContentMD5": md5_b64,
+            },
+        )
+        writer.put(path, "k.dump.age", sha_hex, md5_b64)
+        stubber.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize(
+    "etag",
+    [None, "", '"00000000000000000000000000000000"', '"deadbeef-2"'],
+)
+def test_put_etag_md5_rejects_missing_wrong_or_multipart_etag(
+    environ: dict[str, str], tmp_path: Path, etag: str | None
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    client = backup.build_s3_client(backup_config(environ))
+    writer = backup.S3ObjectWriter(
+        backup_config(environ), client=client, proof=backup_types.UploadProof.ETAG_MD5
+    )
+    response: dict[str, Any] = {} if etag is None else {"ETag": etag}
+    with Stubber(client) as stubber:
+        stubber.add_response("put_object", response)
+        with pytest.raises(BackupUploadError, match="not confirmed"):
+            writer.put(path, "k.dump.age", sha_hex, md5_b64)
+
+
+def test_put_content_md5_only_accepts_2xx_without_echo_or_etag(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    client = backup.build_s3_client(backup_config(environ))
+    writer = backup.S3ObjectWriter(
+        backup_config(environ),
+        client=client,
+        proof=backup_types.UploadProof.CONTENT_MD5_ONLY,
+    )
+    with Stubber(client) as stubber:
+        stubber.add_response(
+            "put_object",
+            {},
+            {
+                "Bucket": "platform-db-backups",
+                "Key": "k.dump.age",
+                "Body": ANY,
+                "ContentLength": path.stat().st_size,
+                "ContentMD5": md5_b64,
+            },
+        )
+        writer.put(path, "k.dump.age", sha_hex, md5_b64)
+        stubber.assert_no_pending_responses()
+
+
+def test_put_within_if_none_match_maps_412_to_already_exists(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    client = backup.build_s3_client(backup_config(environ))
+    writer = backup.S3ObjectWriter(
+        backup_config(environ),
+        client=client,
+        proof=backup_types.UploadProof.ETAG_MD5,
+        if_none_match=True,
+    )
+    with Stubber(client) as stubber:
+        stubber.add_client_error(
+            "put_object", "PreconditionFailed", http_status_code=412
+        )
+        outcome = writer.put_within(
+            path, "k.dump.age", sha_hex, md5_b64, timeout_s=5.0, stall_s=5.0
+        )
+        assert outcome is backup.PutOutcome.ALREADY_EXISTS
+
+
+@pytest.mark.parametrize("bad_class", ["", "has space", "bad\nclass", "caf\xe9"])
+def test_validate_storage_class_rejects_invalid_tokens(bad_class: str) -> None:
+    with pytest.raises(BackupConfigError, match="storage_class"):
+        backup.validate_storage_class(bad_class)
+
+
+def test_upload_with_retries_returns_attempt_number_and_retries_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _no_sleep(_seconds: float) -> None:
+        return
+
+    monkeypatch.setattr(backup, "_sleep", _no_sleep)
+    path = tmp_path / "f.age"
+    path.write_bytes(b"data")
+    calls = 0
+
+    class FlakyWriter:
+        def put(self, path: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
+            raise AssertionError("put_within should be used")
+
+        def put_within(
+            self,
+            _path: Path,
+            _key: str,
+            _sha: str,
+            _md5: str,
+            *,
+            timeout_s: float,
+            stall_s: float,
+        ) -> backup.PutOutcome:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise BackupUploadError("transient 500")
+            return backup.PutOutcome.ALREADY_EXISTS
+
+    outcome, attempt = backup.upload_with_retries(
+        FlakyWriter(),
+        path,
+        "k.age",
+        "0" * 64,
+        base64.b64encode(b"\x00" * 16).decode(),
+        backup.Budget(30.0),
+        attempts=3,
+        backoff_s=0.1,
+    )
+    assert outcome is backup.PutOutcome.ALREADY_EXISTS
+    assert attempt == 2
+    assert calls == 2
+
+
 # --- client/server preflight -------------------------------------------------
 
 

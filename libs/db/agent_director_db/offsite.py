@@ -1,0 +1,935 @@
+"""Off-site upload of sealed backup sets and S3 target probing.
+
+All Backblaze B2 S3 assumptions live in ``OffsiteProfile`` / ``B2_DEFAULT_PROFILE``.
+Unmeasured defaults are marked ``not measured yet`` until Task 0 Steps 1-2 run via
+``director-db backup probe-target``.
+
+Imported lazily by the CLI because it needs the ``ops`` extra.
+"""
+
+import base64
+import errno
+import hashlib
+import logging
+import math
+import os
+import secrets
+import stat
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+from agent_director_db import backup, backup_set
+from agent_director_db.backup_types import (
+    DEFAULT_UPLOAD_TIMEOUT_S,
+    BackupConfigError,
+    BackupSetError,
+    BackupTimeoutError,
+    BackupUploadError,
+    BackupVerificationError,
+    UploadProof,
+)
+from agent_director_db.termination import write_termination_message
+
+ACCESS_KEY_FILE = "accessKey"
+SECRET_KEY_FILE = "secretKey"
+AGE_HEADER_MAGIC = b"age-encryption.org/v1\n"
+
+_MAX_CREDENTIAL_BYTES = 1024
+_MAX_UPLOAD_MANIFEST_BYTES = 64 * 1024
+_HASH_CHUNK_BYTES = 1024 * 1024
+_PROBE_MAX_KEYS = 10
+
+_TRUE_STRINGS = frozenset({"true", "1", "yes"})
+_FALSE_STRINGS = frozenset({"false", "0", "no"})
+
+_logger = logging.getLogger("agent_director_db.offsite")
+
+
+class Tier(StrEnum):
+    """Backup retention tier controlling destination buckets."""
+
+    RECENT = "recent"
+    DAILY = "daily"
+
+
+@dataclass(frozen=True)
+class OffsiteProfile:
+    """Provider-specific S3 settings isolated in one place.
+
+    Backblaze B2 notes:
+    - B2 and S3 multipart uploads are limited to 10,000 parts (kept as a
+      documentation note rather than a runtime knob until multipart upload exists).
+    - Fields marked ``not measured yet`` use conservative defaults pending
+      Task 0 Steps 1-2 via ``director-db backup probe-target``.
+    """
+
+    # not measured yet: conservative default matching B2 MD5 ETag behavior
+    proof: UploadProof = UploadProof.ETAG_MD5
+    # not measured yet: False avoids partial <YYYY-MM>/ collisions across days 1-3
+    if_none_match: bool = False
+    # S3 single-request PutObject limit (5 GiB)
+    max_single_put_bytes: int = backup.MAX_SINGLE_PUT_BYTES
+    # not measured yet: intended multipart part size (100 MiB) for future large sets
+    part_size_bytes: int = 100 * 1024 * 1024
+    # not measured yet: overall deadline shared by all uploads in a run
+    timeout_s: float = DEFAULT_UPLOAD_TIMEOUT_S
+    # not measured yet: per-socket connect timeout
+    connect_timeout_s: float = backup.DEFAULT_CONNECT_TIMEOUT_S
+    upload_attempts: int = backup.UPLOAD_ATTEMPTS
+    upload_backoff_s: float = backup.UPLOAD_BACKOFF_S
+    storage_class: str | None = None
+    lock_days_recent: int = 2
+    lock_days_daily: int = 30
+    lock_days_monthly: int = 365
+    required_write_capabilities: tuple[str, ...] = (
+        "writeFiles",
+        "listAllBucketNames",
+    )
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.timeout_s) or self.timeout_s <= 0:
+            raise BackupConfigError("profile.timeout_s must be positive and finite")
+        if not math.isfinite(self.connect_timeout_s) or self.connect_timeout_s <= 0:
+            raise BackupConfigError(
+                "profile.connect_timeout_s must be positive and finite"
+            )
+        if self.max_single_put_bytes <= 0:
+            raise BackupConfigError("profile.max_single_put_bytes must be positive")
+        if self.part_size_bytes <= 0:
+            raise BackupConfigError("profile.part_size_bytes must be positive")
+        if self.upload_attempts < 1:
+            raise BackupConfigError("profile.upload_attempts must be at least 1")
+        if not math.isfinite(self.upload_backoff_s) or self.upload_backoff_s < 0:
+            raise BackupConfigError(
+                "profile.upload_backoff_s must be non-negative and finite"
+            )
+        if self.storage_class is not None:
+            backup.validate_storage_class(self.storage_class)
+
+
+B2_DEFAULT_PROFILE = OffsiteProfile()
+
+
+@dataclass(frozen=True)
+class S3Credentials:
+    """One bucket's access key pair. Both values are hidden from ``repr``."""
+
+    access_key_id: str = field(repr=False)
+    secret_access_key: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class OffsiteConfig:
+    """Validated settings for one ``director-db backup upload`` run."""
+
+    endpoint: str
+    bucket: str
+    credentials: S3Credentials
+    tier: Tier
+    region: str = backup.DEFAULT_REGION
+    ca_bundle: Path | None = None
+    monthly_bucket: str | None = None
+    monthly_credentials: S3Credentials | None = None
+    profile: OffsiteProfile = B2_DEFAULT_PROFILE
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "endpoint", backup.validate_endpoint(self.endpoint))
+        backup.validate_bucket(self.bucket, label="bucket")
+        if self.ca_bundle is not None:
+            backup.validate_ca_bundle(str(self.ca_bundle))
+        if self.tier is Tier.DAILY:
+            if not self.monthly_bucket:
+                raise BackupConfigError(
+                    "tier 'daily' requires a monthly bucket on every run"
+                )
+            backup.validate_bucket(self.monthly_bucket, label="monthly_bucket")
+            if self.monthly_bucket == self.bucket:
+                raise BackupConfigError(
+                    "monthly_bucket must differ from the daily bucket"
+                )
+            if self.monthly_credentials is None:
+                raise BackupConfigError(
+                    "tier 'daily' requires monthly credentials on every run"
+                )
+        elif self.monthly_bucket is not None or self.monthly_credentials is not None:
+            raise BackupConfigError(
+                "tier 'recent' does not accept monthly bucket or monthly credentials"
+            )
+
+
+@dataclass(frozen=True)
+class TargetUpload:
+    """Result of uploading a sealed set to one bucket."""
+
+    role: str
+    bucket: str
+    prefix: str
+    keys: tuple[str, ...]
+    skipped_existing: bool = False
+
+
+@dataclass(frozen=True)
+class UploadReport:
+    """Summary of one ``upload_set`` run across all targets."""
+
+    tier: str
+    prefix: str
+    uploads: tuple[TargetUpload, ...]
+
+
+@dataclass(frozen=True)
+class _VerifiedFile:
+    entry: backup_set.UploadFile
+    stat_key: tuple[int, int, int]
+    size: int
+
+
+@dataclass(frozen=True)
+class _TargetSpec:
+    role: str
+    bucket: str
+    prefix: str
+    credentials: S3Credentials
+
+
+@dataclass(frozen=True)
+class ProbeStep:
+    """Sanitized result of a single ``probe-target`` check."""
+
+    status: str
+    http_status: int | None = None
+    error_code: str | None = None
+    error_type: str | None = None
+
+
+@dataclass(frozen=True)
+class ProbeReport:
+    """Structured JSON-serializable summary of ``probe-target``."""
+
+    bucket: str
+    prefix: str
+    versioning_enabled: bool
+    etag_matches_md5: bool
+    valid_md5_put: ProbeStep
+    bad_md5_put: ProbeStep
+    checksum_sha256_put: ProbeStep
+    if_none_match: ProbeStep
+    write_key_list: ProbeStep
+    write_key_get: ProbeStep
+    write_key_delete_version: ProbeStep
+    overwrite_put: ProbeStep
+    delete_by_name: ProbeStep
+    read_key_list_versions: ProbeStep | None
+    read_key_get_v1: ProbeStep | None
+    read_key_saw_v1: bool | None
+    recommended_proof: str
+    recommended_if_none_match: bool
+    passed: bool
+
+
+def parse_bool(raw: str, *, label: str) -> bool:
+    """Parse a strict boolean string; reject anything ambiguous."""
+    normalized = raw.strip().lower()
+    if normalized in _TRUE_STRINGS:
+        return True
+    if normalized in _FALSE_STRINGS:
+        return False
+    raise BackupConfigError(f"{label} must be one of true/false/1/0/yes/no")
+
+
+def _read_credential_file(directory: Path, name: str) -> str:
+    """Read one printable line from ``directory/name``. Never include its value."""
+    path = directory / name
+    try:
+        # Kubernetes Secret mounts are symlinks into ..data, so omit O_NOFOLLOW.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise BackupConfigError(f"cannot read {path}: not a regular file")
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                data = handle.read(_MAX_CREDENTIAL_BYTES + 1)
+        finally:
+            if fd != -1:
+                os.close(fd)
+    except OSError as exc:
+        raise BackupConfigError(f"cannot read {path}: {exc.strerror}") from None
+    if len(data) > _MAX_CREDENTIAL_BYTES:
+        raise BackupConfigError(f"{path} must hold one line of printable text")
+    try:
+        value = data.decode("utf-8").removesuffix("\n")
+    except UnicodeDecodeError:
+        value = ""
+    if not value or not value.isprintable():
+        raise BackupConfigError(f"{path} must hold one line of printable text")
+    return value
+
+
+def load_credentials(directory: Path) -> S3Credentials:
+    """Load ``accessKey`` and ``secretKey`` from a mounted Secret directory."""
+    return S3Credentials(
+        access_key_id=_read_credential_file(directory, ACCESS_KEY_FILE),
+        secret_access_key=_read_credential_file(directory, SECRET_KEY_FILE),
+    )
+
+
+def _open_own_directory(path: Path) -> int:
+    """Open an owned directory without following symlinks (works on read-only mounts)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise BackupSetError(f"{path} is not a directory") from None
+        raise BackupSetError(f"cannot use {path}: {exc.strerror}") from None
+    try:
+        if os.fstat(fd).st_uid != os.geteuid():
+            raise BackupSetError(
+                f"{path} belongs to another user; use a folder of your own"
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_regular_in_dir(dir_fd: int, name: str, folder_path: Path) -> int:
+    """Open ``name`` inside ``dir_fd`` without following symlinks or blocking on FIFOs."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError as exc:
+        raise BackupSetError(
+            f"cannot read {name!a} in {folder_path}: {exc.strerror}"
+        ) from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise BackupSetError(f"{name!a} in {folder_path} is not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_manifest(folder: backup_set.Folder) -> backup_set.UploadManifest:
+    fd = _open_regular_in_dir(folder.fd, backup_set.UPLOAD_FILE, folder.path)
+    with os.fdopen(fd, "rb") as handle:
+        raw = handle.read(_MAX_UPLOAD_MANIFEST_BYTES + 1)
+    if len(raw) > _MAX_UPLOAD_MANIFEST_BYTES:
+        raise BackupSetError(
+            f"{backup_set.UPLOAD_FILE} is larger than "
+            f"{_MAX_UPLOAD_MANIFEST_BYTES} bytes"
+        )
+    return backup_set.parse_upload(raw)
+
+
+def _verify_folder_files(
+    folder: backup_set.Folder,
+    manifest: backup_set.UploadManifest,
+    max_single_put_bytes: int,
+) -> list[_VerifiedFile]:
+    expected = {backup_set.UPLOAD_FILE, *(entry.name for entry in manifest.files)}
+    present = set(os.listdir(folder.fd))
+    extra = sorted(present - expected)
+    if extra:
+        shown = ", ".join(ascii(name) for name in extra)
+        raise BackupSetError(f"{folder.path} contains unexpected file(s): {shown}")
+    missing = sorted(expected - present)
+    if missing:
+        shown = ", ".join(ascii(name) for name in missing)
+        raise BackupSetError(f"{folder.path} is missing expected file(s): {shown}")
+
+    verified: list[_VerifiedFile] = []
+    for entry in manifest.files:
+        fd = _open_regular_in_dir(folder.fd, entry.name, folder.path)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if info.st_size <= 0:
+                raise BackupVerificationError(f"{entry.name} is empty")
+            if info.st_size > max_single_put_bytes:
+                raise BackupVerificationError(
+                    f"{entry.name} is {info.st_size} bytes, above the "
+                    f"{max_single_put_bytes} byte single-request upload limit"
+                )
+            sha256 = hashlib.sha256()
+            # MD5 is the S3 Content-MD5 wire format, not a security control.
+            md5 = hashlib.md5(usedforsecurity=False)
+            header = bytearray()
+            while chunk := handle.read(_HASH_CHUNK_BYTES):
+                if len(header) < len(AGE_HEADER_MAGIC):
+                    need = len(AGE_HEADER_MAGIC) - len(header)
+                    header.extend(chunk[:need])
+                sha256.update(chunk)
+                md5.update(chunk)
+        if bytes(header) != AGE_HEADER_MAGIC:
+            raise BackupVerificationError(
+                f"{entry.name} does not start with an age v1 header"
+            )
+        if sha256.hexdigest() != entry.sha256:
+            raise BackupVerificationError(
+                f"{entry.name} SHA-256 does not match {backup_set.UPLOAD_FILE}"
+            )
+        computed_md5 = base64.b64encode(md5.digest()).decode("ascii")
+        if computed_md5 != entry.md5:
+            raise BackupVerificationError(
+                f"{entry.name} MD5 does not match {backup_set.UPLOAD_FILE}"
+            )
+        verified.append(
+            _VerifiedFile(
+                entry=entry,
+                stat_key=(info.st_dev, info.st_ino, info.st_size),
+                size=info.st_size,
+            )
+        )
+    return verified
+
+
+def _monthly_prefix(manifest: backup_set.UploadManifest, *, if_none_match: bool) -> str:
+    if not if_none_match:
+        return manifest.prefix
+    taken_utc = manifest.taken_at.astimezone(UTC)
+    parent = manifest.prefix.rstrip("/").rsplit("/", 1)[0]
+    return f"{parent}/{taken_utc.strftime('%Y-%m')}/"
+
+
+def _build_targets(
+    config: OffsiteConfig, manifest: backup_set.UploadManifest
+) -> list[_TargetSpec]:
+    targets = [
+        _TargetSpec(
+            role=config.tier.value,
+            bucket=config.bucket,
+            prefix=manifest.prefix,
+            credentials=config.credentials,
+        )
+    ]
+    taken_utc = manifest.taken_at.astimezone(UTC)
+    if config.tier is Tier.DAILY and taken_utc.day in (1, 2, 3):
+        assert config.monthly_bucket is not None
+        assert config.monthly_credentials is not None
+        targets.append(
+            _TargetSpec(
+                role="monthly",
+                bucket=config.monthly_bucket,
+                prefix=_monthly_prefix(
+                    manifest, if_none_match=config.profile.if_none_match
+                ),
+                credentials=config.monthly_credentials,
+            )
+        )
+    return targets
+
+
+def _format_summary(report: UploadReport) -> str:
+    parts = [
+        f"{item.role}:s3://{item.bucket}/{item.prefix}"
+        f"({'skipped-existing' if item.skipped_existing else len(item.keys)})"
+        for item in report.uploads
+    ]
+    return f"offsite upload tier={report.tier} " + " ".join(parts)
+
+
+def upload_set(
+    folder: backup_set.Folder,
+    config: OffsiteConfig,
+    *,
+    client: Any | None = None,
+) -> UploadReport:
+    """Verify a sealed backup folder and upload it to its target bucket(s).
+
+    Dumps are uploaded in exact manifest order with ``set.json.age`` last. On
+    ``Tier.DAILY`` when ``manifest.taken_at`` (in UTC) falls on day 1, 2, or 3,
+    a second copy is uploaded to ``monthly_bucket``. All files and targets share
+    one ``backup.Budget(config.profile.timeout_s)``.
+    """
+    profile = config.profile
+    folder.hold(opener=_open_own_directory)
+    manifest = _read_manifest(folder)
+    verified_files = _verify_folder_files(
+        folder, manifest, profile.max_single_put_bytes
+    )
+    targets = _build_targets(config, manifest)
+    budget = backup.Budget(profile.timeout_s)
+    uploads: list[TargetUpload] = []
+
+    for target in targets:
+        conn = backup.S3ConnectionConfig(
+            endpoint=config.endpoint,
+            bucket=target.bucket,
+            access_key_id=target.credentials.access_key_id,
+            secret_access_key=target.credentials.secret_access_key,
+            region=config.region,
+            ca_bundle=config.ca_bundle,
+        )
+        writer = backup.S3ObjectWriter(
+            conn,
+            client=client,
+            proof=profile.proof,
+            if_none_match=profile.if_none_match,
+            storage_class=profile.storage_class,
+            max_single_put_bytes=profile.max_single_put_bytes,
+            connect_timeout_s=profile.connect_timeout_s,
+        )
+        created_any = False
+        uploaded_keys: list[str] = []
+        skipped_existing = False
+        for index, item in enumerate(verified_files):
+            folder.require()
+            key = f"{target.prefix}{item.entry.name}"
+            outcome, attempt_used = backup.upload_with_retries(
+                writer,
+                folder.path / item.entry.name,
+                key,
+                item.entry.sha256,
+                item.entry.md5,
+                budget,
+                attempts=profile.upload_attempts,
+                backoff_s=profile.upload_backoff_s,
+                dir_fd=folder.fd,
+                expected_stat=item.stat_key,
+            )
+            if (
+                profile.if_none_match
+                and outcome is backup.PutOutcome.ALREADY_EXISTS
+                and attempt_used == 1
+            ):
+                if index == 0 and not created_any:
+                    _logger.info(
+                        "skipping %s target s3://%s/%s: already exists (412)",
+                        target.role,
+                        target.bucket,
+                        target.prefix,
+                    )
+                    skipped_existing = True
+                    break
+                raise BackupUploadError(
+                    f"upload of {key} returned 412 PreconditionFailed after an "
+                    "earlier file was uploaded in this run; refusing to seal a "
+                    "partial or mixed set"
+                )
+            created_any = True
+            uploaded_keys.append(key)
+        uploads.append(
+            TargetUpload(
+                role=target.role,
+                bucket=target.bucket,
+                prefix=target.prefix,
+                keys=tuple(uploaded_keys),
+                skipped_existing=skipped_existing,
+            )
+        )
+
+    report = UploadReport(
+        tier=config.tier.value,
+        prefix=manifest.prefix,
+        uploads=tuple(uploads),
+    )
+    summary = _format_summary(report)
+    _logger.info("%s", summary)
+    write_termination_message(summary)
+    return report
+
+
+def _error_step(exc: BaseException, *, default_status: str = "error") -> ProbeStep:
+    from botocore.exceptions import ClientError
+
+    if isinstance(exc, ClientError):
+        error = exc.response.get("Error", {})
+        meta = exc.response.get("ResponseMetadata")
+        code = error.get("Code")
+        http_status = meta.get("HTTPStatusCode") if isinstance(meta, dict) else None
+        return ProbeStep(
+            status=default_status,
+            http_status=http_status if isinstance(http_status, int) else None,
+            error_code=code if code is not None else "unknown",
+            error_type=type(exc).__name__,
+        )
+    return ProbeStep(status=default_status, error_type=type(exc).__name__)
+
+
+def _is_denied(step: ProbeStep) -> bool:
+    return step.http_status == 403 or step.error_code in {
+        "AccessDenied",
+        "Forbidden",
+    }
+
+
+def _refused_client_step(exc: BaseException) -> ProbeStep:
+    from botocore.exceptions import ClientError
+
+    step = _error_step(exc)
+    if (
+        isinstance(exc, ClientError)
+        and step.http_status is not None
+        and 400 <= step.http_status < 500
+    ):
+        return replace(step, status="refused")
+    return step
+
+
+def _denied_step(exc: BaseException) -> ProbeStep:
+    step = _error_step(exc)
+    return replace(step, status="denied") if _is_denied(step) else step
+
+
+def _etag_matches(etag: Any, md5_hex: str) -> bool:
+    if not isinstance(etag, str):
+        return False
+    unquoted = (
+        etag[1:-1] if len(etag) >= 2 and etag[0] == '"' and etag[-1] == '"' else etag
+    )
+    normalized = unquoted.lower()
+    return bool(normalized) and "-" not in normalized and normalized == md5_hex
+
+
+def _digest_bytes(payload: bytes) -> tuple[str, str, str]:
+    sha256_b64 = base64.b64encode(hashlib.sha256(payload).digest()).decode("ascii")
+    # MD5 is the S3 Content-MD5 wire format, not a security control.
+    md5_digest = hashlib.md5(payload, usedforsecurity=False).digest()
+    md5_hex = md5_digest.hex().lower()
+    md5_b64 = base64.b64encode(md5_digest).decode("ascii")
+    return sha256_b64, md5_hex, md5_b64
+
+
+def _build_probe_client(
+    endpoint: str,
+    bucket: str,
+    credentials: S3Credentials,
+    region: str,
+    ca_bundle: Path | None,
+    budget: backup.Budget,
+    connect_timeout_s: float,
+    step: str,
+    client_factory: Callable[[backup.S3ConnectionConfig, float], Any] | None,
+) -> Any:
+    remaining = budget.remaining(step)
+    conn = backup.S3ConnectionConfig(
+        endpoint=endpoint,
+        bucket=bucket,
+        access_key_id=credentials.access_key_id,
+        secret_access_key=credentials.secret_access_key,
+        region=region,
+        ca_bundle=ca_bundle,
+    )
+    if client_factory is not None:
+        return client_factory(conn, remaining)
+    return backup.build_s3_client(
+        conn, timeout_s=remaining, connect_timeout_s=connect_timeout_s
+    )
+
+
+def probe_target(
+    *,
+    endpoint: str,
+    bucket: str,
+    credentials: S3Credentials,
+    read_credentials: S3Credentials | None = None,
+    region: str = backup.DEFAULT_REGION,
+    ca_bundle: Path | None = None,
+    timeout_s: float = DEFAULT_UPLOAD_TIMEOUT_S,
+    connect_timeout_s: float = backup.DEFAULT_CONNECT_TIMEOUT_S,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    client_factory: Callable[[backup.S3ConnectionConfig, float], Any] | None = None,
+) -> ProbeReport:
+    """Measure an S3 target for Task 0 Steps 1-2 under a unique throwaway prefix.
+
+    Run ONLY against a throwaway bucket (e.g. 1-day Object Lock). All list calls
+    are scoped to ``Prefix=probe-<UTC>-<8 hex>/`` with ``MaxKeys=10``, and the
+    returned report never contains credentials, raw responses, ``str(exc)``, or
+    object payload bytes.
+    """
+    endpoint = backup.validate_endpoint(endpoint)
+    bucket = backup.validate_bucket(bucket, label="bucket")
+    if ca_bundle is not None:
+        ca_bundle = backup.validate_ca_bundle(str(ca_bundle))
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise BackupConfigError("timeout_s must be positive and finite")
+    if not math.isfinite(connect_timeout_s) or connect_timeout_s <= 0:
+        raise BackupConfigError("connect_timeout_s must be positive and finite")
+
+    stamp = clock().astimezone(UTC).strftime(backup.STAMP_FORMAT)
+    prefix = f"probe-{stamp}-{secrets.token_hex(4)}/"
+    budget = backup.Budget(timeout_s)
+
+    v1_payload = b"agent-director-probe-v1\n"
+    v2_payload = b"agent-director-probe-v2\n"
+    v1_sha_b64, v1_md5_hex, v1_md5_b64 = _digest_bytes(v1_payload)
+    _, _, v2_md5_b64 = _digest_bytes(v2_payload)
+    wrong_md5_b64 = base64.b64encode(b"\x00" * 16).decode("ascii")
+
+    v1_key = f"{prefix}step1.bin"
+    bad_md5_key = f"{prefix}bad-md5.bin"
+    sha_key = f"{prefix}sha256.bin"
+    inm_key = f"{prefix}if-none-match.bin"
+
+    def write_client(step: str) -> Any:
+        return _build_probe_client(
+            endpoint,
+            bucket,
+            credentials,
+            region,
+            ca_bundle,
+            budget,
+            connect_timeout_s,
+            step,
+            client_factory,
+        )
+
+    # 1(a) Valid Content-MD5 PutObject + versioning + ETag check.
+    v1_version_id: str | None = None
+    etag_matches_md5 = False
+    try:
+        resp = write_client("valid_md5_put").put_object(
+            Bucket=bucket,
+            Key=v1_key,
+            Body=v1_payload,
+            ContentLength=len(v1_payload),
+            ContentMD5=v1_md5_b64,
+        )
+        raw_vid = resp.get("VersionId")
+        if isinstance(raw_vid, str) and raw_vid and raw_vid != "null":
+            v1_version_id = raw_vid
+        etag_matches_md5 = _etag_matches(resp.get("ETag"), v1_md5_hex)
+        valid_md5_put = ProbeStep(status="ok", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
+        valid_md5_put = _error_step(exc)
+    versioning_enabled = v1_version_id is not None
+
+    # 1(b) Wrong Content-MD5 must be refused.
+    try:
+        write_client("bad_md5_put").put_object(
+            Bucket=bucket,
+            Key=bad_md5_key,
+            Body=v1_payload,
+            ContentLength=len(v1_payload),
+            ContentMD5=wrong_md5_b64,
+        )
+        bad_md5_put = ProbeStep(status="accepted", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies refusal
+        bad_md5_put = _refused_client_step(exc)
+
+    # 1(c) Content-MD5 + ChecksumSHA256.
+    try:
+        resp = write_client("checksum_sha256_put").put_object(
+            Bucket=bucket,
+            Key=sha_key,
+            Body=v1_payload,
+            ContentLength=len(v1_payload),
+            ContentMD5=v1_md5_b64,
+            ChecksumSHA256=v1_sha_b64,
+        )
+        if resp.get("ChecksumSHA256") == v1_sha_b64:
+            checksum_sha256_put = ProbeStep(status="echoed", http_status=200)
+        else:
+            checksum_sha256_put = ProbeStep(status="ignored", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
+        checksum_sha256_put = _error_step(exc, default_status="refused")
+
+    # 1(d) Two PutObjects with IfNoneMatch="*".
+    try:
+        write_client("if_none_match_first").put_object(
+            Bucket=bucket,
+            Key=inm_key,
+            Body=v1_payload,
+            ContentLength=len(v1_payload),
+            ContentMD5=v1_md5_b64,
+            IfNoneMatch="*",
+        )
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
+        if_none_match = _error_step(exc, default_status="refused")
+    else:
+        try:
+            write_client("if_none_match_second").put_object(
+                Bucket=bucket,
+                Key=inm_key,
+                Body=v2_payload,
+                ContentLength=len(v2_payload),
+                ContentMD5=v2_md5_b64,
+                IfNoneMatch="*",
+            )
+            if_none_match = ProbeStep(status="overwrote", http_status=200)
+        except BackupTimeoutError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
+            step = _error_step(exc, default_status="refused")
+            if step.http_status == 412 or step.error_code == "PreconditionFailed":
+                if_none_match = ProbeStep(
+                    status="honoured",
+                    http_status=step.http_status,
+                    error_code=step.error_code,
+                )
+            else:
+                if_none_match = step
+
+    # 1(e) Write-only key must be denied list/get/delete-version.
+    try:
+        write_client("write_key_list").list_objects_v2(
+            Bucket=bucket, Prefix=prefix, MaxKeys=_PROBE_MAX_KEYS
+        )
+        write_key_list = ProbeStep(status="allowed", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies denial
+        write_key_list = _denied_step(exc)
+
+    try:
+        resp = write_client("write_key_get").get_object(Bucket=bucket, Key=v1_key)
+        body = resp.get("Body")
+        if body is not None:
+            body.read()
+        write_key_get = ProbeStep(status="allowed", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies denial
+        write_key_get = _denied_step(exc)
+
+    if v1_version_id is not None:
+        try:
+            write_client("write_key_delete_version").delete_object(
+                Bucket=bucket, Key=v1_key, VersionId=v1_version_id
+            )
+            write_key_delete_version = ProbeStep(status="allowed", http_status=200)
+        except BackupTimeoutError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- probe classifies denial
+            write_key_delete_version = _denied_step(exc)
+    else:
+        write_key_delete_version = ProbeStep(status="skipped_no_version_id")
+
+    # Step 2: overwrite v1 with v2, delete by name (no VersionId).
+    try:
+        write_client("overwrite_put").put_object(
+            Bucket=bucket,
+            Key=v1_key,
+            Body=v2_payload,
+            ContentLength=len(v2_payload),
+            ContentMD5=v2_md5_b64,
+        )
+        overwrite_put = ProbeStep(status="ok", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
+        overwrite_put = _error_step(exc)
+
+    try:
+        write_client("delete_by_name").delete_object(Bucket=bucket, Key=v1_key)
+        delete_by_name = ProbeStep(status="hidden", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies refusal
+        delete_by_name = _error_step(exc, default_status="refused")
+
+    # Optional read-key verification that v1 survived intact.
+    read_key_list_versions: ProbeStep | None = None
+    read_key_get_v1: ProbeStep | None = None
+    read_key_saw_v1: bool | None = None
+    if read_credentials is not None:
+        read_client = _build_probe_client(
+            endpoint,
+            bucket,
+            read_credentials,
+            region,
+            ca_bundle,
+            budget,
+            connect_timeout_s,
+            "read_key_list_versions",
+            client_factory,
+        )
+        try:
+            listed = read_client.list_object_versions(
+                Bucket=bucket, Prefix=prefix, MaxKeys=_PROBE_MAX_KEYS
+            )
+            versions = listed.get("Versions", [])
+            saw_v1 = any(
+                item.get("Key") == v1_key and item.get("VersionId") == v1_version_id
+                for item in versions
+            )
+            read_key_list_versions = ProbeStep(
+                status="ok" if saw_v1 else "missing_v1", http_status=200
+            )
+        except BackupTimeoutError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
+            saw_v1 = False
+            read_key_list_versions = _error_step(exc)
+
+        if v1_version_id is not None:
+            read_get_client = _build_probe_client(
+                endpoint,
+                bucket,
+                read_credentials,
+                region,
+                ca_bundle,
+                budget,
+                connect_timeout_s,
+                "read_key_get_v1",
+                client_factory,
+            )
+            try:
+                got = read_get_client.get_object(
+                    Bucket=bucket, Key=v1_key, VersionId=v1_version_id
+                )
+                body = got.get("Body")
+                data = body.read() if body is not None else b""
+                exact = data == v1_payload
+                read_key_get_v1 = ProbeStep(
+                    status="ok" if exact else "mismatch", http_status=200
+                )
+                read_key_saw_v1 = saw_v1 and exact
+            except BackupTimeoutError:
+                raise
+            except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
+                read_key_get_v1 = _error_step(exc)
+                read_key_saw_v1 = False
+        else:
+            read_key_get_v1 = ProbeStep(status="skipped_no_version_id")
+            read_key_saw_v1 = False
+
+    if checksum_sha256_put.status == "echoed":
+        recommended_proof = UploadProof.SHA256_ECHO.value
+    elif etag_matches_md5:
+        recommended_proof = UploadProof.ETAG_MD5.value
+    else:
+        recommended_proof = UploadProof.CONTENT_MD5_ONLY.value
+    recommended_if_none_match = if_none_match.status == "honoured"
+
+    passed = (
+        valid_md5_put.status == "ok"
+        and versioning_enabled
+        and bad_md5_put.status == "refused"
+        and _is_denied(write_key_list)
+        and _is_denied(write_key_get)
+        and _is_denied(write_key_delete_version)
+        and (read_key_saw_v1 is not False)
+    )
+    return ProbeReport(
+        bucket=bucket,
+        prefix=prefix,
+        versioning_enabled=versioning_enabled,
+        etag_matches_md5=etag_matches_md5,
+        valid_md5_put=valid_md5_put,
+        bad_md5_put=bad_md5_put,
+        checksum_sha256_put=checksum_sha256_put,
+        if_none_match=if_none_match,
+        write_key_list=write_key_list,
+        write_key_get=write_key_get,
+        write_key_delete_version=write_key_delete_version,
+        overwrite_put=overwrite_put,
+        delete_by_name=delete_by_name,
+        read_key_list_versions=read_key_list_versions,
+        read_key_get_v1=read_key_get_v1,
+        read_key_saw_v1=read_key_saw_v1,
+        recommended_proof=recommended_proof,
+        recommended_if_none_match=recommended_if_none_match,
+        passed=passed,
+    )

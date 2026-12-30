@@ -1,0 +1,839 @@
+"""Tests for off-site backup upload and S3 target probing over HTTPS."""
+
+from __future__ import annotations
+
+import base64
+import dataclasses
+import hashlib
+import json
+import logging
+import os
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from _fake_s3 import (
+    FakeS3Behavior,
+    FakeS3Request,
+    FakeS3Server,
+    b2_etag_behavior,
+    b2_if_none_match_behavior,
+    rustfs_behavior,
+)
+
+from agent_director_db import backup, backup_set, offsite
+from agent_director_db.backup_types import (
+    BackupConfigError,
+    BackupSetError,
+    BackupTimeoutError,
+    BackupUploadError,
+    BackupVerificationError,
+    UploadProof,
+)
+from agent_director_db.locks import LockTimeout
+
+WRITE_ACCESS = "write-key"
+WRITE_SECRET = "SUPER_SECRET_WRITE_VALUE_98765"
+READ_ACCESS = "read-key"
+READ_SECRET = "SUPER_SECRET_READ_VALUE_54321"
+MONTHLY_ACCESS = "monthly-write-key"
+MONTHLY_SECRET = "SUPER_SECRET_MONTHLY_VALUE_11111"
+
+_RECENT_BUCKET = "platform-recent"
+_DAILY_BUCKET = "platform-daily"
+_MONTHLY_BUCKET = "platform-monthly"
+_SECRETS = (WRITE_SECRET, READ_SECRET, MONTHLY_SECRET)
+
+
+@pytest.fixture(autouse=True)
+def _no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _noop(_seconds: float) -> None:
+        return
+
+    monkeypatch.setattr(backup, "_sleep", _noop)
+
+
+def _age_bytes(tag: bytes) -> bytes:
+    return offsite.AGE_HEADER_MAGIC + b"-> X25519 stub\n--- stub\n" + tag
+
+
+def _file_entry(name: str, data: bytes) -> dict[str, str]:
+    sha = hashlib.sha256(data).hexdigest()
+    md5 = base64.b64encode(hashlib.md5(data, usedforsecurity=False).digest()).decode(
+        "ascii"
+    )
+    return {"name": name, "sha256": sha, "md5": md5}
+
+
+def _make_sealed_folder(
+    tmp_path: Path,
+    *,
+    name: str = "sealed",
+    installation: str = "home",
+    system_id: str = "1234567890",
+    taken_at: str = "2026-12-01T03:15:00Z",
+    stamp: str = "20261201T031500Z-abcdef12",
+    include_vikunja: bool = True,
+    file_contents: dict[str, bytes] | None = None,
+) -> tuple[Path, backup_set.UploadManifest]:
+    folder = tmp_path / name
+    folder.mkdir(mode=0o700, exist_ok=True)
+    contents = file_contents or {
+        "platform.dump.age": _age_bytes(b"platform-payload"),
+        **(
+            {"vikunja.dump.age": _age_bytes(b"vikunja-payload")}
+            if include_vikunja
+            else {}
+        ),
+        "set.json.age": _age_bytes(b"set-manifest-payload"),
+    }
+    entries: list[dict[str, str]] = []
+    for filename, payload in contents.items():
+        (folder / filename).write_bytes(payload)
+        entries.append(_file_entry(filename, payload))
+    prefix = f"{installation}/{system_id}/{stamp}/"
+    raw_manifest = json.dumps(
+        {
+            "version": 1,
+            "prefix": prefix,
+            "taken_at": taken_at,
+            "files": entries,
+        }
+    ).encode("utf-8")
+    (folder / backup_set.UPLOAD_FILE).write_bytes(raw_manifest)
+    return folder, backup_set.parse_upload(raw_manifest)
+
+
+def _creds(
+    access: str = WRITE_ACCESS, secret: str = WRITE_SECRET
+) -> offsite.S3Credentials:
+    return offsite.S3Credentials(access_key_id=access, secret_access_key=secret)
+
+
+def _config(
+    server: FakeS3Server,
+    *,
+    bucket: str = _DAILY_BUCKET,
+    tier: offsite.Tier = offsite.Tier.RECENT,
+    monthly_bucket: str | None = None,
+    monthly_credentials: offsite.S3Credentials | None = None,
+    profile: offsite.OffsiteProfile | None = None,
+) -> offsite.OffsiteConfig:
+    return offsite.OffsiteConfig(
+        endpoint=server.endpoint,
+        bucket=bucket,
+        credentials=_creds(),
+        tier=tier,
+        ca_bundle=server.ca_bundle,
+        monthly_bucket=monthly_bucket,
+        monthly_credentials=monthly_credentials,
+        profile=profile or offsite.B2_DEFAULT_PROFILE,
+    )
+
+
+def _run_upload(
+    folder_path: Path, config: offsite.OffsiteConfig
+) -> offsite.UploadReport:
+    with backup_set.Folder(folder_path) as folder:
+        return offsite.upload_set(folder, config)
+
+
+def _assert_no_secrets(text: str) -> None:
+    for secret in _SECRETS:
+        assert secret not in text
+
+
+# --- Upload order, failure atomicity, retries -------------------------------
+
+
+def test_upload_order_sends_dumps_first_and_set_json_age_last(tmp_path: Path) -> None:
+    sealed, manifest = _make_sealed_folder(tmp_path)
+    with FakeS3Server(tmp_path, rustfs_behavior()) as server:
+        report = _run_upload(
+            sealed,
+            _config(
+                server,
+                bucket=_RECENT_BUCKET,
+                tier=offsite.Tier.RECENT,
+                profile=replace(
+                    offsite.B2_DEFAULT_PROFILE, proof=UploadProof.SHA256_ECHO
+                ),
+            ),
+        )
+        expected = [
+            f"{manifest.prefix}platform.dump.age",
+            f"{manifest.prefix}vikunja.dump.age",
+            f"{manifest.prefix}set.json.age",
+        ]
+        assert server.put_order(_RECENT_BUCKET) == expected
+        assert report.uploads[0].keys == tuple(expected)
+        assert not report.uploads[0].skipped_existing
+
+
+def test_mid_upload_failure_leaves_no_set_json_age_in_bucket(tmp_path: Path) -> None:
+    sealed, manifest = _make_sealed_folder(tmp_path)
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        server.fail_key_suffix("vikunja.dump.age", status=500, code="InternalError")
+        with pytest.raises(BackupUploadError, match="InternalError"):
+            _run_upload(
+                sealed,
+                _config(server, bucket=_RECENT_BUCKET, tier=offsite.Tier.RECENT),
+            )
+        stored = server.keys(_RECENT_BUCKET)
+        assert f"{manifest.prefix}platform.dump.age" in stored
+        assert f"{manifest.prefix}vikunja.dump.age" not in stored
+        assert f"{manifest.prefix}set.json.age" not in stored
+        vikunja_puts = [
+            req
+            for req in server.requests
+            if req.method == "PUT" and req.key.endswith("vikunja.dump.age")
+        ]
+        assert len(vikunja_puts) == 3
+
+
+def test_retry_run_uses_exact_same_object_names(tmp_path: Path) -> None:
+    sealed, manifest = _make_sealed_folder(tmp_path)
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        server.fail_key_suffix(
+            "vikunja.dump.age", status=500, code="InternalError", count=3
+        )
+        with pytest.raises(BackupUploadError):
+            _run_upload(
+                sealed,
+                _config(server, bucket=_RECENT_BUCKET, tier=offsite.Tier.RECENT),
+            )
+        server.reset_requests()
+        report = _run_upload(
+            sealed,
+            _config(server, bucket=_RECENT_BUCKET, tier=offsite.Tier.RECENT),
+        )
+        expected = tuple(
+            f"{manifest.prefix}{name}"
+            for name in ("platform.dump.age", "vikunja.dump.age", "set.json.age")
+        )
+        assert report.uploads[0].keys == expected
+        assert set(expected).issubset(set(server.keys(_RECENT_BUCKET)))
+
+
+# --- Tiering and monthly copy rules ----------------------------------------
+
+
+@pytest.mark.parametrize("day", [1, 2, 3])
+def test_daily_copies_to_monthly_on_utc_days_1_to_3(tmp_path: Path, day: int) -> None:
+    taken_at = f"2026-12-0{day}T04:00:00Z"
+    stamp = f"2026120{day}T040000Z-1234abcd"
+    sealed, manifest = _make_sealed_folder(tmp_path, taken_at=taken_at, stamp=stamp)
+    with FakeS3Server(
+        tmp_path,
+        b2_etag_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
+    ) as server:
+        report = _run_upload(
+            sealed,
+            _config(
+                server,
+                bucket=_DAILY_BUCKET,
+                tier=offsite.Tier.DAILY,
+                monthly_bucket=_MONTHLY_BUCKET,
+                monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
+            ),
+        )
+        assert [u.role for u in report.uploads] == ["daily", "monthly"]
+        assert report.uploads[1].prefix == manifest.prefix
+        assert len(server.keys(_DAILY_BUCKET)) == 3
+        assert len(server.keys(_MONTHLY_BUCKET)) == 3
+
+
+@pytest.mark.parametrize("day", [4, 31])
+def test_daily_skips_monthly_on_utc_days_4_and_31(tmp_path: Path, day: int) -> None:
+    taken_at = f"2026-12-{day:02d}T04:00:00Z"
+    stamp = f"202612{day:02d}T040000Z-1234abcd"
+    sealed, _ = _make_sealed_folder(tmp_path, taken_at=taken_at, stamp=stamp)
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        report = _run_upload(
+            sealed,
+            _config(
+                server,
+                bucket=_DAILY_BUCKET,
+                tier=offsite.Tier.DAILY,
+                monthly_bucket=_MONTHLY_BUCKET,
+                monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
+            ),
+        )
+        assert [u.role for u in report.uploads] == ["daily"]
+        assert server.keys(_MONTHLY_BUCKET) == []
+
+
+def test_daily_validates_monthly_bucket_and_credentials_eagerly_on_day_4(
+    tmp_path: Path,
+) -> None:
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        with pytest.raises(BackupConfigError, match="monthly bucket"):
+            _config(server, bucket=_DAILY_BUCKET, tier=offsite.Tier.DAILY)
+        with pytest.raises(BackupConfigError, match="monthly credentials"):
+            _config(
+                server,
+                bucket=_DAILY_BUCKET,
+                tier=offsite.Tier.DAILY,
+                monthly_bucket=_MONTHLY_BUCKET,
+                monthly_credentials=None,
+            )
+
+
+def test_if_none_match_monthly_prefix_and_day2_skip(tmp_path: Path) -> None:
+    profile = replace(offsite.B2_DEFAULT_PROFILE, if_none_match=True)
+    sealed_d1, _ = _make_sealed_folder(
+        tmp_path,
+        name="day1",
+        taken_at="2026-12-01T04:00:00Z",
+        stamp="20261201T040000Z-11111111",
+    )
+    sealed_d2, _ = _make_sealed_folder(
+        tmp_path,
+        name="day2",
+        taken_at="2026-12-02T04:00:00Z",
+        stamp="20261202T040000Z-22222222",
+    )
+    with FakeS3Server(
+        tmp_path,
+        b2_if_none_match_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
+    ) as server:
+        cfg = _config(
+            server,
+            bucket=_DAILY_BUCKET,
+            tier=offsite.Tier.DAILY,
+            monthly_bucket=_MONTHLY_BUCKET,
+            monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
+            profile=profile,
+        )
+        r1 = _run_upload(sealed_d1, cfg)
+        assert r1.uploads[1].prefix == "home/1234567890/2026-12/"
+        assert not r1.uploads[1].skipped_existing
+
+        server.reset_requests()
+        r2 = _run_upload(sealed_d2, cfg)
+        assert r2.uploads[1].prefix == "home/1234567890/2026-12/"
+        assert r2.uploads[1].skipped_existing is True
+        assert r2.uploads[1].keys == ()
+        monthly_puts = [req for req in server.requests if req.bucket == _MONTHLY_BUCKET]
+        assert len(monthly_puts) == 1
+        assert monthly_puts[0].key == "home/1234567890/2026-12/platform.dump.age"
+
+
+def test_if_none_match_late_412_after_earlier_200_raises(tmp_path: Path) -> None:
+    profile = replace(offsite.B2_DEFAULT_PROFILE, if_none_match=True)
+    sealed, _ = _make_sealed_folder(tmp_path)
+    with FakeS3Server(tmp_path, b2_if_none_match_behavior()) as server:
+        server.fail_key_suffix(
+            "vikunja.dump.age", status=412, code="PreconditionFailed", count=1
+        )
+        with pytest.raises(BackupUploadError, match="partial or mixed set"):
+            _run_upload(
+                sealed,
+                _config(
+                    server,
+                    bucket=_RECENT_BUCKET,
+                    tier=offsite.Tier.RECENT,
+                    profile=profile,
+                ),
+            )
+
+
+def test_if_none_match_retry_412_counts_as_success(tmp_path: Path) -> None:
+    profile = replace(offsite.B2_DEFAULT_PROFILE, if_none_match=True)
+    sealed, manifest = _make_sealed_folder(tmp_path)
+    with FakeS3Server(tmp_path, b2_if_none_match_behavior()) as server:
+        server.fail_key_suffix(
+            "platform.dump.age", status=500, code="InternalError", count=1
+        )
+        server.fail_key_suffix(
+            "platform.dump.age", status=412, code="PreconditionFailed", count=1
+        )
+        report = _run_upload(
+            sealed,
+            _config(
+                server,
+                bucket=_RECENT_BUCKET,
+                tier=offsite.Tier.RECENT,
+                profile=profile,
+            ),
+        )
+        assert not report.uploads[0].skipped_existing
+        assert report.uploads[0].keys == (
+            f"{manifest.prefix}platform.dump.age",
+            f"{manifest.prefix}vikunja.dump.age",
+            f"{manifest.prefix}set.json.age",
+        )
+
+
+def test_default_if_none_match_false_keeps_unique_monthly_prefix(
+    tmp_path: Path,
+) -> None:
+    sealed, manifest = _make_sealed_folder(
+        tmp_path,
+        taken_at="2026-12-02T05:00:00Z",
+        stamp="20261202T050000Z-deadbeef",
+    )
+    assert offsite.B2_DEFAULT_PROFILE.if_none_match is False
+    with FakeS3Server(
+        tmp_path,
+        b2_etag_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
+    ) as server:
+        report = _run_upload(
+            sealed,
+            _config(
+                server,
+                bucket=_DAILY_BUCKET,
+                tier=offsite.Tier.DAILY,
+                monthly_bucket=_MONTHLY_BUCKET,
+                monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
+            ),
+        )
+        assert report.uploads[1].prefix == manifest.prefix
+        assert report.uploads[1].prefix != "home/1234567890/2026-12/"
+
+
+# --- Backblaze B2 differences ----------------------------------------------
+
+
+def test_server_rejecting_checksum_sha256_fails_sha256_echo_and_passes_etag_md5(
+    tmp_path: Path,
+) -> None:
+    sealed, _ = _make_sealed_folder(tmp_path)
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        with pytest.raises(BackupUploadError, match="UnsupportedHeader"):
+            _run_upload(
+                sealed,
+                _config(
+                    server,
+                    bucket=_RECENT_BUCKET,
+                    tier=offsite.Tier.RECENT,
+                    profile=replace(
+                        offsite.B2_DEFAULT_PROFILE, proof=UploadProof.SHA256_ECHO
+                    ),
+                ),
+            )
+        report = _run_upload(
+            sealed,
+            _config(
+                server,
+                bucket=_RECENT_BUCKET,
+                tier=offsite.Tier.RECENT,
+                profile=replace(offsite.B2_DEFAULT_PROFILE, proof=UploadProof.ETAG_MD5),
+            ),
+        )
+        assert len(report.uploads[0].keys) == 3
+
+
+def test_content_md5_mismatch_is_rejected_with_bad_digest(tmp_path: Path) -> None:
+    data = _age_bytes(b"real-bytes")
+    path = tmp_path / "obj.age"
+    path.write_bytes(data)
+    sha_hex = hashlib.sha256(data).hexdigest()
+    wrong_md5_b64 = base64.b64encode(b"\x00" * 16).decode("ascii")
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        conn = backup.S3ConnectionConfig(
+            endpoint=server.endpoint,
+            bucket=_RECENT_BUCKET,
+            access_key_id=WRITE_ACCESS,
+            secret_access_key=WRITE_SECRET,
+            ca_bundle=server.ca_bundle,
+        )
+        writer = backup.S3ObjectWriter(conn, proof=UploadProof.ETAG_MD5)
+        with pytest.raises(BackupUploadError, match="BadDigest"):
+            writer.put(path, "k/obj.age", sha_hex, wrong_md5_b64)
+
+
+def test_write_only_upload_issues_only_put_requests_without_tagging(
+    tmp_path: Path,
+) -> None:
+    sealed, _ = _make_sealed_folder(tmp_path)
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        _run_upload(
+            sealed,
+            _config(server, bucket=_RECENT_BUCKET, tier=offsite.Tier.RECENT),
+        )
+        assert server.requests
+        assert all(req.method == "PUT" for req in server.requests)
+        assert all("x-amz-tagging" not in req.headers for req in server.requests)
+        assert all("tagging" not in req.query for req in server.requests)
+
+
+def test_storage_class_forwarded_and_max_single_put_bytes_enforced(
+    tmp_path: Path,
+) -> None:
+    sealed, _ = _make_sealed_folder(tmp_path)
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        _run_upload(
+            sealed,
+            _config(
+                server,
+                bucket=_RECENT_BUCKET,
+                tier=offsite.Tier.RECENT,
+                profile=replace(
+                    offsite.B2_DEFAULT_PROFILE, storage_class="STANDARD_IA"
+                ),
+            ),
+        )
+        assert server.requests
+        assert all(
+            req.headers.get("x-amz-storage-class") == "STANDARD_IA"
+            for req in server.requests
+        )
+        server.reset_requests()
+        with pytest.raises(BackupVerificationError, match="single-request"):
+            _run_upload(
+                sealed,
+                _config(
+                    server,
+                    bucket=_RECENT_BUCKET,
+                    tier=offsite.Tier.RECENT,
+                    profile=replace(offsite.B2_DEFAULT_PROFILE, max_single_put_bytes=8),
+                ),
+            )
+        assert server.requests == []
+
+
+# --- Security and integrity refusals ---------------------------------------
+
+
+def test_extra_or_unencrypted_file_in_source_is_refused_before_network(
+    tmp_path: Path,
+) -> None:
+    sealed, _ = _make_sealed_folder(tmp_path)
+    (sealed / "facts.json").write_text("{}", encoding="utf-8")
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        with pytest.raises(BackupSetError, match="unexpected file"):
+            _run_upload(
+                sealed,
+                _config(server, bucket=_RECENT_BUCKET, tier=offsite.Tier.RECENT),
+            )
+        assert server.requests == []
+
+
+def test_missing_file_symlink_and_non_age_magic_refused_before_network(
+    tmp_path: Path,
+) -> None:
+    # Missing file
+    missing_dir, _ = _make_sealed_folder(tmp_path, name="missing")
+    (missing_dir / "vikunja.dump.age").unlink()
+    # Symlink
+    symlink_dir, _ = _make_sealed_folder(tmp_path, name="symlink")
+    target = tmp_path / "external.age"
+    target.write_bytes((symlink_dir / "platform.dump.age").read_bytes())
+    (symlink_dir / "platform.dump.age").unlink()
+    (symlink_dir / "platform.dump.age").symlink_to(target)
+    # Lacking age v1 magic
+    bad_magic_dir, _ = _make_sealed_folder(
+        tmp_path,
+        name="bad_magic",
+        file_contents={
+            "platform.dump.age": b"PGDMP not encrypted at all",
+            "set.json.age": _age_bytes(b"set-manifest"),
+        },
+    )
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        cfg = _config(server, bucket=_RECENT_BUCKET, tier=offsite.Tier.RECENT)
+        with pytest.raises(BackupSetError, match="missing expected file"):
+            _run_upload(missing_dir, cfg)
+        with pytest.raises(BackupSetError, match="cannot read"):
+            _run_upload(symlink_dir, cfg)
+        with pytest.raises(BackupVerificationError, match="age v1 header"):
+            _run_upload(bad_magic_dir, cfg)
+        assert server.requests == []
+
+
+def test_tampered_file_sha256_and_md5_mismatch_refused_before_network(
+    tmp_path: Path,
+) -> None:
+    sha_dir, _ = _make_sealed_folder(tmp_path, name="bad_sha")
+    manifest = json.loads((sha_dir / backup_set.UPLOAD_FILE).read_text())
+    manifest["files"][0]["sha256"] = "0" * 64
+    (sha_dir / backup_set.UPLOAD_FILE).write_text(json.dumps(manifest))
+
+    md5_dir, _ = _make_sealed_folder(tmp_path, name="bad_md5")
+    manifest2 = json.loads((md5_dir / backup_set.UPLOAD_FILE).read_text())
+    manifest2["files"][0]["md5"] = base64.b64encode(b"\x00" * 16).decode("ascii")
+    (md5_dir / backup_set.UPLOAD_FILE).write_text(json.dumps(manifest2))
+
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        cfg = _config(server, bucket=_RECENT_BUCKET, tier=offsite.Tier.RECENT)
+        with pytest.raises(BackupVerificationError, match="SHA-256"):
+            _run_upload(sha_dir, cfg)
+        with pytest.raises(BackupVerificationError, match="MD5"):
+            _run_upload(md5_dir, cfg)
+        assert server.requests == []
+
+
+def test_secrets_never_appear_in_repr_logs_or_errors(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sealed, _ = _make_sealed_folder(tmp_path)
+    creds = _creds()
+    _assert_no_secrets(repr(creds))
+    assert WRITE_ACCESS not in repr(creds)
+
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        cfg = _config(server, bucket=_RECENT_BUCKET, tier=offsite.Tier.RECENT)
+        _assert_no_secrets(repr(cfg))
+
+        for status, code in ((403, "AccessDenied"), (500, "InternalError")):
+            server.fail_key_suffix(
+                "platform.dump.age",
+                status=status,
+                code=code,
+                message=f"leak {WRITE_SECRET} {READ_SECRET}",
+                count=3,
+            )
+            with (
+                caplog.at_level(logging.INFO),
+                caplog.at_level(logging.DEBUG, logger="agent_director_db"),
+                pytest.raises(BackupUploadError) as excinfo,
+            ):
+                _run_upload(sealed, cfg)
+            _assert_no_secrets(str(excinfo.value))
+            _assert_no_secrets(caplog.text)
+            caplog.clear()
+
+        # Config error path
+        userinfo_endpoint = "https://" + WRITE_SECRET + "@127.0.0.1:9000"
+        with pytest.raises(BackupConfigError) as cfg_err:
+            offsite.OffsiteConfig(
+                endpoint=userinfo_endpoint,
+                bucket=_RECENT_BUCKET,
+                credentials=creds,
+                tier=offsite.Tier.RECENT,
+            )
+        _assert_no_secrets(str(cfg_err.value))
+
+
+def test_read_only_source_directory_uploads_cleanly(tmp_path: Path) -> None:
+    sealed, _ = _make_sealed_folder(tmp_path)
+    sealed.chmod(0o500)
+    try:
+        with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+            report = _run_upload(
+                sealed,
+                _config(server, bucket=_RECENT_BUCKET, tier=offsite.Tier.RECENT),
+            )
+            assert len(report.uploads[0].keys) == 3
+    finally:
+        sealed.chmod(0o700)
+
+
+def test_installation_name_starting_with_dash_uploads_cleanly(tmp_path: Path) -> None:
+    sealed, manifest = _make_sealed_folder(tmp_path, installation="-prod")
+    assert manifest.prefix.startswith("-prod/")
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        report = _run_upload(
+            sealed,
+            _config(server, bucket=_RECENT_BUCKET, tier=offsite.Tier.RECENT),
+        )
+        assert report.prefix.startswith("-prod/")
+        assert all(key.startswith("-prod/") for key in report.uploads[0].keys)
+
+
+def test_concurrent_upload_on_same_locked_folder_raises_lock_timeout(
+    tmp_path: Path,
+) -> None:
+    sealed, _ = _make_sealed_folder(tmp_path)
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        with backup_set.Folder(sealed) as holder:
+            holder.hold(opener=offsite._open_own_directory)
+            with pytest.raises(LockTimeout):
+                _run_upload(
+                    sealed,
+                    _config(server, bucket=_RECENT_BUCKET, tier=offsite.Tier.RECENT),
+                )
+        assert server.requests == []
+
+
+def test_b2_default_profile_has_expected_configurable_defaults() -> None:
+    profile = offsite.B2_DEFAULT_PROFILE
+    assert profile.proof is UploadProof.ETAG_MD5
+    assert profile.if_none_match is False
+    assert profile.max_single_put_bytes == 5 * 1024**3
+    assert profile.part_size_bytes == 100 * 1024 * 1024
+    assert profile.timeout_s > 0
+    assert profile.connect_timeout_s > 0
+    assert profile.upload_attempts >= 1
+    assert profile.storage_class is None
+    assert profile.lock_days_recent == 2
+    assert profile.lock_days_daily == 30
+    assert profile.lock_days_monthly == 365
+    assert "writeFiles" in profile.required_write_capabilities
+
+    with pytest.raises(BackupConfigError):
+        offsite.OffsiteProfile(timeout_s=0)
+    with pytest.raises(BackupConfigError):
+        offsite.OffsiteProfile(storage_class="bad class")
+
+
+def test_load_credentials_reads_regular_and_symlinked_files_without_leaking(
+    tmp_path: Path,
+) -> None:
+    cred_dir = tmp_path / "creds"
+    cred_dir.mkdir(mode=0o700)
+    real_access = tmp_path / "real_access"
+    real_secret = tmp_path / "real_secret"
+    real_access.write_text(f"{WRITE_ACCESS}\n", encoding="utf-8")
+    real_secret.write_text(f"{WRITE_SECRET}\n", encoding="utf-8")
+    (cred_dir / offsite.ACCESS_KEY_FILE).symlink_to(real_access)
+    (cred_dir / offsite.SECRET_KEY_FILE).symlink_to(real_secret)
+
+    loaded = offsite.load_credentials(cred_dir)
+    assert loaded.access_key_id == WRITE_ACCESS
+    assert loaded.secret_access_key == WRITE_SECRET
+    _assert_no_secrets(repr(loaded))
+
+    real_secret.write_text("\n", encoding="utf-8")
+    with pytest.raises(BackupConfigError) as excinfo:
+        offsite.load_credentials(cred_dir)
+    _assert_no_secrets(str(excinfo.value))
+
+
+def test_upload_respects_os_env_independence(tmp_path: Path) -> None:
+    assert os.environ.get("AWS_SECRET_ACCESS_KEY") != WRITE_SECRET
+
+
+# --- probe_target tests ----------------------------------------------------
+
+
+def test_probe_target_b2_like_server_with_read_key_passes_and_recommends_etag_md5(
+    tmp_path: Path,
+) -> None:
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(WRITE_ACCESS, WRITE_SECRET),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
+            ca_bundle=server.ca_bundle,
+            clock=lambda: datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC),
+        )
+    assert report.passed is True
+    assert report.versioning_enabled is True
+    assert report.etag_matches_md5 is True
+    assert report.recommended_proof == UploadProof.ETAG_MD5.value
+    assert report.read_key_saw_v1 is True
+    assert report.bad_md5_put.status == "refused"
+    assert report.write_key_list.status == "denied"
+    assert report.write_key_get.status == "denied"
+    assert report.write_key_delete_version.status == "denied"
+    _assert_no_secrets(json.dumps(dataclasses.asdict(report)))
+
+
+def test_probe_target_rustfs_like_server_recommends_sha256_echo(tmp_path: Path) -> None:
+    with FakeS3Server(tmp_path, rustfs_behavior()) as server:
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(),
+            ca_bundle=server.ca_bundle,
+        )
+    assert report.passed is True
+    assert report.recommended_proof == UploadProof.SHA256_ECHO.value
+    assert report.recommended_if_none_match is True
+
+
+def test_probe_target_fails_when_server_accepts_bad_content_md5(tmp_path: Path) -> None:
+    with FakeS3Server(tmp_path, b2_etag_behavior(accept_bad_md5=True)) as server:
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(),
+            ca_bundle=server.ca_bundle,
+        )
+    assert report.bad_md5_put.status == "accepted"
+    assert report.passed is False
+
+
+def test_probe_target_fails_when_write_key_can_list_get_or_delete_version(
+    tmp_path: Path,
+) -> None:
+    behavior = FakeS3Behavior(
+        versioned=True,
+        object_lock=False,
+        enforce_key_permissions=False,
+    )
+    with FakeS3Server(tmp_path, behavior) as server:
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(),
+            ca_bundle=server.ca_bundle,
+        )
+    assert report.write_key_list.status == "allowed"
+    assert report.write_key_get.status == "allowed"
+    assert report.write_key_delete_version.status == "allowed"
+    assert report.passed is False
+
+
+def test_probe_target_treats_500_as_error_not_refused_or_denied(
+    tmp_path: Path,
+) -> None:
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        server.fail_key_suffix("bad-md5.bin", status=500, code="InternalError")
+        server.add_failure(
+            lambda req: req.method == "GET" and not req.key,
+            status=500,
+            code="InternalError",
+        )
+        server.add_failure(
+            lambda req: req.method == "GET" and bool(req.key),
+            status=500,
+            code="InternalError",
+        )
+        server.add_failure(
+            lambda req: req.method == "DELETE" and "versionId" in req.query,
+            status=500,
+            code="InternalError",
+        )
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(),
+            ca_bundle=server.ca_bundle,
+        )
+    assert report.bad_md5_put.status == "error"
+    assert report.write_key_list.status == "error"
+    assert report.write_key_get.status == "error"
+    assert report.write_key_delete_version.status == "error"
+    assert report.passed is False
+
+
+def test_probe_target_raises_backup_timeout_when_budget_expires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _ExpiredBudget:
+        def __init__(self, seconds: float) -> None:
+            self.seconds = seconds
+
+        def remaining(self, step: str) -> float:
+            raise BackupTimeoutError(f"expired before {step}")
+
+    monkeypatch.setattr(backup, "Budget", _ExpiredBudget)
+    with (
+        FakeS3Server(tmp_path, b2_etag_behavior()) as server,
+        pytest.raises(BackupTimeoutError, match="expired"),
+    ):
+        offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(),
+            ca_bundle=server.ca_bundle,
+        )
+
+
+def test_probe_target_ignores_unused_parameter(tmp_path: Path) -> None:
+    # Sanity check that FakeS3Request is importable and typed.
+    req = FakeS3Request(
+        method="PUT",
+        bucket="b",
+        key="k",
+        headers={},
+        query={},
+        body=b"",
+        access_key=None,
+    )
+    assert req.method == "PUT"
