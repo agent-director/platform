@@ -143,7 +143,9 @@ Never replace a history of a workflow that is still running in production. `make
 | `make publish` | Build, scan and push the image{{ 's' if both else '' }}; needs `VERSION=vMAJOR.MINOR.PATCH` and refuses `dev` |
 | `make tools` | Install pinned `prek` and `betterleaks` into `.cache/bin` |
 
-If `make scan-local` reports a finding in the base image, the fix is in the template, not in your code. Update the template (below). If no update has the fix yet, add the finding to `.trivyignore` with a comment that says why it is safe and when to remove it.
+If `make scan-local` reports a finding in the base image, the fix is in the template, not in your code. Update the template (below). If no update has the fix yet, the scan, and so `make publish`, keeps failing until one does.
+
+The scan refuses `.trivyignore`, `trivy-secret.yaml`, `trivy.yaml` and exported `TRIVY_*` variables other than `TRIVY_CACHE_DIR`, because they could hide a finding. It searches for secrets with the rules in `trivy-image-secrets.yaml` and does not run without that file. It also fails when Trivy could not read everything in an image.
 
 ## Releasing
 
