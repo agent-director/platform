@@ -6,7 +6,7 @@ The list is the platform's own images (written by the deploy command), the third
 
 ## Install and upgrade
 
-**A plain `helm install` of `charts/platform` or `charts/agent-substrate` installs no image policy**, so nothing checks their images. `make deploy` installs it, for kind clusters and with tags. No command approves the images of a release by digest yet.
+**A plain `helm install` of `charts/platform` or `charts/agent-substrate` installs no image policy**, so nothing checks their images. `make deploy` installs it for kind clusters with tags. For production clusters, `tools/scripts/image_policy.py approve` verifies a released version's signed evidence and writes digest-pinned values files and exported charts; see [Approving images for a cluster](../../CONTRIBUTING.md#approving-images-for-a-cluster).
 
 The deploy installs the chart twice:
 

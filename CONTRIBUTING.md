@@ -444,6 +444,124 @@ The image policy decides only which images may start. Whether the old version ca
 
 The first deploy with the policy on a cluster that already runs the platform has no earlier list to keep. Until that deploy ends, a pod of the old version that is recreated is refused.
 
+### Approving images for a cluster
+Production clusters admit images by digest only. Before installing, upgrading or rolling back a release, run `tools/scripts/image_policy.py approve` directly (never through `make`, which turns every failure into exit code 2). The command reads GitHub, GHCR and optionally the live cluster, verifies the provenance, SBOM and scan attestations of every first-party image and every `verified` third-party entry at each release's commit, exports `charts/` from the release commit, checks that the rendered policy admits every workload image, and writes the values files and exported charts into a new or empty directory `<dir>`. Any failure writes nothing and exits 1.
+
+**Who may approve, how it is recorded, and how it is taken back:**
+- **Who may approve:** an operator who has `gh` access to `agent-director/platform`, `crane` access to `ghcr.io`, and cluster RBAC to install or upgrade the `image-policy` Helm release (including cluster-scoped `ValidatingAdmissionPolicy` and `ValidatingAdmissionPolicyBinding`). Kubernetes RBAC on those objects is the trust boundary.
+- **How it is recorded:** commit `<dir>` (the generated `image-policy.values.yaml`, `platform.values.yaml`, `agent-substrate.values.yaml` and exported `charts/`) into your deployment repository. Keep `<dir>` for the running version: an emergency needs it, and GitHub may be down then. The live policy also records the list revision, namespaces, mode, reason, emergency images and previous-image count in its annotations.
+- **How it is taken back (revoked):** to revoke an earlier version's digests after an upgrade settles, run `approve` again for the running version without `--also` and apply `<dir>/image-policy.values.yaml` (which sets `previousImages: []`). To revoke an emergency image, remove its entry from your `emergency.yaml` and repeat the `image-policy` Helm upgrade with both files.
+
+#### First install or upgrade
+1. Fetch the canonical remote and its tags:
+   ```sh
+   git fetch upstream --tags
+   ```
+2. Approve the target release `<new>` (on an upgrade, pass `--also <running>` and `--context <cluster>`; on a first install, omit `--also` and pass `--no-cluster`). Pass your cluster's values files so required values and image overrides are checked:
+   ```sh
+   mise exec -- uv run --locked tools/scripts/image_policy.py approve \
+     --version <new> \
+     --also <running> \
+     --context <cluster> \
+     --platform-values /path/to/platform-values.yaml \
+     --substrate-values /path/to/substrate-values.yaml \
+     --out <dir>
+   ```
+   With `--context`, `approve` checks `status` first and warns loudly if the policy is in report mode or holds an overdue emergency image. A version older than the newest release tag requires `--allow-older`.
+3. On a first install, create the platform and substrate namespaces before installing the policy:
+   ```sh
+   kubectl --context <cluster> create namespace platform
+   kubectl --context <cluster> create namespace agent-substrate
+   ```
+4. Install or upgrade `image-policy` from `<dir>/charts/image-policy`, then prove it is active:
+   ```sh
+   mise exec -- helm --kube-context <cluster> upgrade --install image-policy <dir>/charts/image-policy \
+     --namespace image-policy --create-namespace \
+     -f <dir>/image-policy.values.yaml
+   mise exec -- uv run --locked tools/scripts/image_policy.py wait-active \
+     --context <cluster> --release image-policy
+   ```
+   If you carry active emergency images, append `-f /path/to/emergency.yaml` to the `helm upgrade` command.
+5. Install or upgrade the Postgres operator rights, its CRDs, the operator, `charts/platform` and `charts/agent-substrate` from `<dir>/charts/` with the generated values files:
+   ```sh
+   mise exec -- helm --kube-context <cluster> upgrade --install postgres-operator-rbac <dir>/charts/postgres-operator-rbac \
+     --namespace platform --set watchedNamespace=platform
+   mise exec -- helm show crds postgres-operator/postgres-operator --version 2.0.3 \
+     | kubectl --context <cluster> apply --server-side --force-conflicts -f -
+   mise exec -- helm --kube-context <cluster> upgrade --install postgres-operator postgres-operator/postgres-operator \
+     --version 2.0.3 --namespace platform \
+     -f <dir>/charts/postgres-operator-values.yaml \
+     --set configKubernetes.watched_namespace=platform
+   mise exec -- helm --kube-context <cluster> upgrade --install platform <dir>/charts/platform \
+     --namespace platform \
+     -f /path/to/platform-values.yaml \
+     -f <dir>/platform.values.yaml \
+     --wait --wait-for-jobs --timeout 900s
+   mise exec -- helm --kube-context <cluster> upgrade --install agent-substrate <dir>/charts/agent-substrate \
+     --namespace agent-substrate \
+     -f /path/to/substrate-values.yaml \
+     -f <dir>/agent-substrate.values.yaml \
+     --wait --timeout 600s
+   ```
+6. Prove the policy is active across every covered namespace and check its status:
+   ```sh
+   mise exec -- uv run --locked tools/scripts/image_policy.py wait-active \
+     --context <cluster> --release image-policy --all
+   mise exec -- uv run --locked tools/scripts/image_policy.py status \
+     --context <cluster> --release image-policy
+   ```
+   During an upgrade with `--also`, `status` prints a reminder that earlier-version images are still approved (`previousImages`).
+7. Once the new version has settled and no workload uses the old images, approve `<new>` again into a fresh directory `<dir-final>` without `--also`, and apply the policy to revoke the old version's digests:
+   ```sh
+   mise exec -- uv run --locked tools/scripts/image_policy.py approve \
+     --version <new> --context <cluster> \
+     --platform-values /path/to/platform-values.yaml \
+     --substrate-values /path/to/substrate-values.yaml \
+     --out <dir-final>
+   mise exec -- helm --kube-context <cluster> upgrade --install image-policy <dir-final>/charts/image-policy \
+     --namespace image-policy --create-namespace \
+     -f <dir-final>/image-policy.values.yaml
+   mise exec -- uv run --locked tools/scripts/image_policy.py wait-active \
+     --context <cluster> --release image-policy --all
+   mise exec -- uv run --locked tools/scripts/image_policy.py status \
+     --context <cluster> --release image-policy
+   ```
+
+#### Rollback
+Approve the older version `<old>` with `--also <running>` and `--allow-older`, apply `<dir>/image-policy.values.yaml` (step 4 above), and only then roll back the workload release. Without approving `<old>` first, the policy refuses the old images. Remember that `helm rollback` of `charts/platform` is never allowed after a database schema migration (see [Database Migrations](#database-migrations)).
+
+#### Emergency: getting a broken cluster running again
+- **First choice (without switching the policy off):** add the exact image digest (`<repository>@sha256:<digest>`), reason, `added` date and `review_by` date to an `emergency.yaml` file kept in your deployment repository:
+  ```yaml
+  emergencyImages:
+    - image: docker.io/example/debug@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      reason: "Incident 123: inspect stalled database pod"
+      added: "2026-12-30"
+      review_by: "2027-01-06"
+  ```
+  Apply it together with the running version's `<dir>/image-policy.values.yaml` (never `emergency.yaml` alone: Helm drops earlier values, and the chart refuses an empty `firstPartyImages`):
+  ```sh
+  mise exec -- helm --kube-context <cluster> upgrade --install image-policy <dir>/charts/image-policy \
+    --namespace image-policy \
+    -f <dir>/image-policy.values.yaml -f /path/to/emergency.yaml
+  mise exec -- uv run --locked tools/scripts/image_policy.py wait-active \
+    --context <cluster> --release image-policy --all
+  ```
+  `emergency.yaml` is the permanent record, and `status` flags the entry as `PROBLEM: OVERDUE` once `review_by` passes.
+- **Last resort (report-only mode):** repeat step 4 with `--set enforcement.mode=report --set-string enforcement.reason="<why>"`. `status` exits 3 until you run the upgrade again without those flags.
+
+#### After a manual change to the binding
+If someone patched `validationActions` with `kubectl`, Helm loses ownership of the field and subsequent upgrades fail (even with `--force-conflicts`). Patch `validationActions` to exactly `["Audit"]` and immediately run the `image-policy` Helm upgrade from step 4, then `wait-active` and `status`:
+```sh
+kubectl --context <cluster> patch validatingadmissionpolicybinding image-policy-approved-images \
+  --type=merge -p '{"spec":{"validationActions":["Audit"]}}'
+```
+For those few seconds the policy only audits. Do not patch back to `["Deny","Audit"]` (that breaks the next switch to report mode) and never delete the binding. For any other manual change to the policy or binding, see [Repairing a manual change](charts/image-policy/README.md#repairing-a-manual-change).
+
+#### Outages and private packages
+- **GitHub, Sigstore or GHCR is down:** running clusters are unaffected because the approved list lives inside the cluster's `ValidatingAdmissionPolicy` object. A new release cannot be approved until those services are back.
+- **Private packages:** until a maintainer makes the GHCR packages public, the cluster needs an image pull secret (`imagePullSecrets`) to pull images; admission itself never contacts GHCR.
+
 ### Agent Substrate Sandbox Capabilities
 Temporal workers are control-plane workloads, not the sandbox itself. Agent Substrate manages sandbox execution. When implementing sandbox-bound work:
 - Assume the execution environment drops all elevated capabilities (e.g., `CAP_SYS_ADMIN`).
