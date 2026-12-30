@@ -1,0 +1,7 @@
+title = "RustFS backup provisioning switches from mc to rc"
+breaks = "Helm refuses values files that override rustfs.bucketInit.adminImage with a MinIO client image."
+steps = [
+  "Remove any custom rustfs.bucketInit.adminImage override from your Helm values, or update it to a digest-pinned docker.io/rustfs/rc image.",
+  "Deploy the new version.",
+]
+data = "kept"

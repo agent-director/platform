@@ -4482,11 +4482,15 @@ def test_recipient_schema_rules(chart_dir: str) -> None:
         ("rustfs.secretKey", "short"),
         ("rustfs.secretKey", "a" * 31 + "+"),
         ("rustfs.accessKey", "root:key"),
-        ("rustfs.bucketInit.adminImage", "cgr.dev/chainguard/minio-client:latest"),
-        ("rustfs.bucketInit.adminImage", "cgr.dev/chainguard/minio-client@sha256:abc"),
+        ("rustfs.bucketInit.adminImage", "docker.io/rustfs/rc:v0.1.40"),
+        ("rustfs.bucketInit.adminImage", "docker.io/rustfs/rc@sha256:abc"),
         (
             "rustfs.bucketInit.adminImage",
-            "cgr.dev/chainguard/minio-client@sha256:" + "a" * 64,
+            "docker.io/rustfs/rc@sha256:" + "a" * 64,
+        ),
+        (
+            "rustfs.bucketInit.adminImage",
+            "cgr.dev/chainguard/minio-client:latest@sha256:" + "a" * 64,
         ),
         ("rustfs.dbBackupBucket", "Bad_Bucket"),
         ("database.appUser", "postgres"),
@@ -4548,7 +4552,7 @@ def bucket_init_job(documents: list[Manifest]) -> Manifest:
     ]["spec"]
 
 
-def test_backup_bucket_policy_lifecycle_and_mc_steps(chart_dir: str) -> None:
+def test_backup_bucket_policy_lifecycle_and_rc_steps(chart_dir: str) -> None:
     documents = render(Path(chart_dir), {"dbMigrator.backupRetentionDays": 14})
     pod = bucket_init_job(documents)
     assert pod["automountServiceAccountToken"] is False
@@ -4587,29 +4591,41 @@ def test_backup_bucket_policy_lifecycle_and_mc_steps(chart_dir: str) -> None:
 
     values = yaml.safe_load((Path(chart_dir) / "values.yaml").read_text())
     admin_image = values["rustfs"]["bucketInit"]["adminImage"]
-    assert admin_image.startswith("cgr.dev/chainguard/minio-client:latest@sha256:")
+    assert admin_image.startswith("docker.io/rustfs/rc:")
+    assert "@sha256:" in admin_image
     steps = {step["name"]: step for step in pod["initContainers"]}
-    assert list(steps) == ["mc-user-add", "mc-policy-create", "mc-policy-attach"]
+    assert list(steps) == ["rc-user-add", "rc-policy-create", "rc-policy-attach"]
     for step in steps.values():
         assert step["image"] == admin_image
         assert step["securityContext"]["readOnlyRootFilesystem"] is True
         step_env = environment(step)
-        assert step_env["HOME"] == "/tmp" and step_env["MC_CONFIG_DIR"] == "/tmp/.mc"
+        assert step_env["HOME"] == "/tmp"
+        assert "MC_CONFIG_DIR" not in step_env
+        assert "MC_HOST_rfs" not in step_env
         assert step_env["SSL_CERT_FILE"] == "/etc/rustfs-ca/ca.crt"
-        # The root key reaches mc only through MC_HOST_*; no argument may reference it.
-        assert step_env["MC_HOST_rfs"] == (
+        # The root key reaches rc only through RC_HOST_*; no argument may reference it.
+        assert step_env["RC_HOST_rfs"] == (
             "https://$(RUSTFS_ROOT_USER):$(RUSTFS_ROOT_SECRET)@"
             f"{FULLNAME}-rustfs.{NAMESPACE}.svc.cluster.local:9000"
         )
         assert not any("RUSTFS_ROOT" in arg for arg in step["args"])
+        assert not any("$(WRITER_SECRET_KEY)" in arg for arg in step["args"])
         assert {mount["name"] for mount in step["volumeMounts"]} >= {
             "tmp",
             "rustfs-trust",
         }
-    # The writer key in mc's argv is a documented exception; the policy name carries no secret.
-    assert steps["mc-user-add"]["args"][:4] == ["admin", "user", "add", "rfs"]
-    assert steps["mc-policy-create"]["args"][-1] == "/etc/db-backup-policy/policy.json"
-    assert steps["mc-policy-attach"]["args"][-2] == "--user"
+    # Neither root nor writer secret appears in argv; the writer secret is read via --secret-from-env.
+    assert steps["rc-user-add"]["args"] == [
+        "admin",
+        "user",
+        "add",
+        "rfs",
+        "$(WRITER_ACCESS_KEY)",
+        "--secret-from-env",
+        "WRITER_SECRET_KEY",
+    ]
+    assert steps["rc-policy-create"]["args"][-1] == "/etc/db-backup-policy/policy.json"
+    assert steps["rc-policy-attach"]["args"][-2] == "--user"
     assert not any("ROOT" in " ".join(step["args"]) for step in steps.values())
 
 
@@ -4636,9 +4652,9 @@ def test_rustfs_root_key_consumers_are_an_exhaustive_allowlist(chart_dir: str) -
     assert rustfs_root_consumers(platform) == {
         (workload("rustfs"), "rustfs"),
         (f"{FULLNAME}-rustfs-bucket-init", "create-bucket"),
-        (f"{FULLNAME}-rustfs-bucket-init", "mc-user-add"),
-        (f"{FULLNAME}-rustfs-bucket-init", "mc-policy-create"),
-        (f"{FULLNAME}-rustfs-bucket-init", "mc-policy-attach"),
+        (f"{FULLNAME}-rustfs-bucket-init", "rc-user-add"),
+        (f"{FULLNAME}-rustfs-bucket-init", "rc-policy-create"),
+        (f"{FULLNAME}-rustfs-bucket-init", "rc-policy-attach"),
     }
     plugin_consumers = rustfs_root_consumers(substrate)
     assert {container for _, container in plugin_consumers} == {"objectstore-plugin"}
@@ -4700,11 +4716,11 @@ def test_rustfs_serves_tls_only_and_clients_trust_the_ca(chart_dir: str) -> None
             )
             if client["name"] in {"create-bucket", "db-migrate"}:
                 assert env["AWS_CA_BUNDLE"] == "/etc/rustfs-ca/ca.crt"
-            if client["name"].startswith("mc-"):
+            if client["name"].startswith("rc-"):
                 assert env["SSL_CERT_FILE"] == "/etc/rustfs-ca/ca.crt"
             if client["name"] in {"create-bucket", "db-migrate"} or client[
                 "name"
-            ].startswith("mc-"):
+            ].startswith("rc-"):
                 assert any(
                     mount["mountPath"] == "/etc/rustfs-ca" and mount["readOnly"]
                     for mount in client["volumeMounts"]
