@@ -386,6 +386,9 @@ def test_an_imported_attestation_never_counts_as_fresh(
         )
         > 0
     )
+    # An imported permission grant never appears in active_permission_grants.
+    assert scalar(source.owner, "SELECT count(*) FROM active_permission_grants") > 0
+    assert scalar(target.owner, "SELECT count(*) FROM active_permission_grants") == 0
     # An imported risk override never applies; the source's native one does.
     assert (
         scalar(
@@ -1127,6 +1130,18 @@ FUTURE_TIMES = {
     ),
     "pr_grade_outcomes": (
         "UPDATE pr_grade_outcomes SET observed_at = now() + interval '2 days'"
+    ),
+    "permission_grants": (
+        "UPDATE permission_grants SET created_at = now() + interval '2 days', "
+        "expires_at = CASE WHEN expires_at IS NOT NULL THEN now() + interval '30 days' END, "
+        "revoked_at = CASE WHEN revoked_at IS NOT NULL THEN now() + interval '3 days' END"
+    ),
+    "permission_grant_uses": (
+        "UPDATE permission_grant_uses SET used_at = now() + interval '2 days'"
+    ),
+    "outside_actions": (
+        "UPDATE outside_actions SET started_at = now() + interval '2 days', "
+        "finished_at = CASE WHEN finished_at IS NOT NULL THEN now() + interval '3 days' END"
     ),
     "audit_events": "UPDATE audit_events SET occurred_at = now() + interval '2 days'",
 }

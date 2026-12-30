@@ -13,6 +13,7 @@ from typing import Any
 import psycopg
 import psycopg.errors
 import pytest
+from _concurrency_support import race
 from _error_support import error_of_sql
 from _migration_support import DbEnv, connect, run_sql, scalar
 from psycopg.types.json import Jsonb
@@ -37,20 +38,15 @@ class PermWorld:
     other_user_id: str
     project_id: str
     other_project_id: str
-    integration_id: str
-    area_id: str
     bot_account_id: str
-    alt_bot_account_id: str
     person_account_id: str
     credential_id: str
     alt_credential_id: str
     person_credential_id: str
     bot_binding_id: str
-    read_binding_id: str
     person_binding_id: str
     open_run_id: str
     closed_run_id: str
-    other_project_run_id: str
 
 
 def _ins(conn: "psycopg.Connection[Any]", table: str, row: Mapping[str, object]) -> str:
@@ -140,19 +136,6 @@ def perm_world(migrated_db: DbEnv) -> PermWorld:
                 "area_id": area_id,
             },
         )
-        alt_bot_account_id = _ins(
-            conn,
-            "outside_accounts",
-            {
-                "id": make_id("acct"),
-                "owner_id": owner_id,
-                "slug": "gh-bot-2",
-                "name": "GH Bot 2",
-                "provider": "github",
-                "kind": "bot",
-                "area_id": area_id,
-            },
-        )
         person_account_id = _ins(
             conn,
             "outside_accounts",
@@ -220,20 +203,6 @@ def perm_world(migrated_db: DbEnv) -> PermWorld:
                 "credential_id": credential_id,
             },
         )
-        read_binding_id = _ins(
-            conn,
-            "project_integration_bindings",
-            {
-                "id": make_id("binding"),
-                "owner_id": owner_id,
-                "project_id": project_id,
-                "integration_id": integration_id,
-                "name": "gh-read",
-                "access": "read",
-                "account_id": bot_account_id,
-                "credential_id": credential_id,
-            },
-        )
         person_binding_id = _ins(
             conn,
             "project_integration_bindings",
@@ -273,18 +242,6 @@ def perm_world(migrated_db: DbEnv) -> PermWorld:
                 "ended_at": datetime.now(UTC) - timedelta(minutes=5),
             },
         )
-        other_project_run_id = _ins(
-            conn,
-            "runs",
-            {
-                "id": make_id("run"),
-                "owner_id": owner_id,
-                "project_id": other_project_id,
-                "temporal_workflow_id": "wf-other",
-                "temporal_run_id": "tr-other",
-                "status": "running",
-            },
-        )
         conn.commit()
     return PermWorld(
         owner_env=migrated_db.owner,
@@ -294,20 +251,15 @@ def perm_world(migrated_db: DbEnv) -> PermWorld:
         other_user_id=other_user_id,
         project_id=project_id,
         other_project_id=other_project_id,
-        integration_id=integration_id,
-        area_id=area_id,
         bot_account_id=bot_account_id,
-        alt_bot_account_id=alt_bot_account_id,
         person_account_id=person_account_id,
         credential_id=credential_id,
         alt_credential_id=alt_credential_id,
         person_credential_id=person_credential_id,
         bot_binding_id=bot_binding_id,
-        read_binding_id=read_binding_id,
         person_binding_id=person_binding_id,
         open_run_id=open_run_id,
         closed_run_id=closed_run_id,
-        other_project_run_id=other_project_run_id,
     )
 
 
@@ -463,19 +415,23 @@ def _create_request(
 
 def test_worker_cannot_touch_permission_tables_or_views(perm_world: PermWorld) -> None:
     w = perm_world
-    for table in (
-        "permission_grants",
-        "permission_grant_uses",
-        "permission_requests",
-        "outside_actions",
-    ):
+    mutable_updates = {
+        "permission_grants": "UPDATE public.permission_grants SET revoked_at = now()",
+        "permission_grant_uses": "UPDATE public.permission_grant_uses SET id = id",
+        "permission_requests": "UPDATE public.permission_requests SET status = 'cancelled'",
+        "outside_actions": "UPDATE public.outside_actions SET status = 'failed'",
+    }
+    for table, update_stmt in mutable_updates.items():
         for stmt in (
             f"SELECT * FROM public.{table}",
+            f"INSERT INTO public.{table} DEFAULT VALUES",
             f"DELETE FROM public.{table}",
-            f"UPDATE public.{table} SET id = id",
+            f"TRUNCATE public.{table}",
+            update_stmt,
         ):
             err = error_of_sql(w.worker_env, stmt)
             assert isinstance(err, psycopg.errors.InsufficientPrivilege), (table, stmt)
+            assert err.sqlstate == "42501"
     for view in (
         "active_permission_grants",
         "openappa_policy_current_revisions",
@@ -483,11 +439,13 @@ def test_worker_cannot_touch_permission_tables_or_views(perm_world: PermWorld) -
     ):
         err = error_of_sql(w.worker_env, f"SELECT * FROM public.{view}")
         assert isinstance(err, psycopg.errors.InsufficientPrivilege), view
+        assert err.sqlstate == "42501"
     for col in ("credential_id", "account_id"):
         err = error_of_sql(
             w.worker_env, f"SELECT {col} FROM public.project_integration_bindings"
         )
         assert isinstance(err, psycopg.errors.InsufficientPrivilege), col
+        assert err.sqlstate == "42501"
 
 
 def test_worker_can_read_openappa_base_tables_only(perm_world: PermWorld) -> None:
@@ -507,11 +465,14 @@ def test_worker_can_read_openappa_base_tables_only(perm_world: PermWorld) -> Non
             )
     for table in openappa_tables:
         for stmt in (
+            f"INSERT INTO public.{table} DEFAULT VALUES",
             f"DELETE FROM public.{table}",
+            f"TRUNCATE public.{table}",
             f"UPDATE public.{table} SET id = id",
         ):
             err = error_of_sql(w.worker_env, stmt)
             assert isinstance(err, psycopg.errors.InsufficientPrivilege), (table, stmt)
+            assert err.sqlstate == "42501"
 
 
 def test_tainted_at_is_monotonic_and_inherited_by_worker_child_runs(
@@ -1009,9 +970,10 @@ def test_request_lifecycle_and_outside_actions_enforcement(
         w.app_env,
         "INSERT INTO public.outside_actions (id, owner_id, project_id, run_id,"
         " idempotency_key, caller_kind, action_class, tool_ref, binding_id,"
-        " account_id, envelope_sha256, envelope_object_key, permission_request_id, status)"
-        " VALUES (%s, %s, %s, %s, 'oa-1', 'agent', 'tracker_write', 'github/comment@1',"
-        " %s, %s, %s, %s, %s, 'dispatched')",
+        " account_id, credential_id, envelope_sha256, envelope_object_key,"
+        " permission_request_id, status)"
+        " VALUES (%s, %s, %s, %s, 'lifecycle-1', 'agent', 'tracker_write',"
+        " 'github/comment@1', %s, %s, %s, %s, %s, %s, 'dispatched')",
         (
             make_id("outact"),
             w.owner_id,
@@ -1019,8 +981,9 @@ def test_request_lifecycle_and_outside_actions_enforcement(
             w.open_run_id,
             w.bot_binding_id,
             w.bot_account_id,
+            w.credential_id,
             "a" * 64,
-            f"envelopes/{w.project_id}/oa-1.bin",
+            f"envelopes/{w.project_id}/env-lifecycle-1.bin",
             req_id,
         ),
     )
@@ -1047,6 +1010,38 @@ def test_request_lifecycle_and_outside_actions_enforcement(
             " WHERE id = %s",
             (req_id,),
         )
+
+    # Moving the consumed approval to a different action_class, envelope, or tool fails (P0001).
+    for field, bad_val in (
+        ("action_class", "host_exec"),
+        ("tool_ref", "github/other@1"),
+        ("envelope_sha256", "b" * 64),
+        ("idempotency_key", "other-idem"),
+        ("credential_id", w.alt_credential_id),
+    ):
+        bad_row: dict[str, object] = {
+            "id": make_id("outact"),
+            "owner_id": w.owner_id,
+            "project_id": w.project_id,
+            "run_id": w.open_run_id,
+            "idempotency_key": "lifecycle-1",
+            "caller_kind": "agent",
+            "action_class": "tracker_write",
+            "tool_ref": "github/comment@1",
+            "binding_id": w.bot_binding_id,
+            "account_id": w.bot_account_id,
+            "credential_id": w.credential_id,
+            "envelope_sha256": "a" * 64,
+            "envelope_object_key": f"envelopes/{w.project_id}/env-lifecycle-1.bin",
+            "permission_request_id": req_id,
+            "status": "dispatched",
+        }
+        bad_row[field] = bad_val
+        with pytest.raises(psycopg.Error) as exc, connect(w.app_env) as conn:
+            _ins(conn, "outside_actions", bad_row)
+        assert exc.value.sqlstate == "P0001", field
+
+    with connect(w.app_env) as conn:
         act_id = _ins(
             conn,
             "outside_actions",
@@ -1055,18 +1050,42 @@ def test_request_lifecycle_and_outside_actions_enforcement(
                 "owner_id": w.owner_id,
                 "project_id": w.project_id,
                 "run_id": w.open_run_id,
-                "idempotency_key": "oa-1",
+                "idempotency_key": "lifecycle-1",
                 "caller_kind": "agent",
                 "action_class": "tracker_write",
                 "tool_ref": "github/comment@1",
                 "binding_id": w.bot_binding_id,
                 "account_id": w.bot_account_id,
+                "credential_id": w.credential_id,
                 "envelope_sha256": "a" * 64,
-                "envelope_object_key": f"envelopes/{w.project_id}/oa-1.bin",
+                "envelope_object_key": f"envelopes/{w.project_id}/env-lifecycle-1.bin",
                 "permission_request_id": req_id,
                 "status": "dispatched",
             },
         )
+    # Reusing the same permission_request_id on a second outside_actions row fails (23505).
+    err = error_of_sql(
+        w.app_env,
+        "INSERT INTO public.outside_actions (id, owner_id, project_id, run_id,"
+        " idempotency_key, caller_kind, action_class, tool_ref, binding_id,"
+        " account_id, credential_id, envelope_sha256, envelope_object_key,"
+        " permission_request_id, status)"
+        " VALUES (%s, %s, %s, %s, 'lifecycle-1', 'agent', 'tracker_write',"
+        " 'github/comment@1', %s, %s, %s, %s, %s, %s, 'dispatched')",
+        (
+            make_id("outact"),
+            w.owner_id,
+            w.project_id,
+            w.open_run_id,
+            w.bot_binding_id,
+            w.bot_account_id,
+            w.credential_id,
+            "a" * 64,
+            f"envelopes/{w.project_id}/env-lifecycle-1.bin",
+            req_id,
+        ),
+    )
+    assert err is not None and err.sqlstate == "23505"
     # Updating dispatched -> refused fails (P0001).
     err = error_of_sql(
         w.app_env,
@@ -1089,6 +1108,13 @@ def test_request_lifecycle_and_outside_actions_enforcement(
         (act_id,),
     )
     assert err is not None and err.sqlstate == "P0001"
+    # DELETE on permission_requests is blocked even for the owner (delete-guarded).
+    err = error_of_sql(
+        w.owner_env,
+        "DELETE FROM public.permission_requests WHERE id = %s",
+        (req_id,),
+    )
+    assert err is not None and err.sqlstate == "P0001"
 
 
 def test_imported_grants_and_requests_are_never_executable(
@@ -1108,6 +1134,22 @@ def test_imported_grants_and_requests_are_never_executable(
         }
     assert visible == {native_grant}
 
+    # Imported grant cannot be revoked/mutated by platform_app (OLD.origin = 'native').
+    imp_rev_did = _decision(
+        w.app_env,
+        w,
+        subject_type="permission_grants",
+        subject_id=imp_grant,
+        outcome="revoked",
+    )
+    err = error_of_sql(
+        w.app_env,
+        "UPDATE public.permission_grants SET revoked_at = now(), revoked_by_user_id = %s,"
+        " revoke_decision_id = %s, revoke_reason = 'user_revoked' WHERE id = %s",
+        (w.owner_id, imp_rev_did, imp_grant),
+    )
+    assert err is not None and err.sqlstate == "P0001"
+
     # Native grant_use referencing imported grant fails (P0001).
     err = error_of_sql(
         w.app_env,
@@ -1117,7 +1159,7 @@ def test_imported_grants_and_requests_are_never_executable(
     )
     assert err is not None and err.sqlstate == "P0001"
 
-    # Native decision on imported permission_request fails (P0001).
+    # Imported permission_request cannot change status at all (approved, expired, cancelled).
     imp_req = _create_request(
         w.owner_env, w, idempotency_key="imp-req", origin="import"
     )
@@ -1135,3 +1177,318 @@ def test_imported_grants_and_requests_are_never_executable(
         (did, w.owner_id, imp_req),
     )
     assert err is not None and err.sqlstate == "P0001"
+    for next_status in ("expired", "cancelled"):
+        err = error_of_sql(
+            w.app_env,
+            "UPDATE public.permission_requests SET status = %s WHERE id = %s",
+            (next_status, imp_req),
+        )
+        assert err is not None and err.sqlstate == "P0001"
+
+
+def test_native_grant_cannot_be_inserted_revoked_and_restored_is_owner_only(
+    perm_world: PermWorld,
+) -> None:
+    w = perm_world
+    # Direct native INSERT already revoked with binding_account_changed or expired fails.
+    gid = make_id("grant")
+    did = _decision(
+        w.app_env,
+        w,
+        subject_type="permission_grants",
+        subject_id=gid,
+        outcome="approved",
+    )
+    now = datetime.now(UTC)
+    with pytest.raises(psycopg.Error) as exc, connect(w.app_env) as conn:
+        _ins(
+            conn,
+            "permission_grants",
+            {
+                "id": gid,
+                "owner_id": w.owner_id,
+                "project_id": w.project_id,
+                "binding_id": w.bot_binding_id,
+                "account_id": w.bot_account_id,
+                "action_class": "ci_rerun",
+                "tool_ref": "github/pre-revoked@1",
+                "targets": [TARGET],
+                "granted_by_user_id": w.owner_id,
+                "grant_decision_id": did,
+                "created_at": now - timedelta(minutes=5),
+                "revoked_at": now,
+                "revoke_reason": "binding_account_changed",
+            },
+        )
+    assert exc.value.sqlstate == "P0001"
+
+    # platform_app cannot set revoke_reason = 'restored'; table owner can (1.7 disaster recovery).
+    live_gid = _create_grant(w.app_env, w, tool_ref="github/restore-check@1")
+    err = error_of_sql(
+        w.app_env,
+        "UPDATE public.permission_grants SET revoked_at = now(), revoke_reason = 'restored'"
+        " WHERE id = %s",
+        (live_gid,),
+    )
+    assert err is not None and err.sqlstate == "P0001"
+    with connect(w.owner_env) as conn:
+        run_sql(
+            conn,
+            "UPDATE public.permission_grants SET revoked_at = now(), revoke_reason = 'restored'"
+            " WHERE id = %s",
+            (live_gid,),
+        )
+    assert (
+        scalar(
+            w.app_env,
+            f"SELECT revoke_reason FROM public.permission_grants WHERE id = '{live_gid}'",
+        )
+        == "restored"
+    )
+
+
+def test_binding_access_downgrade_revokes_native_and_leaves_imports_intact(
+    perm_world: PermWorld,
+) -> None:
+    w = perm_world
+    imp_grant = _create_grant(
+        w.owner_env, w, tool_ref="github/access-imp@1", origin="import"
+    )
+    native_grant = _create_grant(w.app_env, w, tool_ref="github/access-nat@1")
+    imp_req = _create_request(
+        w.owner_env, w, idempotency_key="acc-imp", origin="import"
+    )
+    native_req = _create_request(w.app_env, w, idempotency_key="acc-nat")
+
+    # Downgrading access from 'change' to 'read' revokes native grants and expires native requests only.
+    with connect(w.app_env) as conn:
+        run_sql(
+            conn,
+            "UPDATE public.project_integration_bindings SET access = 'read' WHERE id = %s",
+            (w.bot_binding_id,),
+        )
+    assert (
+        scalar(
+            w.app_env,
+            f"SELECT revoke_reason FROM public.permission_grants WHERE id = '{native_grant}'",
+        )
+        == "binding_access_changed"
+    )
+    assert (
+        scalar(
+            w.app_env,
+            f"SELECT revoked_at FROM public.permission_grants WHERE id = '{imp_grant}'",
+        )
+        is None
+    )
+    assert (
+        scalar(
+            w.app_env,
+            f"SELECT status FROM public.permission_requests WHERE id = '{native_req}'",
+        )
+        == "expired"
+    )
+    assert (
+        scalar(
+            w.app_env,
+            f"SELECT status FROM public.permission_requests WHERE id = '{imp_req}'",
+        )
+        == "pending"
+    )
+    # Direct spoofing of binding_access_changed by platform_app fails (P0001).
+    with connect(w.app_env) as conn:
+        run_sql(
+            conn,
+            "UPDATE public.project_integration_bindings SET access = 'change' WHERE id = %s",
+            (w.bot_binding_id,),
+        )
+    fresh_grant = _create_grant(w.app_env, w, tool_ref="github/spoof-access@1")
+    err = error_of_sql(
+        w.app_env,
+        "UPDATE public.permission_grants SET revoked_at = now(),"
+        " revoke_reason = 'binding_access_changed' WHERE id = %s",
+        (fresh_grant,),
+    )
+    assert err is not None and err.sqlstate == "P0001"
+
+
+def test_grant_use_parity_and_missing_references_raise_23503(
+    perm_world: PermWorld,
+) -> None:
+    w = perm_world
+    gid = _create_grant(w.app_env, w, tool_ref="github/guse-parity@1")
+    guse_id = make_id("guse")
+    with connect(w.app_env) as conn:
+        _ins(
+            conn,
+            "permission_grant_uses",
+            {
+                "id": guse_id,
+                "owner_id": w.owner_id,
+                "project_id": w.project_id,
+                "grant_id": gid,
+                "run_id": w.open_run_id,
+                "idempotency_key": "guse-idem-1",
+                "subject_key": "check:github:repo:agent-director/platform:c1",
+            },
+        )
+    # Duplicate (grant_id, idempotency_key) fails with 23505.
+    err = error_of_sql(
+        w.app_env,
+        "INSERT INTO public.permission_grant_uses (id, owner_id, project_id, grant_id,"
+        " run_id, idempotency_key, subject_key) VALUES (%s, %s, %s, %s, %s, 'guse-idem-1', 'k')",
+        (make_id("guse"), w.owner_id, w.project_id, gid, w.open_run_id),
+    )
+    assert err is not None and err.sqlstate == "23505"
+
+    # Mismatched tool_ref on outside_actions citing grant_use_id fails (P0001).
+    err = error_of_sql(
+        w.app_env,
+        "INSERT INTO public.outside_actions (id, owner_id, project_id, run_id,"
+        " idempotency_key, caller_kind, action_class, tool_ref, binding_id,"
+        " account_id, credential_id, envelope_sha256, envelope_object_key,"
+        " grant_use_id, status)"
+        " VALUES (%s, %s, %s, %s, 'guse-idem-1', 'workflow_step', 'ci_rerun',"
+        " 'github/wrong-tool@1', %s, %s, %s, %s, %s, %s, 'dispatched')",
+        (
+            make_id("outact"),
+            w.owner_id,
+            w.project_id,
+            w.open_run_id,
+            w.bot_binding_id,
+            w.bot_account_id,
+            w.credential_id,
+            "c" * 64,
+            f"envelopes/{w.project_id}/guse-1.bin",
+            guse_id,
+        ),
+    )
+    assert err is not None and err.sqlstate == "P0001"
+
+    # Matching outside_actions insert succeeds; reusing grant_use_id fails (23505).
+    with connect(w.app_env) as conn:
+        _ins(
+            conn,
+            "outside_actions",
+            {
+                "id": make_id("outact"),
+                "owner_id": w.owner_id,
+                "project_id": w.project_id,
+                "run_id": w.open_run_id,
+                "idempotency_key": "guse-idem-1",
+                "caller_kind": "workflow_step",
+                "action_class": "ci_rerun",
+                "tool_ref": "github/guse-parity@1",
+                "binding_id": w.bot_binding_id,
+                "account_id": w.bot_account_id,
+                "credential_id": w.credential_id,
+                "envelope_sha256": "c" * 64,
+                "envelope_object_key": f"envelopes/{w.project_id}/guse-1.bin",
+                "grant_use_id": guse_id,
+                "status": "dispatched",
+            },
+        )
+    # Missing referenced permission_request_id / grant_use_id raises 23503.
+    err = error_of_sql(
+        w.app_env,
+        "INSERT INTO public.outside_actions (id, owner_id, project_id, run_id,"
+        " idempotency_key, caller_kind, action_class, tool_ref, binding_id,"
+        " account_id, credential_id, envelope_sha256, envelope_object_key,"
+        " grant_use_id, status)"
+        " VALUES (%s, %s, %s, %s, 'missing-guse', 'workflow_step', 'ci_rerun',"
+        " 'github/guse-parity@1', %s, %s, %s, %s, %s, %s, 'dispatched')",
+        (
+            make_id("outact"),
+            w.owner_id,
+            w.project_id,
+            w.open_run_id,
+            w.bot_binding_id,
+            w.bot_account_id,
+            w.credential_id,
+            "d" * 64,
+            f"envelopes/{w.project_id}/missing.bin",
+            make_id("guse"),
+        ),
+    )
+    assert err is not None and err.sqlstate == "23503"
+
+
+def test_concurrent_grant_revocation_blocks_grant_use(perm_world: PermWorld) -> None:
+    w = perm_world
+    gid = _create_grant(w.app_env, w, tool_ref="github/race-revoke@1")
+    rev_did = _decision(
+        w.app_env,
+        w,
+        subject_type="permission_grants",
+        subject_id=gid,
+        outcome="revoked",
+    )
+    err = race(
+        w.app_env,
+        lambda c: run_sql(
+            c,
+            "UPDATE public.permission_grants SET revoked_at = now(),"
+            " revoked_by_user_id = %s, revoke_decision_id = %s,"
+            " revoke_reason = 'user_revoked' WHERE id = %s",
+            (w.owner_id, rev_did, gid),
+        ),
+        lambda c: run_sql(
+            c,
+            "INSERT INTO public.permission_grant_uses (id, owner_id, project_id,"
+            " grant_id, run_id, idempotency_key, subject_key)"
+            " VALUES (%s, %s, %s, %s, %s, 'race-u1', 'k1')",
+            (make_id("guse"), w.owner_id, w.project_id, gid, w.open_run_id),
+        ),
+    )
+    assert err is not None and err.sqlstate == "P0001"
+
+
+def test_concurrent_binding_rotation_blocks_grant_use(perm_world: PermWorld) -> None:
+    w = perm_world
+    gid = _create_grant(w.app_env, w, tool_ref="github/race-rot@1")
+    err = race(
+        w.app_env,
+        lambda c: run_sql(
+            c,
+            "UPDATE public.project_integration_bindings SET credential_id = %s"
+            " WHERE id = %s",
+            (w.alt_credential_id, w.bot_binding_id),
+        ),
+        lambda c: run_sql(
+            c,
+            "INSERT INTO public.permission_grant_uses (id, owner_id, project_id,"
+            " grant_id, run_id, idempotency_key, subject_key)"
+            " VALUES (%s, %s, %s, %s, %s, 'race-rot-u1', 'k1')",
+            (make_id("guse"), w.owner_id, w.project_id, gid, w.open_run_id),
+        ),
+    )
+    assert err is not None and err.sqlstate == "P0001"
+
+
+def test_concurrent_parent_taint_is_inherited_by_worker_child(
+    perm_world: PermWorld,
+) -> None:
+    w = perm_world
+    taint_time = datetime.now(UTC) - timedelta(seconds=5)
+    child_id = make_id("run")
+    err = race(
+        w.app_env,
+        lambda c: run_sql(
+            c,
+            "UPDATE public.runs SET tainted_at = %s WHERE id = %s",
+            (taint_time, w.open_run_id),
+        ),
+        lambda c: run_sql(
+            c,
+            "INSERT INTO public.runs (id, owner_id, project_id, parent_run_id,"
+            " temporal_workflow_id, temporal_run_id, status)"
+            " VALUES (%s, %s, %s, %s, 'wf-race-child', 'tr-race-child', 'running')",
+            (child_id, w.owner_id, w.project_id, w.open_run_id),
+        ),
+        blocked_env=w.worker_env,
+    )
+    assert err is None
+    assert (
+        scalar(w.app_env, f"SELECT tainted_at FROM public.runs WHERE id = '{child_id}'")
+        == taint_time
+    )

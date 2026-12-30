@@ -884,8 +884,8 @@ def _repo() -> Col:
 
 def _build_record_kinds() -> tuple[RecordKind, ...]:
     """The record kinds in load order: every reference points to an earlier kind
-    (or, within ``tasks``, ``runs`` and ``pr_operator_grades``, to an earlier level
-    of the same kind)."""
+    (or, within ``tasks``, ``runs``, ``pr_operator_grades`` and ``permission_grants``,
+    to an earlier level of the same kind)."""
     overrides = (
         "auto_advance_questions_to_research_override",
         "auto_advance_research_to_design_override",

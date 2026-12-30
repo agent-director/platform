@@ -4756,37 +4756,56 @@ def _openappa() -> None:
         )
 
 
-def _permissions() -> None:
-    envelope_object_key_sql = (
-        "char_length(envelope_object_key) <= 256"
-        r" AND envelope_object_key !~ '\.\.'"
-        " AND envelope_object_key ~ ('^envelopes/' || project_id || '/[a-z0-9._-]+$')"
-    )
-    external_ref_safe_sql = (
-        "external_ref IS NULL OR ("
-        "char_length(external_ref) BETWEEN 1 AND 512"
-        r" AND external_ref !~ '[\u0000-\u0020\u007F]'"
-        " AND external_ref !~ '://[^/]*@'"
-        " AND external_ref !~ '[?#]')"
-    )
-    grantable_classes = (
-        "'browser_submit', 'ci_rerun', 'external_api_write',"
-        " 'message_send', 'pr_requeue', 'tracker_write'"
-    )
-    all_action_classes = (
-        "'code_publish', 'pr_auto_merge', 'outbound_voice', 'host_exec',"
-        " 'capability_proposal', 'ci_rerun', 'pr_requeue', 'tracker_write',"
-        " 'message_send', 'external_api_write', 'browser_submit'"
-    )
-    taint_opt_in_classes = "'ci_rerun', 'pr_requeue'"
-    subject_kinds = "'check', 'pr', 'issue', 'run', 'target'"
-    revoke_reasons = (
-        "'user_revoked', 'superseded', 'expired',"
-        " 'binding_account_changed', 'binding_credential_changed'"
-    )
+_PERM_ENVELOPE_OBJECT_KEY_SQL = (
+    "char_length(envelope_object_key) <= 256"
+    r" AND envelope_object_key !~ '\.\.'"
+    " AND envelope_object_key ~ ('^envelopes/' || project_id || '/[a-z0-9._-]+$')"
+)
+_PERM_EXTERNAL_REF_SAFE_SQL = (
+    "external_ref IS NULL OR ("
+    "char_length(external_ref) BETWEEN 1 AND 512"
+    rf" AND external_ref !~ '[\u0000-\u001F\u007F-\u009F{_WHITESPACE}]'"
+    " AND external_ref !~ '://[^/]*@'"
+    " AND external_ref !~ '[?#]')"
+)
+_PERM_GRANTABLE_CLASSES = (
+    "browser_submit",
+    "ci_rerun",
+    "external_api_write",
+    "message_send",
+    "pr_requeue",
+    "tracker_write",
+)
+_PERM_ALL_ACTION_CLASSES = (
+    "code_publish",
+    "pr_auto_merge",
+    "outbound_voice",
+    "host_exec",
+    "capability_proposal",
+    "ci_rerun",
+    "pr_requeue",
+    "tracker_write",
+    "message_send",
+    "external_api_write",
+    "browser_submit",
+)
+_PERM_TAINT_OPT_IN_SQL = "'ci_rerun', 'pr_requeue'"
+_PERM_SUBJECT_KINDS = ("check", "pr", "issue", "run", "target")
+_PERM_REVOKE_REASONS = (
+    "user_revoked",
+    "superseded",
+    "expired",
+    "binding_account_changed",
+    "binding_credential_changed",
+    "binding_access_changed",
+    "restored",
+)
 
+
+def _create_permission_grants() -> None:
+    table = "permission_grants"
     op.create_table(
-        "permission_grants",
+        table,
         sa.Column("project_id", _id_text(), nullable=False),
         sa.Column("binding_id", _id_text(), nullable=False),
         sa.Column("account_id", _id_text(), nullable=False),
@@ -4816,16 +4835,10 @@ def _permissions() -> None:
         sa.Column("id", _id_text(), nullable=False),
         sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
-        *_provenance_checks("permission_grants"),
-        _id_check("permission_grants", "grant"),
-        sa.CheckConstraint(
-            f"action_class IN ({grantable_classes})",
-            name=op.f("ck_permission_grants_action_class_values"),
-        ),
-        sa.CheckConstraint(
-            f"tool_ref ~ '[^{_WHITESPACE}]'",
-            name=op.f("ck_permission_grants_tool_ref_not_blank"),
-        ),
+        *_provenance_checks(table),
+        _id_check(table, "grant"),
+        _in_check(table, "action_class", _PERM_GRANTABLE_CLASSES),
+        _not_blank(table, "tool_ref"),
         sa.CheckConstraint(
             "char_length(tool_ref) <= 256",
             name=op.f("ck_permission_grants_tool_ref_length"),
@@ -4835,13 +4848,10 @@ def _permissions() -> None:
             name=op.f("ck_permission_grants_targets_nonempty_array"),
         ),
         sa.CheckConstraint(
-            f"NOT allow_when_tainted OR action_class IN ({taint_opt_in_classes})",
+            f"NOT allow_when_tainted OR action_class IN ({_PERM_TAINT_OPT_IN_SQL})",
             name=op.f("ck_permission_grants_taint_opt_in_action_class"),
         ),
-        sa.CheckConstraint(
-            f"per_subject_kind IN ({subject_kinds})",
-            name=op.f("ck_permission_grants_per_subject_kind_values"),
-        ),
+        _in_check(table, "per_subject_kind", _PERM_SUBJECT_KINDS),
         sa.CheckConstraint(
             "((per_subject_max IS NULL) = (per_subject_kind IS NULL))",
             name=op.f("ck_permission_grants_per_subject_pair"),
@@ -4874,122 +4884,82 @@ def _permissions() -> None:
             "supersedes_grant_id IS DISTINCT FROM id",
             name=op.f("ck_permission_grants_supersedes_not_self"),
         ),
-        sa.CheckConstraint(
-            f"revoke_reason IN ({revoke_reasons})",
-            name=op.f("ck_permission_grants_revoke_reason_values"),
-        ),
+        _in_check(table, "revoke_reason", _PERM_REVOKE_REASONS),
         sa.CheckConstraint(
             "(revoked_at IS NULL AND revoked_by_user_id IS NULL"
             " AND revoke_decision_id IS NULL AND revoke_reason IS NULL)"
             " OR (revoked_at IS NOT NULL AND revoked_at >= created_at"
             " AND revoked_by_user_id IS NULL AND revoke_decision_id IS NULL"
             " AND revoke_reason IN ('binding_account_changed',"
-            " 'binding_credential_changed', 'expired'))"
+            " 'binding_credential_changed', 'binding_access_changed',"
+            " 'expired', 'restored'))"
             " OR (revoked_at IS NOT NULL AND revoked_at >= created_at"
             " AND revoked_by_user_id IS NOT NULL"
             " AND revoke_decision_id IS NOT NULL"
             " AND revoke_reason IN ('user_revoked', 'superseded'))",
             name=op.f("ck_permission_grants_revocation_state"),
         ),
-        _owner_fk("permission_grants"),
-        _project_fk("permission_grants"),
-        sa.ForeignKeyConstraint(
-            ["granted_by_user_id"],
-            ["users.id"],
-            name=op.f("fk_permission_grants_granted_by_user_id_users"),
-            ondelete="RESTRICT",
-        ),
-        sa.ForeignKeyConstraint(
-            ["revoked_by_user_id"],
-            ["users.id"],
-            name=op.f("fk_permission_grants_revoked_by_user_id_users"),
-            ondelete="RESTRICT",
-        ),
-        sa.ForeignKeyConstraint(
-            ["project_id", "binding_id"],
-            [
-                "project_integration_bindings.project_id",
-                "project_integration_bindings.id",
-            ],
-            name=op.f(
-                "fk_permission_grants_project_id_binding_id_project_integration_bindings"
-            ),
-            ondelete="RESTRICT",
-        ),
+        _owner_fk(table),
+        _project_fk(table),
+        _user_fk(table, "granted_by_user_id"),
+        _user_fk(table, "revoked_by_user_id"),
+        _child_fk(table, "binding_id", "project_integration_bindings"),
         sa.ForeignKeyConstraint(
             ["owner_id", "account_id"],
             ["outside_accounts.owner_id", "outside_accounts.id"],
             name=op.f("fk_permission_grants_owner_id_account_id_outside_accounts"),
             ondelete="RESTRICT",
         ),
-        sa.ForeignKeyConstraint(
-            ["project_id", "grant_decision_id"],
-            ["decisions.project_id", "decisions.id"],
-            name=op.f("fk_permission_grants_project_id_grant_decision_id_decisions"),
-            ondelete="RESTRICT",
-        ),
-        sa.ForeignKeyConstraint(
-            ["project_id", "revoke_decision_id"],
-            ["decisions.project_id", "decisions.id"],
-            name=op.f("fk_permission_grants_project_id_revoke_decision_id_decisions"),
-            ondelete="RESTRICT",
-        ),
-        sa.ForeignKeyConstraint(
-            ["project_id", "supersedes_grant_id"],
-            ["permission_grants.project_id", "permission_grants.id"],
-            name=op.f(
-                "fk_permission_grants_project_id_supersedes_grant_id_permission_grants"
-            ),
-            ondelete="RESTRICT",
-        ),
+        _child_fk(table, "grant_decision_id", "decisions"),
+        _child_fk(table, "revoke_decision_id", "decisions"),
+        _child_fk(table, "supersedes_grant_id", "permission_grants"),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_permission_grants")),
-        sa.UniqueConstraint(
-            "owner_id", "id", name=op.f("uq_permission_grants_owner_id_id")
-        ),
-        sa.UniqueConstraint(
-            "project_id", "id", name=op.f("uq_permission_grants_project_id_id")
-        ),
+        _owner_unique(table),
+        _project_unique(table),
     )
     op.create_index(
         "uq_permission_grants_active_native",
-        "permission_grants",
+        table,
         ["project_id", "binding_id", "action_class", "tool_ref"],
         unique=True,
         postgresql_where=sa.text("revoked_at IS NULL AND origin = 'native'"),
     )
     op.create_index(
         "ix_permission_grants_project_id_binding_id",
-        "permission_grants",
+        table,
         ["project_id", "binding_id"],
         unique=False,
     )
     op.create_index(
         "ix_permission_grants_owner_id_account_id",
-        "permission_grants",
+        table,
         ["owner_id", "account_id"],
         unique=False,
     )
     op.create_index(
         "ix_permission_grants_project_id_grant_decision_id",
-        "permission_grants",
+        table,
         ["project_id", "grant_decision_id"],
         unique=False,
     )
     op.create_index(
         "ix_permission_grants_project_id_revoke_decision_id",
-        "permission_grants",
+        table,
         ["project_id", "revoke_decision_id"],
         unique=False,
     )
     op.create_index(
         "ix_permission_grants_project_id_supersedes_grant_id",
-        "permission_grants",
+        table,
         ["project_id", "supersedes_grant_id"],
         unique=False,
     )
 
+
+def _create_permission_grant_uses() -> None:
+    table = "permission_grant_uses"
     op.create_table(
-        "permission_grant_uses",
+        table,
         sa.Column("project_id", _id_text(), nullable=False),
         sa.Column("grant_id", _id_text(), nullable=False),
         sa.Column("run_id", _id_text(), nullable=False),
@@ -4999,40 +4969,27 @@ def _permissions() -> None:
         sa.Column("id", _id_text(), nullable=False),
         sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
-        *_provenance_checks("permission_grant_uses"),
-        _id_check("permission_grant_uses", "guse"),
+        *_provenance_checks(table),
+        _id_check(table, "guse"),
         sa.CheckConstraint(
             "run_id ~ '^run-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_permission_grant_uses_run_id_format"),
         ),
-        sa.CheckConstraint(
-            f"idempotency_key ~ '[^{_WHITESPACE}]'",
-            name=op.f("ck_permission_grant_uses_idempotency_key_not_blank"),
-        ),
+        _not_blank(table, "idempotency_key"),
         sa.CheckConstraint(
             "char_length(idempotency_key) <= 600",
             name=op.f("ck_permission_grant_uses_idempotency_key_length"),
         ),
-        sa.CheckConstraint(
-            f"subject_key ~ '[^{_WHITESPACE}]'",
-            name=op.f("ck_permission_grant_uses_subject_key_not_blank"),
-        ),
+        _not_blank(table, "subject_key"),
         sa.CheckConstraint(
             "char_length(subject_key) <= 256",
             name=op.f("ck_permission_grant_uses_subject_key_length"),
         ),
-        _owner_fk("permission_grant_uses"),
-        _project_fk("permission_grant_uses"),
-        sa.ForeignKeyConstraint(
-            ["project_id", "grant_id"],
-            ["permission_grants.project_id", "permission_grants.id"],
-            name=op.f("fk_permission_grant_uses_project_id_grant_id_permission_grants"),
-            ondelete="RESTRICT",
-        ),
+        _owner_fk(table),
+        _project_fk(table),
+        _child_fk(table, "grant_id", "permission_grants"),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_permission_grant_uses")),
-        sa.UniqueConstraint(
-            "owner_id", "id", name=op.f("uq_permission_grant_uses_owner_id_id")
-        ),
+        _owner_unique(table),
         sa.UniqueConstraint(
             "grant_id",
             "idempotency_key",
@@ -5041,13 +4998,28 @@ def _permissions() -> None:
     )
     op.create_index(
         "ix_permission_grant_uses_project_id_grant_id",
-        "permission_grant_uses",
+        table,
         ["project_id", "grant_id"],
         unique=False,
     )
+    op.create_index(
+        "ix_permission_grant_uses_grant_id_subject_key",
+        table,
+        ["grant_id", "subject_key"],
+        unique=False,
+    )
+    op.create_index(
+        "ix_permission_grant_uses_grant_id_used_at",
+        table,
+        ["grant_id", "used_at"],
+        unique=False,
+    )
 
+
+def _create_permission_requests() -> None:
+    table = "permission_requests"
     op.create_table(
-        "permission_requests",
+        table,
         sa.Column("project_id", _id_text(), nullable=False),
         sa.Column("run_id", _id_text(), nullable=False),
         sa.Column("binding_id", _id_text(), nullable=False),
@@ -5073,16 +5045,10 @@ def _permissions() -> None:
         sa.Column("id", _id_text(), nullable=False),
         sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
-        *_provenance_checks("permission_requests"),
-        _id_check("permission_requests", "permreq"),
-        sa.CheckConstraint(
-            f"action_class IN ({all_action_classes})",
-            name=op.f("ck_permission_requests_action_class_values"),
-        ),
-        sa.CheckConstraint(
-            f"tool_ref ~ '[^{_WHITESPACE}]'",
-            name=op.f("ck_permission_requests_tool_ref_not_blank"),
-        ),
+        *_provenance_checks(table),
+        _id_check(table, "permreq"),
+        _in_check(table, "action_class", _PERM_ALL_ACTION_CLASSES),
+        _not_blank(table, "tool_ref"),
         sa.CheckConstraint(
             "char_length(tool_ref) <= 256",
             name=op.f("ck_permission_requests_tool_ref_length"),
@@ -5100,26 +5066,28 @@ def _permissions() -> None:
             name=op.f("ck_permission_requests_envelope_sha256_hex"),
         ),
         sa.CheckConstraint(
-            envelope_object_key_sql,
+            _PERM_ENVELOPE_OBJECT_KEY_SQL,
             name=op.f("ck_permission_requests_envelope_object_key_format"),
         ),
-        sa.CheckConstraint(
-            f"idempotency_key ~ '[^{_WHITESPACE}]'",
-            name=op.f("ck_permission_requests_idempotency_key_not_blank"),
-        ),
+        _not_blank(table, "idempotency_key"),
         sa.CheckConstraint(
             "char_length(idempotency_key) <= 600",
             name=op.f("ck_permission_requests_idempotency_key_length"),
         ),
-        sa.CheckConstraint(
-            "reason IN ('no_matching_grant', 'grant_limit_reached',"
-            " 'tainted_session', 'policy_ask')",
-            name=op.f("ck_permission_requests_reason_values"),
+        _in_check(
+            table,
+            "reason",
+            (
+                "no_matching_grant",
+                "grant_limit_reached",
+                "tainted_session",
+                "policy_ask",
+            ),
         ),
-        sa.CheckConstraint(
-            "status IN ('pending', 'approved', 'denied', 'consumed',"
-            " 'expired', 'cancelled')",
-            name=op.f("ck_permission_requests_status_values"),
+        _in_check(
+            table,
+            "status",
+            ("pending", "approved", "denied", "consumed", "expired", "cancelled"),
         ),
         sa.CheckConstraint(
             "status NOT IN ('approved', 'denied', 'consumed')"
@@ -5149,26 +5117,11 @@ def _permissions() -> None:
             " AND consumed_at >= decided_at)",
             name=op.f("ck_permission_requests_consumed_after_decided"),
         ),
-        _owner_fk("permission_requests"),
-        _project_fk("permission_requests"),
-        _run_fk("permission_requests"),
-        sa.ForeignKeyConstraint(
-            ["decided_by_user_id"],
-            ["users.id"],
-            name=op.f("fk_permission_requests_decided_by_user_id_users"),
-            ondelete="RESTRICT",
-        ),
-        sa.ForeignKeyConstraint(
-            ["project_id", "binding_id"],
-            [
-                "project_integration_bindings.project_id",
-                "project_integration_bindings.id",
-            ],
-            name=op.f(
-                "fk_permission_requests_project_id_binding_id_project_integration_bindings"
-            ),
-            ondelete="RESTRICT",
-        ),
+        _owner_fk(table),
+        _project_fk(table),
+        _run_fk(table),
+        _user_fk(table, "decided_by_user_id"),
+        _child_fk(table, "binding_id", "project_integration_bindings"),
         sa.ForeignKeyConstraint(
             ["owner_id", "account_id"],
             ["outside_accounts.owner_id", "outside_accounts.id"],
@@ -5181,16 +5134,9 @@ def _permissions() -> None:
             name=op.f("fk_permission_requests_owner_id_credential_id_credentials"),
             ondelete="RESTRICT",
         ),
-        sa.ForeignKeyConstraint(
-            ["project_id", "decision_id"],
-            ["decisions.project_id", "decisions.id"],
-            name=op.f("fk_permission_requests_project_id_decision_id_decisions"),
-            ondelete="RESTRICT",
-        ),
+        _child_fk(table, "decision_id", "decisions"),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_permission_requests")),
-        sa.UniqueConstraint(
-            "owner_id", "id", name=op.f("uq_permission_requests_owner_id_id")
-        ),
+        _owner_unique(table),
         sa.UniqueConstraint(
             "project_id",
             "run_id",
@@ -5200,31 +5146,43 @@ def _permissions() -> None:
     )
     op.create_index(
         "ix_permission_requests_project_id_binding_id",
-        "permission_requests",
+        table,
         ["project_id", "binding_id"],
         unique=False,
     )
     op.create_index(
+        "ix_permission_requests_open_project_id_binding_id",
+        table,
+        ["project_id", "binding_id"],
+        unique=False,
+        postgresql_where=sa.text(
+            "status IN ('pending', 'approved') AND origin = 'native'"
+        ),
+    )
+    op.create_index(
         "ix_permission_requests_owner_id_account_id",
-        "permission_requests",
+        table,
         ["owner_id", "account_id"],
         unique=False,
     )
     op.create_index(
         "ix_permission_requests_owner_id_credential_id",
-        "permission_requests",
+        table,
         ["owner_id", "credential_id"],
         unique=False,
     )
     op.create_index(
         "ix_permission_requests_project_id_decision_id",
-        "permission_requests",
+        table,
         ["project_id", "decision_id"],
         unique=False,
     )
 
+
+def _create_outside_actions() -> None:
+    table = "outside_actions"
     op.create_table(
-        "outside_actions",
+        table,
         sa.Column("project_id", _id_text(), nullable=False),
         sa.Column("run_id", _id_text(), nullable=False),
         sa.Column("step_key", sa.Text(), nullable=True),
@@ -5248,8 +5206,8 @@ def _permissions() -> None:
         sa.Column("id", _id_text(), nullable=False),
         sa.Column("owner_id", _id_text(), nullable=False),
         *_provenance_columns(),
-        *_provenance_checks("outside_actions"),
-        _id_check("outside_actions", "outact"),
+        *_provenance_checks(table),
+        _id_check(table, "outact"),
         sa.CheckConstraint(
             "project_id ~ '^project-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_outside_actions_project_id_format"),
@@ -5287,26 +5245,14 @@ def _permissions() -> None:
             f" AND step_key ~ '[^{_WHITESPACE}]')",
             name=op.f("ck_outside_actions_step_key_format"),
         ),
-        sa.CheckConstraint(
-            f"idempotency_key ~ '[^{_WHITESPACE}]'",
-            name=op.f("ck_outside_actions_idempotency_key_not_blank"),
-        ),
+        _not_blank(table, "idempotency_key"),
         sa.CheckConstraint(
             "char_length(idempotency_key) <= 600",
             name=op.f("ck_outside_actions_idempotency_key_length"),
         ),
-        sa.CheckConstraint(
-            "caller_kind IN ('agent', 'workflow_step')",
-            name=op.f("ck_outside_actions_caller_kind_values"),
-        ),
-        sa.CheckConstraint(
-            f"action_class IN ({all_action_classes})",
-            name=op.f("ck_outside_actions_action_class_values"),
-        ),
-        sa.CheckConstraint(
-            f"tool_ref ~ '[^{_WHITESPACE}]'",
-            name=op.f("ck_outside_actions_tool_ref_not_blank"),
-        ),
+        _in_check(table, "caller_kind", ("agent", "workflow_step")),
+        _in_check(table, "action_class", _PERM_ALL_ACTION_CLASSES),
+        _not_blank(table, "tool_ref"),
         sa.CheckConstraint(
             "char_length(tool_ref) <= 256",
             name=op.f("ck_outside_actions_tool_ref_length"),
@@ -5316,13 +5262,13 @@ def _permissions() -> None:
             name=op.f("ck_outside_actions_envelope_sha256_hex"),
         ),
         sa.CheckConstraint(
-            envelope_object_key_sql,
+            _PERM_ENVELOPE_OBJECT_KEY_SQL,
             name=op.f("ck_outside_actions_envelope_object_key_format"),
         ),
-        sa.CheckConstraint(
-            "status IN ('dispatched', 'succeeded', 'failed',"
-            " 'outcome_unknown', 'refused')",
-            name=op.f("ck_outside_actions_status_values"),
+        _in_check(
+            table,
+            "status",
+            ("dispatched", "succeeded", "failed", "outcome_unknown", "refused"),
         ),
         sa.CheckConstraint(
             "status = 'refused' OR ((permission_request_id IS NOT NULL)"
@@ -5343,18 +5289,16 @@ def _permissions() -> None:
             name=op.f("ck_outside_actions_finished_after_started"),
         ),
         sa.CheckConstraint(
-            external_ref_safe_sql,
+            _PERM_EXTERNAL_REF_SAFE_SQL,
             name=op.f("ck_outside_actions_external_ref_safe"),
         ),
         sa.CheckConstraint(
             "error_code IS NULL OR error_code ~ '^[a-z][a-z0-9_]{0,63}$'",
             name=op.f("ck_outside_actions_error_code_format"),
         ),
-        _owner_fk("outside_actions"),
+        _owner_fk(table),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_outside_actions")),
-        sa.UniqueConstraint(
-            "owner_id", "id", name=op.f("uq_outside_actions_owner_id_id")
-        ),
+        _owner_unique(table),
         sa.UniqueConstraint(
             "project_id",
             "run_id",
@@ -5364,24 +5308,31 @@ def _permissions() -> None:
     )
     op.create_index(
         "uq_outside_actions_permission_request_id",
-        "outside_actions",
+        table,
         ["permission_request_id"],
         unique=True,
         postgresql_where=sa.text("permission_request_id IS NOT NULL"),
     )
     op.create_index(
         "uq_outside_actions_grant_use_id",
-        "outside_actions",
+        table,
         ["grant_use_id"],
         unique=True,
         postgresql_where=sa.text("grant_use_id IS NOT NULL"),
     )
     op.create_index(
         "ix_outside_actions_project_id_started_at",
-        "outside_actions",
+        table,
         ["project_id", "started_at"],
         unique=False,
     )
+
+
+def _permissions() -> None:
+    _create_permission_grants()
+    _create_permission_grant_uses()
+    _create_permission_requests()
+    _create_outside_actions()
 
     helpers.create_view(
         op,
@@ -5401,7 +5352,10 @@ def _permissions() -> None:
         "permission_grants",
         allowed_update=helpers.AllowedUpdate(
             columns=helpers.update_columns("permission_grants", [revision]),
-            condition_sql="OLD.revoked_at IS NULL AND NEW.revoked_at IS NOT NULL",
+            condition_sql=(
+                "OLD.origin = 'native' AND OLD.revoked_at IS NULL"
+                " AND NEW.revoked_at IS NOT NULL"
+            ),
         ),
     )
     helpers.create_not_in_future_trigger(op, "permission_grants", "created_at")

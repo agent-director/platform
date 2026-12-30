@@ -947,13 +947,171 @@ def _seed_permissions(
         )
         return did
 
-    # 1. Active grants covering all GRANTABLE_ACTION_CLASS, SubjectKind, and allow_when_tainted.
+    # 1. Revoked grants covering every GRANT_REVOKE_REASON and supersedes_grant_id.
+    #    Seed binding-triggered revocations first so toggling the binding does not
+    #    revoke the active grants created below.
+    grants_tbl = _table("permission_grants")
+
+    def _insert_unrevoked_grant(
+        gid: str,
+        tool_ref: str,
+        *,
+        created_at: datetime | None = None,
+        expires_at: datetime | None = None,
+        supersedes_grant_id: str | None = None,
+        allow_when_tainted: bool = False,
+    ) -> None:
+        gdid = perm_decision("permission_grants", gid, "approved")
+        row: dict[str, Any] = {
+            **base,
+            "id": gid,
+            "binding_id": binding_id,
+            "account_id": account_id,
+            "action_class": "ci_rerun",
+            "tool_ref": tool_ref,
+            "targets": [target],
+            "allow_when_tainted": allow_when_tainted,
+            "granted_by_user_id": alice,
+            "grant_decision_id": gdid,
+            "expires_at": expires_at,
+            "supersedes_grant_id": supersedes_grant_id,
+        }
+        if created_at is not None:
+            row["created_at"] = created_at
+        _insert(connection, order, "permission_grants", [row])
+
+    # binding_credential_changed
+    cred_gid = make_id("grant")
+    _insert_unrevoked_grant(
+        cred_gid,
+        "github/revoked-binding_credential_changed@1",
+        created_at=now - timedelta(hours=3),
+    )
+    connection.execute(
+        update(bindings).where(bindings.c.id == binding_id).values(credential_id=None)
+    )
+    connection.execute(
+        update(bindings)
+        .where(bindings.c.id == binding_id)
+        .values(credential_id=credential_id)
+    )
+
+    # binding_account_changed
+    acct_gid = make_id("grant")
+    _insert_unrevoked_grant(
+        acct_gid,
+        "github/revoked-binding_account_changed@1",
+        created_at=now - timedelta(hours=3),
+    )
+    connection.execute(
+        update(bindings)
+        .where(bindings.c.id == binding_id)
+        .values(account_id=None, credential_id=None)
+    )
+    connection.execute(
+        update(bindings)
+        .where(bindings.c.id == binding_id)
+        .values(account_id=account_id, credential_id=credential_id)
+    )
+
+    # binding_access_changed
+    access_gid = make_id("grant")
+    _insert_unrevoked_grant(
+        access_gid,
+        "github/revoked-binding_access_changed@1",
+        created_at=now - timedelta(hours=3),
+    )
+    connection.execute(
+        update(bindings).where(bindings.c.id == binding_id).values(access="read")
+    )
+    connection.execute(
+        update(bindings).where(bindings.c.id == binding_id).values(access="change")
+    )
+
+    # Grant chain covering supersedes_grant_id.
+    superseded_id = make_id("grant")
+    _insert_unrevoked_grant(
+        superseded_id,
+        "github/rerun-chain@1",
+        created_at=now - timedelta(hours=2),
+    )
+    superseded_revoke_did = perm_decision("permission_grants", superseded_id, "revoked")
+    connection.execute(
+        update(grants_tbl)
+        .where(grants_tbl.c.id == superseded_id)
+        .values(
+            revoked_at=now - timedelta(hours=1),
+            revoked_by_user_id=alice,
+            revoke_decision_id=superseded_revoke_did,
+            revoke_reason="superseded",
+        )
+    )
+    replacement_id = make_id("grant")
+    _insert_unrevoked_grant(
+        replacement_id,
+        "github/rerun-chain@1",
+        supersedes_grant_id=superseded_id,
+        allow_when_tainted=True,
+    )
+
+    # user_revoked, expired, and restored (owner-level disaster recovery)
+    user_rev_gid = make_id("grant")
+    _insert_unrevoked_grant(
+        user_rev_gid,
+        "github/revoked-user_revoked@1",
+        created_at=now - timedelta(hours=3),
+    )
+    user_rev_did = perm_decision("permission_grants", user_rev_gid, "revoked")
+    connection.execute(
+        update(grants_tbl)
+        .where(grants_tbl.c.id == user_rev_gid)
+        .values(
+            revoked_at=now - timedelta(hours=1),
+            revoked_by_user_id=alice,
+            revoke_decision_id=user_rev_did,
+            revoke_reason="user_revoked",
+        )
+    )
+
+    exp_gid = make_id("grant")
+    _insert_unrevoked_grant(
+        exp_gid,
+        "github/revoked-expired@1",
+        created_at=now - timedelta(hours=3),
+        expires_at=now - timedelta(hours=2),
+    )
+    connection.execute(
+        update(grants_tbl)
+        .where(grants_tbl.c.id == exp_gid)
+        .values(
+            revoked_at=now - timedelta(hours=1),
+            revoke_reason="expired",
+        )
+    )
+
+    restored_gid = make_id("grant")
+    _insert_unrevoked_grant(
+        restored_gid,
+        "github/revoked-restored@1",
+        created_at=now - timedelta(hours=3),
+    )
+    connection.execute(
+        update(grants_tbl)
+        .where(grants_tbl.c.id == restored_gid)
+        .values(
+            revoked_at=now - timedelta(hours=1),
+            revoke_reason="restored",
+        )
+    )
+
+    # 2. Active grants covering all GRANTABLE_ACTION_CLASS, SubjectKind, and allow_when_tainted.
     subject_kinds = [member.value for member in enums.SubjectKind]
-    active_grants: list[str] = []
+    active_grants: list[tuple[str, str, str]] = []
     for idx, action_class in enumerate(enums.GRANTABLE_ACTION_CLASS.values):
         gid = make_id("grant")
         did = perm_decision("permission_grants", gid, "approved")
         sk = subject_kinds[idx % len(subject_kinds)]
+        tool_ref = f"github/{action_class}@1"
         _insert(
             connection,
             order,
@@ -965,7 +1123,7 @@ def _seed_permissions(
                     "binding_id": binding_id,
                     "account_id": account_id,
                     "action_class": action_class,
-                    "tool_ref": f"github/{action_class}@1",
+                    "tool_ref": tool_ref,
                     "targets": [target],
                     "allow_when_tainted": action_class
                     in enums.TAINT_OPT_IN_ACTION_CLASS.values,
@@ -980,94 +1138,14 @@ def _seed_permissions(
                 }
             ],
         )
-        active_grants.append(gid)
-
-    # 2. Revoked grants covering every GRANT_REVOKE_REASON and supersedes_grant_id.
-    superseded_id = make_id("grant")
-    superseded_grant_did = perm_decision("permission_grants", superseded_id, "approved")
-    superseded_revoke_did = perm_decision("permission_grants", superseded_id, "revoked")
-    _insert(
-        connection,
-        order,
-        "permission_grants",
-        [
-            {
-                **base,
-                "id": superseded_id,
-                "binding_id": binding_id,
-                "account_id": account_id,
-                "action_class": "ci_rerun",
-                "tool_ref": "github/rerun-chain@1",
-                "targets": [target],
-                "allow_when_tainted": False,
-                "granted_by_user_id": alice,
-                "grant_decision_id": superseded_grant_did,
-                "created_at": now - timedelta(hours=2),
-                "revoked_at": now - timedelta(hours=1),
-                "revoked_by_user_id": alice,
-                "revoke_decision_id": superseded_revoke_did,
-                "revoke_reason": "superseded",
-            }
-        ],
-    )
-    replacement_id = make_id("grant")
-    replacement_did = perm_decision("permission_grants", replacement_id, "approved")
-    _insert(
-        connection,
-        order,
-        "permission_grants",
-        [
-            {
-                **base,
-                "id": replacement_id,
-                "binding_id": binding_id,
-                "account_id": account_id,
-                "action_class": "ci_rerun",
-                "tool_ref": "github/rerun-chain@1",
-                "targets": [target],
-                "allow_when_tainted": True,
-                "granted_by_user_id": alice,
-                "grant_decision_id": replacement_did,
-                "supersedes_grant_id": superseded_id,
-            }
-        ],
-    )
-    for reason in (
-        "user_revoked",
-        "expired",
-        "binding_account_changed",
-        "binding_credential_changed",
-    ):
-        gid = make_id("grant")
-        gdid = perm_decision("permission_grants", gid, "approved")
-        row: dict[str, Any] = {
-            **base,
-            "id": gid,
-            "binding_id": binding_id,
-            "account_id": account_id,
-            "action_class": "ci_rerun",
-            "tool_ref": f"github/revoked-{reason}@1",
-            "targets": [target],
-            "allow_when_tainted": False,
-            "granted_by_user_id": alice,
-            "grant_decision_id": gdid,
-            "created_at": now - timedelta(hours=3),
-            "revoked_at": now - timedelta(hours=1),
-            "revoke_reason": reason,
-        }
-        if reason == "user_revoked":
-            row["revoked_by_user_id"] = alice
-            row["revoke_decision_id"] = perm_decision(
-                "permission_grants", gid, "revoked"
-            )
-        elif reason == "expired":
-            row["expires_at"] = now - timedelta(hours=2)
-        _insert(connection, order, "permission_grants", [row])
+        active_grants.append((gid, action_class, tool_ref))
 
     # 3. Grant uses on active_grants[0].
-    grant_uses: list[str] = []
+    first_grant_id, first_grant_class, first_grant_tool = active_grants[0]
+    grant_uses: list[tuple[str, str]] = []
     for idx in range(4):
         guse_id = make_id("guse")
+        idem = f"seed-guse-{idx}"
         _insert(
             connection,
             order,
@@ -1076,25 +1154,29 @@ def _seed_permissions(
                 {
                     **base,
                     "id": guse_id,
-                    "grant_id": active_grants[0],
+                    "grant_id": first_grant_id,
                     "run_id": open_run,
-                    "idempotency_key": f"seed-guse-{idx}",
+                    "idempotency_key": idem,
                     "subject_key": f"check:github:repo:agent-director/platform:c{idx}",
                     "used_at": now - timedelta(minutes=10 - idx),
                 }
             ],
         )
-        grant_uses.append(guse_id)
+        grant_uses.append((guse_id, idem))
 
     # 4. Permission requests covering all ActionClass, PermissionRequestReason, and PermissionRequestStatus.
     all_actions = [member.value for member in enums.ActionClass]
     reasons = enums.PERMISSION_REQUEST_REASON.values
     statuses = enums.PERMISSION_REQUEST_STATUS.values
     requests_tbl = _table("permission_requests")
-    consumed_request_id = ""
+    consumed_req: tuple[str, str, str, str, str, str] | None = None
     for idx in range(max(len(all_actions), len(reasons), len(statuses))):
         req_id = make_id("permreq")
         action_class = all_actions[idx % len(all_actions)]
+        tool_ref = f"github/{action_class}@1"
+        req_sha = f"{idx:064x}"
+        req_key = f"envelopes/{alpha.project}/req-{idx}.bin"
+        req_idem = f"seed-req-{idx}"
         reason = reasons[idx % len(reasons)]
         target_status = statuses[idx % len(statuses)]
         suggested = (
@@ -1122,11 +1204,11 @@ def _seed_permissions(
                     "account_id": account_id,
                     "credential_id": credential_id,
                     "action_class": action_class,
-                    "tool_ref": f"github/{action_class}@1",
+                    "tool_ref": tool_ref,
                     "target": target,
-                    "envelope_sha256": f"{idx:064x}",
-                    "envelope_object_key": f"envelopes/{alpha.project}/req-{idx}.bin",
-                    "idempotency_key": f"seed-req-{idx}",
+                    "envelope_sha256": req_sha,
+                    "envelope_object_key": req_key,
+                    "idempotency_key": req_idem,
                     "reason": reason,
                     "suggested_grant": suggested,
                     "expires_at": now + timedelta(hours=2),
@@ -1155,8 +1237,15 @@ def _seed_permissions(
                         consumed_at=now - timedelta(minutes=1),
                     )
                 )
-                if not consumed_request_id:
-                    consumed_request_id = req_id
+                if consumed_req is None:
+                    consumed_req = (
+                        req_id,
+                        req_idem,
+                        action_class,
+                        tool_ref,
+                        req_sha,
+                        req_key,
+                    )
         elif target_status == "denied":
             did = perm_decision("permission_requests", req_id, "denied")
             connection.execute(
@@ -1177,36 +1266,105 @@ def _seed_permissions(
             )
 
     # 5. Outside actions covering all ActionClass, CallerKind, OutsideActionStatus, and optional columns.
+    assert consumed_req is not None
+    c_req_id, c_req_idem, c_req_class, c_req_tool, c_req_sha, c_req_key = consumed_req
     caller_kinds = [member.value for member in enums.CallerKind]
-    # 4 dispatched/terminal rows via grant_uses + 1 succeeded via consumed_request_id + refused rows for remaining ActionClass values.
-    action_specs: list[tuple[str, str | None, str | None, str | None, str | None]] = [
-        ("dispatched", None, grant_uses[0], None, None),
-        (
-            "succeeded",
-            consumed_request_id,
-            None,
-            "https://github.com/org/repo/runs/1",
-            None,
-        ),
-        ("failed", None, grant_uses[1], None, "upstream_502"),
-        ("outcome_unknown", None, grant_uses[2], None, "transport_timeout"),
+    authorized_rows: list[dict[str, Any]] = [
+        {
+            **base,
+            "id": make_id("outact"),
+            "run_id": open_run,
+            "step_key": "step-0",
+            "idempotency_key": grant_uses[0][1],
+            "caller_kind": caller_kinds[0],
+            "action_class": first_grant_class,
+            "tool_ref": first_grant_tool,
+            "binding_id": binding_id,
+            "account_id": account_id,
+            "credential_id": credential_id,
+            "represented_user_id": bob,
+            "envelope_sha256": f"{100:064x}",
+            "envelope_object_key": f"envelopes/{alpha.project}/act-g0.bin",
+            "permission_request_id": None,
+            "grant_use_id": grant_uses[0][0],
+            "status": "dispatched",
+            "started_at": now - timedelta(minutes=1),
+            "finished_at": None,
+            "external_ref": None,
+            "error_code": None,
+        },
+        {
+            **base,
+            "id": make_id("outact"),
+            "run_id": open_run,
+            "step_key": None,
+            "idempotency_key": c_req_idem,
+            "caller_kind": caller_kinds[1 % len(caller_kinds)],
+            "action_class": c_req_class,
+            "tool_ref": c_req_tool,
+            "binding_id": binding_id,
+            "account_id": account_id,
+            "credential_id": credential_id,
+            "represented_user_id": None,
+            "envelope_sha256": c_req_sha,
+            "envelope_object_key": c_req_key,
+            "permission_request_id": c_req_id,
+            "grant_use_id": None,
+            "status": "succeeded",
+            "started_at": now - timedelta(minutes=1),
+            "finished_at": now - timedelta(seconds=30),
+            "external_ref": "https://github.com/org/repo/runs/1",
+            "error_code": None,
+        },
+        {
+            **base,
+            "id": make_id("outact"),
+            "run_id": open_run,
+            "step_key": "step-2",
+            "idempotency_key": grant_uses[1][1],
+            "caller_kind": caller_kinds[0],
+            "action_class": first_grant_class,
+            "tool_ref": first_grant_tool,
+            "binding_id": binding_id,
+            "account_id": account_id,
+            "credential_id": credential_id,
+            "represented_user_id": None,
+            "envelope_sha256": f"{102:064x}",
+            "envelope_object_key": f"envelopes/{alpha.project}/act-g1.bin",
+            "permission_request_id": None,
+            "grant_use_id": grant_uses[1][0],
+            "status": "failed",
+            "started_at": now - timedelta(minutes=1),
+            "finished_at": now - timedelta(seconds=30),
+            "external_ref": None,
+            "error_code": "upstream_502",
+        },
+        {
+            **base,
+            "id": make_id("outact"),
+            "run_id": open_run,
+            "step_key": None,
+            "idempotency_key": grant_uses[2][1],
+            "caller_kind": caller_kinds[1 % len(caller_kinds)],
+            "action_class": first_grant_class,
+            "tool_ref": first_grant_tool,
+            "binding_id": binding_id,
+            "account_id": account_id,
+            "credential_id": credential_id,
+            "represented_user_id": None,
+            "envelope_sha256": f"{103:064x}",
+            "envelope_object_key": f"envelopes/{alpha.project}/act-g2.bin",
+            "permission_request_id": None,
+            "grant_use_id": grant_uses[2][0],
+            "status": "outcome_unknown",
+            "started_at": now - timedelta(minutes=1),
+            "finished_at": now - timedelta(seconds=30),
+            "external_ref": None,
+            "error_code": "transport_timeout",
+        },
     ]
+    _insert(connection, order, "outside_actions", authorized_rows)
     for idx, action_class in enumerate(all_actions):
-        if idx < len(action_specs):
-            status, req_ptr, guse_ptr, ext_ref, err_code = action_specs[idx]
-        else:
-            status, req_ptr, guse_ptr, ext_ref, err_code = (
-                "refused",
-                None,
-                None,
-                None,
-                "policy_denied",
-            )
-        finished = (
-            now - timedelta(seconds=30)
-            if status in ("succeeded", "failed", "outcome_unknown")
-            else None
-        )
         _insert(
             connection,
             order,
@@ -1216,24 +1374,24 @@ def _seed_permissions(
                     **base,
                     "id": make_id("outact"),
                     "run_id": open_run,
-                    "step_key": f"step-{idx}" if idx % 2 == 0 else None,
-                    "idempotency_key": f"seed-outact-{idx}",
+                    "step_key": f"refused-{idx}" if idx % 2 == 0 else None,
+                    "idempotency_key": f"seed-outact-refused-{idx}",
                     "caller_kind": caller_kinds[idx % len(caller_kinds)],
                     "action_class": action_class,
                     "tool_ref": f"github/{action_class}@1",
                     "binding_id": binding_id,
                     "account_id": account_id,
                     "credential_id": credential_id,
-                    "represented_user_id": bob if idx == 0 else None,
-                    "envelope_sha256": f"{(idx + 100):064x}",
-                    "envelope_object_key": f"envelopes/{alpha.project}/act-{idx}.bin",
-                    "permission_request_id": req_ptr,
-                    "grant_use_id": guse_ptr,
-                    "status": status,
+                    "represented_user_id": None,
+                    "envelope_sha256": f"{(idx + 200):064x}",
+                    "envelope_object_key": f"envelopes/{alpha.project}/act-r-{idx}.bin",
+                    "permission_request_id": None,
+                    "grant_use_id": None,
+                    "status": "refused",
                     "started_at": now - timedelta(minutes=1),
-                    "finished_at": finished,
-                    "external_ref": ext_ref,
-                    "error_code": err_code,
+                    "finished_at": None,
+                    "external_ref": None,
+                    "error_code": "policy_denied",
                 }
             ],
         )

@@ -381,6 +381,8 @@ GRANT_REVOKE_REASON = TextEnum(
         "expired",
         "binding_account_changed",
         "binding_credential_changed",
+        "binding_access_changed",
+        "restored",
     ],
 )
 

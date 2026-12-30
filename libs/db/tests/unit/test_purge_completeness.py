@@ -655,7 +655,7 @@ def _seed_outside_actions(seed: Seed) -> None:
         {
             "id": make_id("outact"),
             "run_id": seed.open_run,
-            "idempotency_key": f"idem-act-{seed.tag}",
+            "idempotency_key": f"idem-guse-{seed.tag}",
             "caller_kind": "workflow_step",
             "action_class": "ci_rerun",
             "tool_ref": "github/rerun@1",
@@ -1193,6 +1193,7 @@ def run_set(purge_world: PurgeWorld) -> RunSet:
         recent_child = _run(seed, ended=recent, parent=fork_parent)
         decided = _run(seed, ended=old, events=1)
         transitioned = _run(seed, ended=old)
+        requested = _run(seed, ended=None)
         running = _run(seed, ended=None)
         recent_only = _run(seed, ended=recent)
         seed.put(
@@ -1220,6 +1221,15 @@ def run_set(purge_world: PurgeWorld) -> RunSet:
                 "actor_kind": "system",
             },
         )
+        _seed_project_areas(seed)
+        _seed_credentials(seed)
+        SEEDERS["project_integration_bindings"](seed)
+        seed.open_run = requested
+        _seed_permission_requests(seed)
+        connection.execute(
+            "UPDATE runs SET status = 'succeeded', ended_at = %s WHERE id = %s",
+            (old, requested),
+        )
         connection.commit()
     return RunSet(
         seed.project,
@@ -1230,6 +1240,7 @@ def run_set(purge_world: PurgeWorld) -> RunSet:
             recent_child,
             decided,
             transitioned,
+            requested,
             running,
             recent_only,
         ],
@@ -1292,7 +1303,7 @@ def test_purge_runs_deletes_only_ended_unreferenced_old_runs(
             {"table": "run_events", "rows": sum(run_set.events.values())},
             {"table": "runs", "rows": len(run_set.deletable)},
         ],
-        "kept_runs": 3,
+        "kept_runs": 4,
     }
     assert _run_ids(world.env, run_set.project) == set(run_set.kept)
     assert _run_ids(world.env, world.other.project) == other_runs
@@ -1315,7 +1326,7 @@ def test_purge_runs_deletes_only_ended_unreferenced_old_runs(
     assert details is not None
     assert details[1:] == ("db.purge_runs", run_set.project, run_set.owner)
     assert details[0]["deleted"] == result["deleted"]
-    assert details[0]["kept_runs"] == 3
+    assert details[0]["kept_runs"] == 4
     assert details[0]["reason"] == "retention"
     assert details[0]["session_user"] == "platform"
     assert validate_row(AuditEvent, {"details": details[0]})["details"] == details[0]
@@ -1330,10 +1341,10 @@ def test_purge_runs_again_removes_the_fork_parent_once_its_child_is_gone(
     result = _purge_runs(
         world.env, run_set.project, far_future, "second", make_id("audit")
     )
-    # The fork parent and its child go; runs that a decision or a transition
-    # names, and runs that have not ended, stay.
-    assert result["kept_runs"] == 2
-    assert len(_run_ids(world.env, run_set.project)) == 3
+    # The fork parent and its child go; runs that a decision, a transition or a
+    # permission request names, and runs that have not ended, stay.
+    assert result["kept_runs"] == 3
+    assert len(_run_ids(world.env, run_set.project)) == 4
 
 
 def test_purge_runs_checks_its_arguments_before_deleting(

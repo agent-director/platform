@@ -32,6 +32,7 @@ from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 from sqlalchemy.sql.schema import SchemaItem
 
 from agent_director_db.base import (
+    WHITESPACE_SQL,
     Base,
     IdText,
     ImportProvenance,
@@ -70,7 +71,7 @@ ENVELOPE_OBJECT_KEY_SQL = (
 EXTERNAL_REF_SAFE_SQL = (
     "external_ref IS NULL OR ("
     "char_length(external_ref) BETWEEN 1 AND 512"
-    r" AND external_ref !~ '[\u0000-\u0020\u007F]'"
+    rf" AND external_ref !~ '[\u0000-\u001F\u007F-\u009F{WHITESPACE_SQL}]'"
     " AND external_ref !~ '://[^/]*@'"
     " AND external_ref !~ '[?#]')"
 )
@@ -259,7 +260,8 @@ class PermissionGrant(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base)
                 " OR (revoked_at IS NOT NULL AND revoked_at >= created_at"
                 " AND revoked_by_user_id IS NULL AND revoke_decision_id IS NULL"
                 " AND revoke_reason IN ('binding_account_changed',"
-                " 'binding_credential_changed', 'expired'))"
+                " 'binding_credential_changed', 'binding_access_changed',"
+                " 'expired', 'restored'))"
                 " OR (revoked_at IS NOT NULL AND revoked_at >= created_at"
                 " AND revoked_by_user_id IS NOT NULL"
                 " AND revoke_decision_id IS NOT NULL"
@@ -302,6 +304,16 @@ class PermissionGrantUse(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Ba
                 "ix_permission_grant_uses_project_id_grant_id",
                 "project_id",
                 "grant_id",
+            ),
+            Index(
+                "ix_permission_grant_uses_grant_id_subject_key",
+                "grant_id",
+                "subject_key",
+            ),
+            Index(
+                "ix_permission_grant_uses_grant_id_used_at",
+                "grant_id",
+                "used_at",
             ),
             CheckConstraint(
                 id_check_sql("run_id", uids.FIRST_PARTY_PREFIXES["run"]),
@@ -411,6 +423,14 @@ class PermissionRequest(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Bas
                 "ix_permission_requests_project_id_binding_id",
                 "project_id",
                 "binding_id",
+            ),
+            Index(
+                "ix_permission_requests_open_project_id_binding_id",
+                "project_id",
+                "binding_id",
+                postgresql_where=text(
+                    "status IN ('pending', 'approved') AND origin = 'native'"
+                ),
             ),
             Index(
                 "ix_permission_requests_owner_id_account_id",

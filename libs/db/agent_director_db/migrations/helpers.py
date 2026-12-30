@@ -2457,10 +2457,17 @@ def create_run_taint_triggers(op: Any) -> None:
         "  parent_tainted timestamptz;",
         """  IF NEW.origin <> 'import'
      AND NEW.parent_run_id IS NOT NULL
+     AND NEW.parent_run_id IS DISTINCT FROM NEW.id
      AND NEW.tainted_at IS NULL THEN
     SELECT r.tainted_at INTO parent_tainted
       FROM public.runs AS r
-     WHERE r.project_id = NEW.project_id AND r.id = NEW.parent_run_id;
+     WHERE r.project_id = NEW.project_id AND r.id = NEW.parent_run_id
+       FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'parent run cited by runs must exist first'
+        USING ERRCODE = '23503',
+              CONSTRAINT = 'fk_runs_project_id_parent_run_id_runs';
+    END IF;
     IF parent_tainted IS NOT NULL THEN
       NEW.tainted_at := parent_tainted;
     END IF;
@@ -2485,12 +2492,23 @@ def create_permission_grant_triggers(op: Any) -> None:
         """  IF NEW.origin = 'import' THEN
     RETURN NEW;
   END IF;
+  IF NEW.revoked_at IS NOT NULL
+     OR NEW.revoked_by_user_id IS NOT NULL
+     OR NEW.revoke_decision_id IS NOT NULL
+     OR NEW.revoke_reason IS NOT NULL THEN
+    RAISE EXCEPTION 'native permission_grants must be inserted unrevoked'
+      USING ERRCODE = 'P0001';
+  END IF;
   SELECT b.access, b.account_id
     INTO b_access, b_account_id
     FROM public.project_integration_bindings AS b
    WHERE b.project_id = NEW.project_id AND b.id = NEW.binding_id
-     FOR KEY SHARE;
-  IF NOT FOUND OR b_access IS DISTINCT FROM 'change'
+     FOR SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'binding cited by permission_grants must exist first'
+      USING ERRCODE = '23503';
+  END IF;
+  IF b_access IS DISTINCT FROM 'change'
      OR b_account_id IS DISTINCT FROM NEW.account_id THEN
     RAISE EXCEPTION 'permission_grants requires a change binding matching account_id'
       USING ERRCODE = 'P0001';
@@ -2500,8 +2518,8 @@ def create_permission_grant_triggers(op: Any) -> None:
     FROM public.outside_accounts AS a
    WHERE a.owner_id = NEW.owner_id AND a.id = NEW.account_id;
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'outside account cited by permission_grants not found'
-      USING ERRCODE = 'P0001';
+    RAISE EXCEPTION 'outside account cited by permission_grants must exist first'
+      USING ERRCODE = '23503';
   END IF;
   IF a_kind = 'person' THEN
     IF NEW.granted_by_user_id IS DISTINCT FROM a_represents THEN
@@ -2527,14 +2545,26 @@ def create_permission_grant_triggers(op: Any) -> None:
         op,
         "agent_director_permission_grants_revoke_guard",
         "",
-        """  IF NEW.revoke_reason IN ('binding_account_changed', 'binding_credential_changed')
-     AND pg_trigger_depth() <= 1 THEN
+        """  IF NEW.revoke_reason IN (
+       'binding_account_changed',
+       'binding_credential_changed',
+       'binding_access_changed'
+     ) AND pg_trigger_depth() <= 1 THEN
     RAISE EXCEPTION 'binding-change revoke_reason may only be set by binding rotation trigger'
       USING ERRCODE = 'P0001';
   END IF;
   IF NEW.revoke_reason = 'expired'
      AND (OLD.expires_at IS NULL OR OLD.expires_at > now()) THEN
     RAISE EXCEPTION 'cannot mark an unexpired grant as expired'
+      USING ERRCODE = 'P0001';
+  END IF;
+  IF NEW.revoke_reason = 'restored'
+     AND NOT pg_has_role(
+       current_user,
+       (SELECT c.relowner FROM pg_catalog.pg_class AS c WHERE c.oid = TG_RELID),
+       'MEMBER'
+     ) THEN
+    RAISE EXCEPTION 'restored revoke_reason may only be set by the table owner'
       USING ERRCODE = 'P0001';
   END IF;
   RETURN NEW;""",
@@ -2552,13 +2582,16 @@ def create_permission_grant_triggers(op: Any) -> None:
         "agent_director_binding_revoke_permissions",
         "  v_reason text;",
         """  IF NEW.account_id IS NOT DISTINCT FROM OLD.account_id
-     AND NEW.credential_id IS NOT DISTINCT FROM OLD.credential_id THEN
+     AND NEW.credential_id IS NOT DISTINCT FROM OLD.credential_id
+     AND NOT (OLD.access = 'change' AND NEW.access IS DISTINCT FROM 'change') THEN
     RETURN NEW;
   END IF;
   IF NEW.account_id IS DISTINCT FROM OLD.account_id THEN
     v_reason := 'binding_account_changed';
-  ELSE
+  ELSIF NEW.credential_id IS DISTINCT FROM OLD.credential_id THEN
     v_reason := 'binding_credential_changed';
+  ELSE
+    v_reason := 'binding_access_changed';
   END IF;
   UPDATE public.permission_grants
      SET revoked_at = GREATEST(now(), created_at),
@@ -2567,11 +2600,13 @@ def create_permission_grant_triggers(op: Any) -> None:
          revoke_reason = v_reason
    WHERE project_id = NEW.project_id
      AND binding_id = NEW.id
+     AND origin = 'native'
      AND revoked_at IS NULL;
   UPDATE public.permission_requests
      SET status = 'expired'
    WHERE project_id = NEW.project_id
      AND binding_id = NEW.id
+     AND origin = 'native'
      AND status IN ('pending', 'approved');
   RETURN NEW;""",
     )
@@ -2579,7 +2614,7 @@ def create_permission_grant_triggers(op: Any) -> None:
         op,
         "project_integration_bindings",
         "project_integration_bindings_revoke_permissions",
-        "AFTER UPDATE OF account_id, credential_id",
+        "AFTER UPDATE OF account_id, credential_id, access",
         binding_rotation_fn,
     )
 
@@ -2595,12 +2630,32 @@ def create_permission_grant_use_trigger(op: Any) -> None:
         """  IF NEW.origin = 'import' THEN
     RETURN NEW;
   END IF;
-  SELECT g.origin, g.binding_id, g.account_id, g.revoked_at, g.expires_at
-    INTO g_origin, g_binding_id, g_account_id, g_revoked_at, g_expires_at
+  -- Read immutable binding_id first so locks are acquired in the same order as
+  -- binding rotation (project_integration_bindings -> permission_grants).
+  SELECT g.binding_id
+    INTO g_binding_id
     FROM public.permission_grants AS g
    WHERE g.project_id = NEW.project_id AND g.id = NEW.grant_id;
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'grant cited by permission_grant_uses must exist'
+    RAISE EXCEPTION 'grant cited by permission_grant_uses must exist first'
+      USING ERRCODE = '23503';
+  END IF;
+  SELECT b.access, b.account_id
+    INTO b_access, b_account_id
+    FROM public.project_integration_bindings AS b
+   WHERE b.project_id = NEW.project_id AND b.id = g_binding_id
+     FOR SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'binding cited by permission_grant_uses must exist first'
+      USING ERRCODE = '23503';
+  END IF;
+  SELECT g.origin, g.account_id, g.revoked_at, g.expires_at
+    INTO g_origin, g_account_id, g_revoked_at, g_expires_at
+    FROM public.permission_grants AS g
+   WHERE g.project_id = NEW.project_id AND g.id = NEW.grant_id
+     FOR SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'grant cited by permission_grant_uses must exist first'
       USING ERRCODE = '23503';
   END IF;
   IF g_origin IS DISTINCT FROM 'native'
@@ -2609,12 +2664,7 @@ def create_permission_grant_use_trigger(op: Any) -> None:
     RAISE EXCEPTION 'permission_grant_uses requires a native, unrevoked, unexpired grant'
       USING ERRCODE = 'P0001';
   END IF;
-  SELECT b.access, b.account_id
-    INTO b_access, b_account_id
-    FROM public.project_integration_bindings AS b
-   WHERE b.project_id = NEW.project_id AND b.id = g_binding_id
-     FOR KEY SHARE;
-  IF NOT FOUND OR b_access IS DISTINCT FROM 'change'
+  IF b_access IS DISTINCT FROM 'change'
      OR b_account_id IS DISTINCT FROM g_account_id THEN
     RAISE EXCEPTION 'permission_grant_uses requires a change binding matching account_id'
       USING ERRCODE = 'P0001';
@@ -2652,8 +2702,12 @@ def create_permission_request_triggers(op: Any) -> None:
     INTO b_access, b_account_id, b_credential_id
     FROM public.project_integration_bindings AS b
    WHERE b.project_id = NEW.project_id AND b.id = NEW.binding_id
-     FOR KEY SHARE;
-  IF NOT FOUND OR b_access IS DISTINCT FROM 'change'
+     FOR SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'binding cited by permission_requests must exist first'
+      USING ERRCODE = '23503';
+  END IF;
+  IF b_access IS DISTINCT FROM 'change'
      OR b_account_id IS DISTINCT FROM NEW.account_id
      OR b_credential_id IS DISTINCT FROM NEW.credential_id THEN
     RAISE EXCEPTION 'permission_requests requires a change binding matching account and credential'
@@ -2662,7 +2716,11 @@ def create_permission_request_triggers(op: Any) -> None:
   SELECT r.status INTO r_status
     FROM public.runs AS r
    WHERE r.project_id = NEW.project_id AND r.id = NEW.run_id;
-  IF NOT FOUND OR r_status NOT IN ('pending', 'running', 'paused') THEN
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'run cited by permission_requests must exist first'
+      USING ERRCODE = '23503';
+  END IF;
+  IF r_status NOT IN ('pending', 'running', 'paused') THEN
     RAISE EXCEPTION 'permission_requests requires an open run in the same project'
       USING ERRCODE = 'P0001';
   END IF;
@@ -2684,17 +2742,21 @@ def create_permission_request_triggers(op: Any) -> None:
         """  IF NEW.status IS NOT DISTINCT FROM OLD.status THEN
     RETURN NEW;
   END IF;
+  IF OLD.origin IS DISTINCT FROM 'native' THEN
+    RAISE EXCEPTION 'imported permission_requests cannot change status'
+      USING ERRCODE = 'P0001';
+  END IF;
   IF OLD.status = 'pending'
      AND NEW.status IN ('approved', 'denied', 'expired', 'cancelled') THEN
     IF NEW.status IN ('approved', 'denied') THEN
-      IF OLD.origin IS DISTINCT FROM 'native' THEN
-        RAISE EXCEPTION 'imported permission_requests cannot be decided'
-          USING ERRCODE = 'P0001';
-      END IF;
       SELECT a.kind, a.represents_user_id
         INTO a_kind, a_represents
         FROM public.outside_accounts AS a
        WHERE a.owner_id = NEW.owner_id AND a.id = NEW.account_id;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'outside account cited by permission_requests must exist first'
+          USING ERRCODE = '23503';
+      END IF;
       IF a_kind = 'person'
          AND NEW.decided_by_user_id IS DISTINCT FROM a_represents THEN
         RAISE EXCEPTION 'only the represented user may decide a person-account request'
@@ -2704,8 +2766,7 @@ def create_permission_request_triggers(op: Any) -> None:
     RETURN NEW;
   END IF;
   IF OLD.status = 'approved' AND NEW.status = 'consumed' THEN
-    IF OLD.origin IS DISTINCT FROM 'native'
-       OR OLD.consumed_at IS NOT NULL
+    IF OLD.consumed_at IS NOT NULL
        OR NEW.consumed_at IS NULL
        OR OLD.expires_at <= now() THEN
       RAISE EXCEPTION 'permission_requests cannot be consumed in this state'
@@ -2715,8 +2776,12 @@ def create_permission_request_triggers(op: Any) -> None:
       INTO b_access, b_account_id, b_credential_id
       FROM public.project_integration_bindings AS b
      WHERE b.project_id = NEW.project_id AND b.id = NEW.binding_id
-       FOR KEY SHARE;
-    IF NOT FOUND OR b_access IS DISTINCT FROM 'change'
+       FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'binding cited by permission_requests must exist first'
+        USING ERRCODE = '23503';
+    END IF;
+    IF b_access IS DISTINCT FROM 'change'
        OR b_account_id IS DISTINCT FROM NEW.account_id
        OR b_credential_id IS DISTINCT FROM NEW.credential_id THEN
       RAISE EXCEPTION 'binding no longer matches approved permission_requests'
@@ -2740,38 +2805,82 @@ def create_permission_request_triggers(op: Any) -> None:
 
 
 def create_outside_action_trigger(op: Any) -> None:
-    """Verify native authorization pointer existence and consumption on outside_actions."""
+    """Verify native authorization pointer existence, consumption, and parity."""
     fn = _create_trigger_function(
         op,
         "agent_director_outside_actions_auth_check",
-        "  pr_origin text;\n  pr_project_id text;\n  pr_status text;\n"
-        "  gu_origin text;\n  gu_project_id text;",
+        "  pr_origin text;\n  pr_owner_id text;\n  pr_project_id text;\n"
+        "  pr_run_id text;\n  pr_idempotency_key text;\n  pr_binding_id text;\n"
+        "  pr_account_id text;\n  pr_credential_id text;\n"
+        "  pr_action_class text;\n  pr_tool_ref text;\n"
+        "  pr_envelope_sha256 text;\n  pr_envelope_object_key text;\n"
+        "  pr_status text;\n"
+        "  gu_origin text;\n  gu_owner_id text;\n  gu_project_id text;\n"
+        "  gu_run_id text;\n  gu_idempotency_key text;\n"
+        "  g_binding_id text;\n  g_account_id text;\n"
+        "  g_action_class text;\n  g_tool_ref text;",
         """  IF NEW.origin = 'import' THEN
     RETURN NEW;
   END IF;
   IF NEW.permission_request_id IS NOT NULL THEN
-    SELECT pr.origin, pr.project_id, pr.status
-      INTO pr_origin, pr_project_id, pr_status
+    SELECT pr.origin, pr.owner_id, pr.project_id, pr.run_id, pr.idempotency_key,
+           pr.binding_id, pr.account_id, pr.credential_id, pr.action_class,
+           pr.tool_ref, pr.envelope_sha256, pr.envelope_object_key, pr.status
+      INTO pr_origin, pr_owner_id, pr_project_id, pr_run_id, pr_idempotency_key,
+           pr_binding_id, pr_account_id, pr_credential_id, pr_action_class,
+           pr_tool_ref, pr_envelope_sha256, pr_envelope_object_key, pr_status
       FROM public.permission_requests AS pr
      WHERE pr.id = NEW.permission_request_id;
-    IF NOT FOUND OR pr_origin IS DISTINCT FROM 'native'
-       OR pr_project_id IS DISTINCT FROM NEW.project_id THEN
-      RAISE EXCEPTION 'outside_actions requires a native same-project permission_request'
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'permission_request cited by outside_actions must exist first'
+        USING ERRCODE = '23503';
+    END IF;
+    IF pr_origin IS DISTINCT FROM 'native'
+       OR pr_owner_id IS DISTINCT FROM NEW.owner_id
+       OR pr_project_id IS DISTINCT FROM NEW.project_id
+       OR pr_run_id IS DISTINCT FROM NEW.run_id
+       OR pr_idempotency_key IS DISTINCT FROM NEW.idempotency_key
+       OR pr_binding_id IS DISTINCT FROM NEW.binding_id
+       OR pr_account_id IS DISTINCT FROM NEW.account_id
+       OR pr_action_class IS DISTINCT FROM NEW.action_class
+       OR pr_tool_ref IS DISTINCT FROM NEW.tool_ref
+       OR pr_envelope_sha256 IS DISTINCT FROM NEW.envelope_sha256
+       OR pr_envelope_object_key IS DISTINCT FROM NEW.envelope_object_key
+       OR (NEW.credential_id IS NOT NULL
+           AND pr_credential_id IS DISTINCT FROM NEW.credential_id) THEN
+      RAISE EXCEPTION 'outside_actions must match its cited native permission_request'
         USING ERRCODE = 'P0001';
     END IF;
-    IF NEW.status <> 'refused' AND pr_status IS DISTINCT FROM 'consumed' THEN
-      RAISE EXCEPTION 'non-refused outside_actions requires a consumed permission_request'
+    IF NEW.status <> 'refused'
+       AND (pr_status IS DISTINCT FROM 'consumed'
+            OR pr_credential_id IS DISTINCT FROM NEW.credential_id) THEN
+      RAISE EXCEPTION 'non-refused outside_actions requires a consumed matching permission_request'
         USING ERRCODE = 'P0001';
     END IF;
   END IF;
   IF NEW.grant_use_id IS NOT NULL THEN
-    SELECT gu.origin, gu.project_id
-      INTO gu_origin, gu_project_id
+    SELECT gu.origin, gu.owner_id, gu.project_id, gu.run_id, gu.idempotency_key,
+           g.binding_id, g.account_id, g.action_class, g.tool_ref
+      INTO gu_origin, gu_owner_id, gu_project_id, gu_run_id, gu_idempotency_key,
+           g_binding_id, g_account_id, g_action_class, g_tool_ref
       FROM public.permission_grant_uses AS gu
+      JOIN public.permission_grants AS g
+        ON g.project_id = gu.project_id AND g.id = gu.grant_id
      WHERE gu.id = NEW.grant_use_id;
-    IF NOT FOUND OR gu_origin IS DISTINCT FROM 'native'
-       OR gu_project_id IS DISTINCT FROM NEW.project_id THEN
-      RAISE EXCEPTION 'outside_actions requires a native same-project permission_grant_use'
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'permission_grant_use cited by outside_actions must exist first'
+        USING ERRCODE = '23503';
+    END IF;
+    IF gu_origin IS DISTINCT FROM 'native'
+       OR gu_owner_id IS DISTINCT FROM NEW.owner_id
+       OR gu_project_id IS DISTINCT FROM NEW.project_id
+       OR gu_run_id IS DISTINCT FROM NEW.run_id
+       OR gu_idempotency_key IS DISTINCT FROM NEW.idempotency_key
+       OR g_binding_id IS DISTINCT FROM NEW.binding_id
+       OR g_account_id IS DISTINCT FROM NEW.account_id
+       OR g_action_class IS DISTINCT FROM NEW.action_class
+       OR g_tool_ref IS DISTINCT FROM NEW.tool_ref THEN
+      RAISE EXCEPTION 'outside_actions must match its cited native permission_grant_use'
         USING ERRCODE = 'P0001';
     END IF;
   END IF;
