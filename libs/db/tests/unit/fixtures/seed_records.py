@@ -355,10 +355,10 @@ def _seed_project(
                 "id": make_id("event"),
                 "run_id": run_id,
                 "seq": seq,
-                "event_type": "node.started",
+                "event_type": "step.succeeded",
                 "node_key": "start",
-                "payload_object_key": f"events/{seq}",
-                "payload": {"n": seq, "text": "multi\nline  "},
+                "payload_object_key": f"runs/{run_id}/detail-{seq:064x}",
+                "payload": {"attempts": seq, "output_bytes": seq * 10},
             }
             for run_id in (first, forked)
             for seq in (1, 2, 3)

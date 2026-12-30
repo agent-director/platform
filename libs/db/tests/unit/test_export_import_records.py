@@ -1688,21 +1688,23 @@ def _add_events(env: Any, run_id: str, owner: str, project: str, count: int) -> 
     # A record file is limited in bytes, but the YAML reader steps one character at a
     # time, which tracemalloc makes slow. A long text of characters that take four
     # bytes in UTF-8 fills a file with few steps: 4,700 bytes, about 19 rows to 96 KiB.
+    # Uses audit_events because its free-form details column accepts arbitrary text.
     payload = "\N{GRINNING FACE}" * 1175
     rows = [
         {
-            "id": make_id("event"),
+            "id": make_id("audit"),
             "owner_id": owner,
             "project_id": project,
             "run_id": run_id,
-            "seq": 100 + number,
             "event_type": "bulk",
-            "payload": {"text": payload, "n": number},
+            "actor_kind": "system",
+            "surface": "api",
+            "details": {"text": payload, "n": number},
         }
         for number in range(count)
     ]
     with owner_engine(env).begin() as connection:
-        connection.execute(insert(Base.metadata.tables["run_events"]), rows)
+        connection.execute(insert(Base.metadata.tables["audit_events"]), rows)
 
 
 def _peak(target: DbEnv, bundle: Path, signer: Signer, *, apply: bool = False) -> int:
@@ -1745,12 +1747,12 @@ def test_peak_memory_does_not_grow_with_the_number_of_files(
             bundle = export_signed(
                 app_engine(env), signer, tmp_path / name, include_records=True
             )
-            files = len(_record_files(bundle, "run_events"))
-            sizes[files] = len(_record_files(bundle, "run_events")[0].read_bytes())
+            files = len(_record_files(bundle, "audit_events"))
+            sizes[files] = len(_record_files(bundle, "audit_events")[0].read_bytes())
             peaks[files] = _peak(empty, bundle, signer)
             # Both passes and the inserts, into a database of its own.
             applied[files] = _peak(into, bundle, signer, apply=True)
-            assert scalar(into.owner, "SELECT count(*) FROM run_events") > count
+            assert scalar(into.owner, "SELECT count(*) FROM audit_events") > count
     few, many = sorted(peaks)
     assert few <= 4 and many >= 20, (few, many)
     # Twenty files cost no more than three more files' worth over three files.

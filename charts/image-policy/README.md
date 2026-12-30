@@ -32,8 +32,8 @@ Every rule of the schema is also checked in the templates, because `helm templat
 | `additionalImages` | `[]` | `<repository>@sha256:<digest>`: images beyond the inventory. The registry host has a dot and may have a port. A `:<tag>` form only with `allowTagReferences`. |
 | `previousImages` | `[]` | Written like `additionalImages`. The deploy command sets it to the live list while an upgrade or a rollback is in progress; a caller's file cannot. |
 | `emergencyImages` | `[]` | Objects with `image` (digest form only), `reason`, `added` and `review_by` (`YYYY-MM-DD`). |
-| `allowTagReferences` | `false` | Kind only (`values-kind.yaml`): the list approves a name, not content. |
-| `includeTestImages` | `false` | Kind only (`values-mock-tailnet.yaml`, with `MOCK_TAILNET=true`): adds the inventory's `test` entries, such as the mock tailnet's Headscale. |
+| `allowTagReferences` | `false` | Kind and disposable CI MicroShift clusters only (`values-kind.yaml`): the list approves a name, not content. |
+| `includeTestImages` | `false` | Kind and disposable CI MicroShift clusters only (`values-mock-tailnet.yaml`, with `MOCK_TAILNET=true`): adds the inventory's `test` entries, such as the mock tailnet's Headscale. |
 | `enforcement.mode` | `enforce` | `enforce` renders `[Deny, Audit]`. `report` renders `[Warn, Audit]`. |
 | `enforcement.reason` | `""` | Required in report mode. Printed by `NOTES.txt` and kept in an annotation. |
 
@@ -60,7 +60,7 @@ The `images-changed` condition lets a pod update that does not change an image (
 mise exec -- uv run --locked python tools/scripts/image_policy.py status --context <context> [--kubeconfig <file>]
 ```
 
-`make` turns every exit status into 2. To get the exit status for a kind cluster, call the script with `--kind`, the context `kind-<name>` and the kubeconfig `.cache/clusters/<name>/kubeconfig`.
+`make` turns every exit status into 2. To get the exit status for a kind or disposable CI MicroShift cluster, call the script with `--kind`, the context `kind-<name>` (or `microshift-<name>`), and the kubeconfig `.cache/clusters/<name>/kubeconfig`.
 
 It prints the mode and its reason, the list revision, the emergency images, the covered namespaces, and each problem on a line that starts with `PROBLEM:`. The mode is what the binding does, not what an annotation says: without `Deny` nothing is refused.
 
@@ -99,8 +99,9 @@ Uninstalling the release, or rolling back to a revision in report mode, ends enf
 - Images that `atelet` pulls for sandboxes are not pods. Images that a CSI driver pulls from volume attributes are not checked either; only native image volumes are.
 - Only listed namespaces are covered. Deleting and recreating a listed one keeps coverage.
 - `openshift-sandboxed-containers-operator` is not covered: OLM installs that operator.
+- `local-path-storage` is outside the watched namespaces: the disposable CI MicroShift helper bootstraps `rancher/local-path-provisioner` there without adding `busybox` to `files/third-party-images.yaml`.
 - Whoever can change the policy, its binding or the Helm release can switch it off. Uninstalling the release, or rolling back to a report-mode revision, ends enforcement.
-- With `allowTagReferences` the list approves a name, not content. Kind only.
+- With `allowTagReferences` the list approves a name, not content. Kind and disposable CI MicroShift clusters only.
 - `review_by` of an emergency image is a reminder; an expired entry is still admitted.
 - The test pods ask for 10m CPU and 16Mi of memory, or for the minimum of the namespace's `LimitRange`. A quota without room for that is tried again for a minute and then stops the deploy. A `LimitRange` maximum below that, or a quota that needs other fields, stops it at once.
 - `status` reads objects and sends no test pod, so it cannot notice an API server that does not evaluate policies; `wait-active` does. It takes the emergency images and the number of earlier images from annotations, and whoever can change the policy can change those too.
