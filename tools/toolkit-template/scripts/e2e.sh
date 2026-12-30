@@ -453,14 +453,24 @@ cp "$HISTORY_FILE" "$CANARY/tests/nexus/histories/example.json"
     tail -n +2 "$HISTORY_FILE"
 } > "$CANARY/tests/nexus/histories/canary.json"
 scratch "$CANARY" git add -A
+# Without .cache/bin/betterleaks the staged scan must fail closed, not pass.
+capture canary-missing-bin scratch "$CANARY" make -f "$DUMMY/Makefile" scan-secrets-staged
+[ "$CAPTURE_RC" -ne 0 ] || die "make scan-secrets-staged passed without .cache/bin/betterleaks; see $CAPTURE_LOG"
+# With the installed binary the staged scan must report the canary token.
+ln -s "$DUMMY/.cache" "$CANARY/.cache"
+capture canary-staged scratch "$CANARY" make -f "$DUMMY/Makefile" scan-secrets-staged
+[ "$CAPTURE_RC" -ne 0 ] || die "make scan-secrets-staged did not fail on the staged canary token; see $CAPTURE_LOG"
+has_regex "$CAPTURE_LOG" 'leaks found: 1([^0-9]|$)' \
+    || die "make scan-secrets-staged should report the staged canary token and nothing else; see $CAPTURE_LOG"
+rm -f "$CANARY/.cache"
 scratch "$CANARY" git commit -q -m "chore: canary"
 capture canary scratch "$CANARY" "$DUMMY/.cache/bin/betterleaks" git . --no-banner --redact \
-    --report-format json --report-path "$E2E/canary-report.json"
+    --output "$E2E/canary-report.json"
 [ "$CAPTURE_RC" -eq 1 ] || die "betterleaks should report the canary token (status 1), got status $CAPTURE_RC; see $CAPTURE_LOG"
 has_regex "$CAPTURE_LOG" 'leaks found: 1([^0-9]|$)' || die "betterleaks should report the canary token and nothing else; see $CAPTURE_LOG"
-has_regex "$E2E/canary-report.json" '"File": "tests/nexus/histories/canary\.json"' \
+has_regex "$E2E/canary-report.json" '"path": "tests/nexus/histories/canary\.json"' \
     || die "betterleaks reported something other than the canary file; see $E2E/canary-report.json"
-note "betterleaks reports a token planted in a recorded history and not the history itself"
+note "betterleaks reports a token planted in a recorded history (staged and committed) and not the history itself"
 
 # publish refuses dev before it builds anything: this run has no docker image to scan.
 capture publish-dev dummy_make publish VERSION=dev

@@ -225,10 +225,10 @@ scan-iac:
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret --helm-values charts/image-policy/ci/test-images-values.yaml charts/image-policy
 
 scan-secrets:
-	$(RUN) betterleaks git . --log-opts="HEAD" --redact --config .betterleaks.toml
+	$(RUN) betterleaks git . --revision=HEAD --redact --config .betterleaks.toml
 
 scan-secrets-staged:
-	$(RUN) betterleaks git . --pre-commit --staged --redact --config .betterleaks.toml
+	git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ | $(RUN) betterleaks stdin --git-diff --redact --config .betterleaks.toml
 
 TRIVY_IMAGE_FLAGS ?=
 

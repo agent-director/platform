@@ -140,7 +140,9 @@ scan-secrets: require-tools
 	.cache/bin/betterleaks git . --no-banner --redact
 
 scan-secrets-staged: require-tools
-	.cache/bin/betterleaks git . --pre-commit --staged --no-banner --redact
+	set -euo pipefail; \
+	git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ \
+		| .cache/bin/betterleaks stdin --git-diff --no-banner --redact
 
 # The authoritative check is the platform validator, run from the platform commit
 # this repository was rendered from. The JSON Schema check that follows is a partial
