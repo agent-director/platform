@@ -103,7 +103,7 @@ def test_a_run_request_survives_the_converter_unchanged() -> None:
     assert _round_trip(request, RunRequest) == request
 
 
-_REF = ObjectRef("k", "m", 1)
+_REF = ObjectRef("k", "k:" + "0" * 64, 1)
 
 
 def _decode(value: object, hint: Any) -> object:
@@ -166,7 +166,7 @@ _BAD_SETTLED: dict[str, dict[str, object]] = {
     "unknown-status": {"status": "paused"},
     "output-of-a-negative-size": {
         "status": "succeeded",
-        "output_ref": {"key": "k", "mac": "m", "size": -1},
+        "output_ref": {"key": "k", "mac": "k:" + "0" * 64, "size": -1},
     },
 }
 

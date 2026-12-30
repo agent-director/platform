@@ -1,0 +1,8 @@
+title = "Tighten ToolkitLock, ObjectRef, and action-key contracts before v0.0.1"
+breaks = "Existing ToolkitLock files without platform_commit or with foreign signer_workflow or invisible exception reasons, invalid ObjectRef payloads, ActionProposal idempotency_key or step_key values over 600 UTF-8 bytes, and top-level contracts.canonical_json or parse_json imports are rejected."
+steps = [
+  "Regenerate any existing toolkit lock files with a build that writes platform_commit, a signer_workflow under source.repository/.github/workflows/, and visible text in exception reasons.",
+  "Update any external Python callers importing canonical_json or parse_json from top-level contracts to import them from contracts.tools instead, and ensure ActionProposal idempotency_key and step_key values stay within 600 UTF-8 bytes.",
+  "Deploy the new version after in-flight runs using legacy unvalidated ObjectRef values have completed or been cancelled.",
+]
+data = "kept"

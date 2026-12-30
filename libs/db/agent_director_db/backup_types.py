@@ -5,6 +5,9 @@ from dataclasses import dataclass
 from typing import Protocol
 
 DEFAULT_DUMP_TIMEOUT_S = 600.0
+DEFAULT_BACKUP_LOCK_TIMEOUT_S = 300
+DEFAULT_CHECK_TIMEOUT_S = 1200.0
+DEFAULT_CHECK_MAX_BYTES = 2 * 1024**3
 DEFAULT_VIKUNJA_DATABASE = "vikunja"
 
 
@@ -62,6 +65,22 @@ class DumpBlockedError(BackupError):
 
 class BackupSetError(BackupError):
     """A set's folder or file is unusable, or its databases do not belong together."""
+
+
+class RestoreError(Exception):
+    """A restore load or scratch-database check failed."""
+
+
+class RestorePreflightError(RestoreError):
+    """The target database, role, tool or dump size cannot be used for a restore."""
+
+
+class RestoreLoadError(RestoreError):
+    """``pg_restore`` failed or the archive could not be listed or loaded."""
+
+
+class RestoreVerificationError(RestoreError):
+    """The restored database does not match the recorded table or sequence digests."""
 
 
 class NoBackupConfigured:
