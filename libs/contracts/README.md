@@ -24,13 +24,13 @@ requires:
   logical_models: [platform-default]
 ```
 
-Required text must hold something. `name`, a deployment's `provider` and `upstream_model`, each of a block contract's `required_inputs`, an instruction profile's `body` and a variant's `prompt_prefix` need at least one character other than a space, tab, carriage return or line feed. A logical model needs at least one deployment and a workflow at least one node. A `command` (on a block or a stdio transport) needs at least one element, and its first element, the program, must not be blank; later elements may be empty. A block's `inline_script` and optional text fields may be empty. Within one agent, an instruction profile may be attached once, a tool list may not repeat a reference, `variants` may not repeat a slug, and the names in a block's `integrations` are unique (see "Integrations a block requires"). A block contract's `required_inputs` may not repeat a name. These rules apply to the shared definition models as well as the authored ones. An agent's instruction profile `priority` is an integer from -2147483648 to 2147483647.
+Required text must hold something. `name`, a deployment's `provider` and `upstream_model`, each of a block contract's `required_inputs`, an instruction profile's `body` and a variant's `prompt_prefix` need at least one character other than a space, tab, carriage return or line feed. A logical model needs at least one deployment and a workflow at least one node. A `command` (on a block or a stdio transport) needs at least one element, and its first element, the program, must not be blank; later elements may be empty. A block's `inline_script` and optional text fields may be empty, except an edge's `condition` (see "Conditions on edges"). Within one agent, an instruction profile may be attached once, a tool list may not repeat a reference, `variants` may not repeat a slug, and the names in a block's `integrations` are unique (see "Integrations a block requires"). A block contract's `required_inputs` may not repeat a name. These rules apply to the shared definition models as well as the authored ones. An agent's instruction profile `priority` is an integer from -2147483648 to 2147483647.
 
 Each model holds a subset of the platform's catalogue database columns. Columns the database manages itself (identifiers, owners, timestamps, versions, provenance) are never authored, and references between definitions use slugs rather than identifiers.
 
 The promise for version 1 starts at the platform's first `v*` release. Until then, version 1 may change in place, and a commit that does so is marked as breaking. From that release on, within version 1, no field or enum value is removed, no rule or limit is tightened, and a document that is accepted stays accepted. Adding an optional field or an enum value, and relaxing a rule or a limit, are allowed. A validator or schema from before such a change rejects a file that depends on it, so a toolkit that uses it needs the newer release. Anything else is a breaking change and creates `schemas/v2/`, with one exception: the scan for credential-shaped values may learn new token formats within version 1.
 
-Apart from the checks that apply to every string, version 1 limits only the length of an edge's `condition` and a block's `workspace_mode`. The platform defines what they mean, so a value that passes validation can still be refused when the definition is used.
+Apart from the checks that apply to every string, version 1 limits only the length of a block's `workspace_mode`. The platform defines what it means, so a value that passes validation can still be refused when the definition is used.
 
 ### Integrations a block requires
 
@@ -52,6 +52,50 @@ integrations:
 
 The models always hold the object form (`IntegrationRequirement`), whichever form the file uses. JSON Schema cannot express unique names: the exported schema only refuses two equal entries, and the validator checks the names.
 
+### The provider of an integration
+
+`provider` names the outside service whose account the tool signs in with, such as `slack`. It has the shape of a slug and no fixed list of values, so a toolkit can add a service. Leave it out for a tool that needs no account. Only a `platform_mcp` integration may set it, with either transport: a tool in the sandbox never gets an account or a credential. The account's provider must be exactly the same text, so toolkits that write `github` and `github-com` cannot share an account. Once the platform has stored a provider for an integration, a later version of the toolkit cannot change or remove it: a tool with a wrong one needs a new integration. A later version can add a provider, but then every project that has bound the tool has to give it an account and a credential.
+
+### Conditions on edges
+
+An edge's `condition` decides whether the edge is followed once the step it comes from has finished:
+
+```yaml
+edges:
+  - from: review
+    to: merge
+    condition: output.verdict == 'approve'
+  - from: review
+    to: report-failure
+    condition: status == 'failed'
+```
+
+| Part | What it may be |
+|------|----------------|
+| `status` | `'succeeded'` or `'failed'`, compared with `==` or `!=` |
+| `output.<name>` | a field of the step's output. Names can be chained: `output.tests.passed` |
+| `output['<name>']` | the same, for a name that starts with a digit, holds anything other than ASCII letters (`a` to `z`, `A` to `Z`), digits and `_`, such as `output['run-tests'].ok`, or is `true`, `false`, `null` or `in` |
+| `==`, `!=`, `<`, `<=`, `>`, `>=` | compare a field, on the left, with one fixed value: text in single or double quotes, an integer, a decimal such as `0.5`, `true`, `false` or `null` |
+| `&&` (and), `\|\|` (or), `!` (not), `( )` | combine comparisons. `!` binds first, then `&&`, then `\|\|`, so `a \|\| b && c` means `a \|\| (b && c)` |
+
+- An edge without a condition is followed when the step succeeded. A condition that does not name `status` is also followed only then, so `output.verdict != 'approve'` does not catch a failed step.
+- Each edge is decided on its own, so several edges that leave one step can all be followed.
+- A field without a comparison, such as `output.ok`, must hold `true` or `false`. Anything else, a missing field included, is an error when the condition is evaluated.
+- A missing field equals `null` and nothing else. The validator does not check that the step has such a field, so a misspelled name counts as missing.
+- Values of different types are never equal: `true` is not `1`, and `1` is not `'1'`. An integer and a decimal are both numbers, so `1` equals `1.0`. Case matters in text: `'Approve'` is not `'approve'`. A list or an object equals none of the fixed values. A condition cannot look into a list: there is no `output.items[0]`, and any name after a list is a missing field.
+- `<`, `<=`, `>` and `>=` compare numbers with numbers, and text with text character by character, so `'10'` is less than `'9'`. Any other pair, a missing field included, is an error when the condition is evaluated.
+- An error does not count when another part of `&&` or `||`, before or after it, decides the result. So check a field that may be missing in the same condition: `output.score != null && output.score > 5`.
+- To negate a comparison, put it in parentheses: `!(output.verdict == 'approve')`. `!output.verdict == 'approve'` is refused, because `!` belongs only to the field right after it. For the same reason `!output.ok == true` means the same as `!output.ok`.
+- These conditions can never work and are refused: `status` compared with any other text, `status` on its own, and an order against `true`, `false` or `null`.
+- Spaces, tabs and line breaks may stand between the parts. Text stands on one line and holds no backslash, tab or invisible character, so that nothing hidden decides a comparison. This also refuses some emoji, which contain invisible characters, and characters that the validator's Python does not know yet. The same holds for a name in brackets. An integer fits in 64 bits, and a number has no leading zero and no exponent.
+- A condition has at most 4096 characters, 64 comparisons (a field on its own counts as one) and 16 levels of parentheses. An empty condition (`condition: ''`) is refused. In YAML, `condition:` with nothing or only a comment after it is the same as leaving the field out.
+
+The language is a small part of [CEL](https://cel.dev). Functions, arithmetic, lists, `in`, and comparing two fields are refused. The validator names the position of a mistake, counted in characters from 1, unless the condition is too long. It never repeats the condition.
+
+In YAML, put a condition that starts with `!`, or holds ` #` or `: `, in double quotes, and use single quotes inside it: `condition: "!(output.verdict == 'approve')"`. Do the same for every condition of an edge written on one line with `{ }`.
+
+`contracts.conditions` holds the parser (`parse`), `evaluate`, and `applies`, which also covers an edge without a condition. They raise `ConditionError`. The validator and the database write path use `parse`. Nothing calls `evaluate` or `applies` yet: the platform does not run workflows from these definitions so far.
+
 ## Secret guard
 
 Every definition model rejects:
@@ -64,7 +108,7 @@ Every `DefinitionModel`, authored or not, also rejects any string value that loo
 
 Free-form JSON values (`extra_body`, `parameter_overrides` and a block's `contract.inputs` and `contract.outputs`) must hold finite numbers: NaN and infinity cannot be stored as JSON.
 
-Property names inside a block's `contract.inputs` and `contract.outputs` are JSON Schema property names, so they are not subject to the key rule. String values in those objects are still checked. Their contents are not checked as JSON Schema: they only have to be JSON objects with finite numbers.
+Property names inside a block's `contract.inputs` and `contract.outputs`, and inside the schemas of a `DiscoveredTool`, are JSON Schema property names, so they are not subject to the key rule. String values in those objects are still checked. Their contents are not checked as JSON Schema: they only have to be JSON objects with finite numbers, and those of a tool also have the limits [below](#what-is-kept-of-a-tool). A model lists fields with free property names in `__free_key_fields__`.
 
 Limits of the guard:
 
@@ -80,7 +124,7 @@ Validation errors from these models omit the rejected input. A plain `pydantic.B
 
 `contracts.DefinitionModel` extends it with a check that no string or mapping key holds a NUL or lone surrogate, and the value scan, a check of every string value for credential-shaped tokens. The scan runs once, over the whole tree, when the outermost `DefinitionModel` in a validation finishes, so nested definition models do not scan again. A subclass can set `__value_scan__ = False` to skip the credential scan, for example for data that is read back from a store; the outermost model decides for everything beneath it. The key rule, URL rule, character check and length limits still apply. A `DefinitionModel` held inside a plain `pydantic.BaseModel` is its own outermost model and scans. A definition that a validator validates separately, and text a subclass validator adds after field validation, are not scanned.
 
-`contracts.is_forbidden_key(key)` applies the key rule to one string, and `contracts.scan_secret_values(value)` runs the value scan over any object, raising `ValueError` with the location. `contracts.JsonPassthrough` types a JSON object that is kept unchanged but still screened for credential keys, URL userinfo and non-finite numbers. `contracts.enums` holds the enum values used by the models: `BlockKind`, `InstructionCategory`, `IntegrationKind`, `TransportKind` and `WorkflowNodeKind`.
+`contracts.is_forbidden_key(key)` applies the key rule to one string, and `contracts.scan_secret_values(value)` runs the value scan over any object, raising `ValueError` with the location. `contracts.JsonPassthrough` types a JSON object that is kept unchanged but still screened for credential keys, URL userinfo and non-finite numbers. `contracts.enums` holds the enum values used by the models: `BlockKind`, `InstructionCategory`, `IntegrationAccess`, `IntegrationKind`, `TransportKind` and `WorkflowNodeKind`. It also holds `RepoSurface`, the surfaces that the repository scan reports.
 
 Dumping an authored workflow with `model_dump()` writes an edge's source as `from`, as in a file, so the dump validates again. Python code can still build an edge with `from_`.
 
@@ -129,14 +173,84 @@ A `stdio` transport may set `image`, the container image that holds its `command
 
 `contracts.definitions.TOOL_REF_PATTERN` and `IMAGE_REPOSITORY_PATTERN` are anchored with `^` and `$`. A Python caller uses `re.fullmatch`, because `$` also matches before a final newline.
 
+## Tool versions
+
+Every tool of a toolkit's MCP server has a version of its own, `MAJOR.MINOR.PATCH`, which starts at `1.0.0` or higher. A tool reference names the major version, so an agent keeps working until a change that could break it.
+
+`contracts.compare(old, new)` classifies a change, and `contracts.check_version(baseline, tool)` raises `ValueError` when the version is too low:
+
+| What changed | `Change` | Smallest allowed version after 1.2.3 |
+|--------------|----------|--------------------------------------|
+| Nothing | `identical` | 1.2.3 |
+| Only the title, the description, the annotations or descriptive keywords in a schema (`title`, `description`, `examples`, `$comment`) | `text` | 1.2.4 |
+| The input schema has new optional top-level properties, with or without `text` changes | `compatible` | 1.3.0 |
+| Anything else, including every other change to the output schema | `breaking` | 2.0.0 |
+
+After an earlier release, a higher version than needed is always accepted. Versions that pass from release to release also pass when releases are skipped.
+
+`contracts.version_problems(tools, earlier, beside)` compares the tools of one release with the other releases of the toolkit and returns one line for each version that does not fit. History decides how a release counts, not its number:
+
+- `earlier` are the releases in the history of the commit. A tool needs a version that is allowed after each of them. A tag counts even if its own check failed, because Git cannot tell whether something was published for it.
+- `beside` are releases that are neither in the history nor built on the commit, such as those of other branches. One of the two orders has to be allowed. A fix such as 1.0.1 passes beside 2.0.0, and 2.0.0 still passes when its check is repeated afterwards.
+
+A line names a release that is in the way, and the smallest version that fits both groups. A higher one can clash with another release of `beside`; the check of the next release tag says so.
+
+`contracts.later_problems(tools, later)` is for releases that are built on the commit. Their tools need a version that is allowed after the ones of this commit, as in their own check, which has this commit in its history. A higher version here cannot help, so a line names none. If a change was made and taken back together with its version, only one of the two commits can be released. After the first one, the other needs a new commit with a higher version.
+
+The verdict on two releases is therefore the same whichever of them is checked. Only a release that gives no more than a note, as described below, is an exception.
+
+`compatible` is proven, never guessed. A new property is `breaking` when it is required, when the old schema does not say `additionalProperties: false` (a caller may already send that name and mean something else), when the old schema has `patternProperties` or a `$ref` at its top level, or when the new property holds a reference or an anchor, as one with a recursive type does. When either schema refers to anything but one of its own `$defs` or `definitions`, every change is `breaking`.
+
+**The rules see only what a server says about a tool.** A tool that behaves differently behind the same description and schema counts as `identical`. A tool that is removed or renamed is not reported either, although every agent that names it stops working.
+
+### What is kept of a tool
+
+`contracts.tools_from_mcp(raw)` reads the list that a server returns into `DiscoveredTool` models. It also returns, for each tool, the known fields that are not kept, such as `icons`. It reports every refused tool at once, one line each, in a `ToolListError`. The lines can hold names from the list: escape them before printing. It refuses:
+
+- a tool without a version, which FastMCP writes to `_meta.fastmcp.version`, and a server that keeps an older version of a tool behind the listed one. The second rule catches honest mistakes only, because a server can leave the older version out;
+- a name that is not 1 to 128 letters, digits, `_`, `.` or `-`, which MCP only recommends, and a repeated name;
+- an unknown field, a value shaped like a credential and more than 256 tools;
+- a title over 256 characters, a description over 16,384 characters, and a schema or annotations over 65,536 bytes in canonical form or 48 levels deep.
+
+`contracts.fingerprint(tool)` is the SHA-256 of all fields except the version, in the form that `contracts.canonical_json` writes: sorted keys, no spaces, and whole numbers without a fraction. The form is the same after the value was stored as PostgreSQL `jsonb`. `contracts.has_hidden_characters(tool)` finds characters that a reader cannot see. Annotations such as `readOnlyHint` are claims of the server and decide nothing.
+
+`contracts.discover.list_tools(launch, timeout=...)` starts a server and asks it for its tools. It limits the time and the size of the output, and never repeats the server's text in an error. The time limit does not interrupt `launch` or its cleanup, so commands in them need a limit of their own. It ends the server's process group and runs the cleanup of `launch` however the call ends, Ctrl-C included. A container that the command starts is not in that group, so the cleanup has to remove it. A process that leaves the group on purpose can survive, and so does everything when a signal ends Python itself: a program that calls it turns SIGTERM and SIGHUP into an exception, as the command below does.
+
+`contracts.ToolkitLock` is the record of one checked release: repository, tag, commit, and for each integration its definition, image digest, tools, scan time and publisher. It holds no fingerprints, so that a file cannot claim one. `contracts.same_content` compares two records of an integration and leaves out times and publisher.
+
+### The `tool_list` command
+
+```sh
+python -P -m contracts.tool_list write FILE -- COMMAND...
+python -P -m contracts.tool_list check FILE [--baseline OLD]... [--beside OTHER]... [--later NEW]... [--later-note NEW]... -- COMMAND...
+```
+
+`COMMAND` starts the server over stdio, without a shell and with the environment of the caller, so run it only for a server you trust to run on this machine. `write` stores the list in `FILE`. Characters that a reader cannot see are written as escapes, so a review of the file shows them. `check` compares the server with `FILE`, and with the lists of other releases by the rules above: `--baseline` for each one in the history, `--later` for each one built on the commit and `--beside` for each other one, in any order. `--later-note` compares like `--later`, but if the release does not fit or its list cannot be read, a note says so and the check passes. A tool that was removed and comes back is held to its last version. The command exits 0 when all is well, 1 with one line for each problem, 2 for a usage error, and 128 plus the number of a signal that ends it. Repositories made from the toolkit template run it through `make snapshot-tools` and `make check-tools`.
+
+A toolkit can switch its CI off or change it, so a passed check there proves nothing to others. `contracts.tool_list.conformance_problems` is the whole check as a function of the lists alone. With the tools of an image and the Git history of the repository, anyone can repeat it. Read each file with `contracts.read_tool_list`, which refuses what the command refuses, such as a repeated name or a repeated key. Choose the releases as `make check-tools` does:
+
+- A release is a tag `vMAJOR.MINOR.PATCH` whose commit holds `tools.json`. Other tags do not count. If the checked commit has several release tags, its number is the highest one. Each tag of another commit is a release of its own.
+- `earlier` is every release in the history of the checked commit, its own tags included.
+- `later` is every release with a lower number that is built on the commit, and `beside` every release that is neither in the history nor built on it. Both are empty for a commit without a release tag.
+- A release with a higher number that is built on the commit does not count, because it normally came afterwards, and a mistake in it must not count against this one. `make check-tools` compares with it for a note only.
+
+Git does not say when a tag was made or what was published for it. A check that passed can therefore fail when it is repeated, if the commit itself got its first release tag or a higher one, or if one of these was tagged in between: a release of another branch that clashes with this one, an old commit in its history, or a release with a lower number that is built on it. A tag for which nothing was published can be deleted.
+
+A caller that keeps a record of the releases it accepted can do better:
+
+- It checks a new release against the tags, as above, and against every accepted release, also when its tag is gone or names another commit now. The recorded commit decides the group. Fetch it by its id first: a commit that cannot be found belongs in `beside`.
+- An accepted release that is built on the commit belongs in `later`, whatever its number.
+- A tag that was refused and for which nothing was published can be left out.
+- To repeat the check of an accepted release, it compares with the other accepted releases alone, in all three groups, also when the release has no tag any more. Tags that were added or moved since then do not change the answer.
+
 ## Untrusted definitions
 
-Definitions come from third parties. `command` and `inline_script` run inside the Kata sandbox, never in platform processes. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. These fields have a length limit, counted in characters rather than bytes, in every definition:
+Definitions come from third parties. The `command` and `inline_script` of a block, and the `command` of a `sandbox_mcp` integration, run inside the Kata sandbox, never in platform processes. The `command` of a `platform_mcp` integration runs on the platform. An edge's `condition` is read by the platform's own parser and can only compare values. A check of a release may also start the `command` of an integration once, in a container without network, so it must start without network or credentials. These fields have a length limit, counted in characters rather than bytes, in every definition:
 
 | Field | Limit |
 |-------|-------|
-| `slug`, a workflow node's `key`, and every reference to one | 63 characters |
-| `name`, `provider`, `upstream_model`, `workspace_mode` | 256 characters |
+| `slug`, an integration's `provider`, a workflow node's `key`, and every reference to one | 63 characters |
+| `name`, a deployment's `provider`, `upstream_model`, `workspace_mode` | 256 characters |
 | each entry of `required_inputs` | 256 characters |
 | a tool reference | 63 characters for the integration, 128 for the tool, a major version up to 999999 |
 | `image` | 255 characters |
@@ -186,9 +300,84 @@ The `$id` of each schema is `https://agent-director.github.io/platform/schemas/v
 
 The endpoint URL fields export both the URL shape (`pattern`) and the IP address rule (`not`). Names, length limits, non-empty collections and the `priority` range are exported as `pattern`, `maxLength`, `minItems`, `minimum` and `maximum`. The limits of `query_params`, and the rules on when it may be set, are exported too, but not the credential names it refuses.
 
-The tool reference and `image` shapes are exported as `pattern`, with `uniqueItems` on a tool list, and an `http` transport must leave `image` null. The name `platform` is refused through `not` as the slug of an integration and as the name and the integration of a block's requirement. The schema does not express that `requires.yaml` cannot declare `platform` as an integration, or that the integration of a tool reference must not look like a registered id. A JSON Schema validator that matches with Python's `re` module, such as `jsonschema`, also accepts a final newline after text that matches an anchored `pattern`, which the models refuse.
+The tool reference and `image` shapes are exported as `pattern`, with `uniqueItems` on a tool list, an `http` transport must leave `image` null, and only a `platform_mcp` integration may set `provider`. The name `platform` is refused through `not` as the slug of an integration and as the name and the integration of a block's requirement. The schema does not express that `requires.yaml` cannot declare `platform` as an integration, or that a slug, an integration's `provider` and the integration of a tool reference must not look like a registered id. A JSON Schema validator that matches with Python's `re` module, such as `jsonschema`, also accepts a final newline after text that matches an anchored `pattern`, which the models refuse.
 
-JSON Schema is a partial pre-check: the exported schemas do not express cross-file references, unique slugs, an instruction profile attached twice to one agent, unique workflow node keys, edges that join existing nodes, a workflow that contains itself, the secret guard or the value scan. Use `contracts.validate` for the authoritative result.
+JSON Schema is a partial pre-check: the exported schemas do not express cross-file references, unique slugs, an instruction profile attached twice to one agent, unique workflow node keys, edges that join existing nodes, a workflow that contains itself, the grammar of an edge's `condition`, the secret guard or the value scan. Use `contracts.validate` for the authoritative result.
+
+## Run events
+
+A run records an event when it or one of its steps starts, ends or is skipped, and after each turn of an agent. No run records events yet. The records export and import already handle event rows, without these models. The names below, and `scrub_message`, which removes known forms of credentials from text, are imported from `contracts.run_events` and `contracts.run_types`, not from `contracts`.
+
+The event type is stored beside the payload and is not part of it. `RUN_EVENT_PAYLOADS` maps each `RunEventType` to its payload model. To write an event, store `payload.model_dump(mode="json", exclude_none=True)`. To read one, validate the stored payload with the model of its type.
+
+| Type | Payload fields |
+|------|----------------|
+| `run.started` | `definitions`: up to 350 of `{kind, slug, id, version}`, the definitions that the run resolved before it started; `request_mac` |
+| `run.refused` | `error`; `fields`, the request fields that could not be resolved (`task_id`, `parent_run_id`), set exactly when the code is `invalid_reference`; `request_mac` |
+| `run.cancelled` | `request_mac` |
+| `run.failed` | `error`; `request_mac` |
+| `run.succeeded`, `step.started`, `step.skipped` | none |
+| `step.succeeded` | `attempts`, `output_bytes` |
+| `step.failed` | `attempts`, `output_bytes`, `error` |
+| `turn.finished` | `turn` (1 or more), `tool_calls` |
+
+`error` holds a [code](#error-codes) and [a few typed fields](#what-an-error-may-hold), none of them free text. The path of the step that an event is about is stored in the event's own node key. In a payload, only `error.nodes` holds paths of steps.
+
+`request_mac` is the keyed fingerprint of the request to start the run. Only the first event of a run carries it, and that event can be any of `run.started`, `run.refused`, `run.cancelled` or `run.failed`, because a run can end before it starts. It is missing when the run was closed from outside before it recorded anything. A payload does not know its position, so the code that writes the event decides. It is `<key id>:<64 lowercase hex digits>`, and the key id is 1 to 64 letters, digits, `.`, `_` or `-`.
+
+`run.started` lists at most 350 definitions (`MAX_RUN_DEFINITIONS`). With the longest names, that fills about 61,000 of the 65,536 bytes that a payload in the table may take.
+
+Every payload model forbids unknown fields and credential-like field names, as the definition models do, and refuses an unknown error code, so a reader on an older release cannot read an event that has a newer field or code. Later changes may only add event types, optional fields and error codes.
+
+These models describe the stored form. An API response defines its own models and leaves out `request_mac`.
+
+### Error codes
+
+| Code | Meaning |
+|------|---------|
+| `no_executor` | Nothing can run one of the workflow's block kinds |
+| `not_bound` | The project may not use a definition that the workflow needs |
+| `definition_changed` | The workflow is no longer at the requested version |
+| `invalid_reference` | The task or parent run is missing or belongs to another project |
+| `cycle` | The workflow's edges form a loop |
+| `too_large` | The workflow has too many steps, edges or definitions |
+| `too_deep` | Workflows are nested too deeply |
+| `project_archived` | The project is archived |
+| `step_failed` | A step's own work failed. On a `run.failed` event, no edge handled the failure either |
+| `executor_error` | The code that runs the step broke, as opposed to the step's own work failing |
+| `timed_out` | A step ran longer than its limit |
+| `outcome_unknown` | Nobody can tell whether a step's outside action happened, so the step is not repeated and no edge handles it |
+| `output_too_large` | A step's output, or all outputs of the run together, exceeded the limit |
+| `turn_limit` | An agent step used all its turns |
+| `fork_source_gone` | The details of the run to continue from were deleted |
+| `interrupted` | The run was open when the platform was restored from a backup |
+| `history_lost` | The workflow server no longer knows the run |
+| `terminated` | The run was ended in the workflow server, by an operator or by its time limit |
+| `engine_error` | The run engine itself failed |
+
+### What an error may hold
+
+The payload models have no field for free text, such as the text of an exception, a command's output or a server's answer. Such text can hold a credential in a form that no pattern knows, and events are not encrypted. It belongs in an encrypted object, named in the event's `payload_object_key`.
+
+The models only define this. Nothing enforces it yet where data is stored: the `run_events` table and the records import accept a payload that was not validated with these models.
+
+An event of a refusal or a failure says what went wrong in `error`, whose fields are optional except `code`:
+
+| Field | Content |
+|-------|---------|
+| `code` | A `RunErrorCode` value. A reader turns it into text |
+| `definitions` | `{kind, slug}` of the definitions that the error is about, the first 20 |
+| `nodes` | The paths of the steps involved, such as the steps of a loop, the first 20; a path has at most 5 levels |
+| `exit_code` | How a command ended, negative for a signal |
+| `exception` | The name of an exception type. `RunError.from_exception(code, error)` takes only that from an exception, and leaves out a name that is not a plain identifier or that looks like a credential |
+
+Build a payload with its constructor or `model_validate`. `model_construct` and `model_copy(update=...)` skip every check.
+
+`scrub_message` is a second line of defence for text that is shown or logged. It replaces known credential formats with `[removed]`, drops everything after a name such as `password` or `authorization` that announces a value, and cuts the text to 500 characters. Pass the whole text to it: a token that was cut first may no longer be recognised. Its docstring lists what it removes and the main gaps. It cannot catch everything, so it is no reason to store outside text unencrypted.
+
+### Other run types
+
+`RunRequest` is the request to start a run: ids for the run, owner, project and workflow, the workflow version, an optional task and parent run, and the caller's `input`. `input` belongs to the caller, so it may hold any key, even one that names a credential. It is refused when it holds a NUL, a lone surrogate, a number that is not finite or an integer of more than 64 bits, or when it is nested deeper than 64 levels (`MAX_INPUT_DEPTH`). It is private to the run, so it must never go into an event or a database row, and it is left out of `repr`. Temporal stores the arguments of a workflow unencrypted unless a data converter encrypts them, and the worker's data converter does not. `ObjectRef(key, mac, size)` names a stored object and its fingerprint.
 
 ## API contracts
 
@@ -206,7 +395,7 @@ A `Route` is a frozen dataclass with keyword-only fields:
 | `auth` | `public`, or `human` for a caller the platform has authenticated |
 | `permissions` | The `Permission` values of which the caller needs any one. Empty exactly when `auth` is `public`. `test_manifest.py` refuses any other value |
 | `constraints` | Conditions the handler enforces beyond the permissions, as sentences |
-| `path_params`, `query`, `request` | Models whose fields become the path parameters, the query parameters and the request body |
+| `path_params`, `query`, `request` | Models whose fields become the path parameters, the query parameters and the request body. The fields of `path_params` are in the order of the path, and each is an id or a slug |
 | `request_media_type` | `application/json` (default) or `multipart/form-data` |
 | `responses` | A model, `Binary` (`application/octet-stream`) or `None` (no body, only for 204) for each status. A status needs a text in `contracts.openapi.RESPONSE_DESCRIPTIONS` |
 | `status` | `implemented` when the API has the route, `planned` otherwise |
@@ -232,7 +421,7 @@ The API does not check `X-Platform-CSRF` yet: it requires `X-Requested-With: XML
 ### Writing models
 
 - Every class name is unique across the package, ignoring case, because schema files share a directory. Do not use generic models: a name that is not a plain identifier (`[A-Za-z][A-Za-z0-9]*`) makes `build_openapi` raise `ContractError`.
-- An API model does not reuse the name of a toolkit definition: no public class of `contracts.definitions`, and not the aliases `JsonPassthrough` and `EndpointUrlStr`, which are not classes and so escape the uniqueness test. A model that wraps a definition takes a `Resource`, `Create`, `Update` or `List` suffix, as in `LogicalModelResource`.
+- An API model does not reuse the name of a toolkit definition: no public class of `contracts.definitions`, and not the aliases `JsonPassthrough`, `EndpointUrlStr`, `ToolRef` and `ImageRepository`, which are not classes and so escape the uniqueness test. A model that wraps a definition takes a `Resource`, `Create`, `Update` or `List` suffix, as in `LogicalModelResource`.
 - A model used as both a request and a response must have the same schema in both modes and must not refer to itself, directly or through another model. Pydantic otherwise names it `Model-Input` and `Model-Output`, which raises `ContractError`. A `Decimal` field also differs between the modes.
 - A list response has the fields `items` and `next_cursor`, and takes `PageQuery` (`cursor`, `limit`) or a subclass. A list that is short by nature, such as the identities of one user, has only `items` and takes no `PageQuery`. The assembler marks every property named `next_cursor` with `x-cursor: true`, gives it a description, and raises `ContractError` when a route has a `cursor` query field without a `next_cursor` in its success response, or the other way round.
 - Path, query and request models have no top-level field named `path`, `query`, `header` or `body`. FastAPI puts one of those names first in the location of a validation error, and the detail text drops it.
@@ -287,7 +476,7 @@ Whitespace at the ends of a display name or project name in a request is removed
 
 `contracts.admin_jobs` holds an administrator's export and import jobs. A request starts a job and returns 202; the client then reads the job until its state is final. `ADMIN_JOB_TRANSITIONS` lists the states that can follow each state.
 
-Every route needs `platform.admin_jobs.manage`, reading a job included. `platform.admin_jobs.view` guards no route, because a job result shows project names, memberships and the configuration of integrations.
+Every route needs `platform.admin_jobs.manage`, reading a job included. `platform.admin_jobs.view` guards no route, because a job result shows project names, memberships, the configuration of integrations, and outside accounts with the people they represent.
 
 **An export is encrypted to its requester.** The request carries an age X25519 public key (`age-keygen -pq=false`), and only the holder of the private key can read the file. The private key stays on the client. A refused `recipient` never appears in an error message, because it can be a private key pasted by mistake. An export holds definitions only.
 
@@ -304,11 +493,13 @@ These rows of a bundle are grants:
 - a user who is a platform `admin` or `operator`, or the break-glass user;
 - a project membership with the role `admin`;
 - an identity that is linked to a user who already exists, or that is verified and linked to a new user with a privileged role, or that is a break-glass identity;
-- a credential, and every row that uses one: a model deployment, an integration bound to a project, or a model with such a deployment bound to a project.
+- a credential, and every row that uses one: a model deployment, an integration bound to a project, or a model with such a deployment bound to a project;
+- an integration bound to a project with an outside account: in the scope `credential` when it has a credential, and in the scope `account` when it has none yet. Either way `target.account` says who the tool acts as;
+- a project that gets a data area and then has more than one, listed once with all its areas (scope `account`).
 
-New viewers and memberships with the role `member` or `observer` are not grants. They need no `allow_role_grants` and show only in `counts`, so review those too.
+New viewers and memberships with the role `member` or `observer` are not grants. Neither are a tool bound without an account, whatever its `access`, a new outside account or data area, the first area of a project, and a binding of an agent, block or workflow, although that may reach a tool which the project already binds, or any model which the agent or block names. All of these need no `allow_role_grants` and show only in `counts`, so review those too.
 
-`allow_role_grants` also needs `platform.users.manage`, and applying a grant of the scope `credential` needs `platform.catalog.manage` as well. `RoleGrant` has the fields and types that the importer hashes. Never shorten, reorder or redact `role_grants`: the reviewer would approve the hash of something they did not see. `conflicts` holds text to show, without a fixed format; do not parse it.
+`allow_role_grants` also needs `platform.users.manage`, and applying a grant of the scope `credential` or `account` needs `platform.catalog.manage` as well. `RoleGrant` has the fields and types that the importer hashes. Never shorten, reorder or redact `role_grants`: the reviewer would approve the hash of something they did not see. `conflicts` holds text to show, without a fixed format; do not parse it.
 
 | Constant | Value | Meaning |
 |----------|-------|---------|
@@ -323,7 +514,7 @@ New viewers and memberships with the role `member` or `observer` are not grants.
 
 **A catalog model wraps a definition and never repeats it.** `LogicalModelResource`, `LogicalModelCreate` and `LogicalModelUpdate` hold a `LogicalModelDefinition` in `definition`, so the secret guard, the limits and the endpoint URL rules above apply to a request as they do to a file. A new field of the definition appears in the API by itself, and `test_definition_fields_pinned` then fails, so that the change is noticed. The definition keeps its defaults in a response too, so its optional fields are optional in a generated client, which treats a missing one as its default.
 
-- **Credentials are named, never sent.** `deployment_credentials` holds the slug of a global credential, or null, for each deployment in the same order. `GET /api/credentials` lists the slugs. There is no route to create a credential or to read its secret.
+- **Credentials are named, never sent.** `deployment_credentials` holds the slug of a global credential, or null, for each deployment in the same order. A credential of an outside account, or one that was made for an integration, counts as missing, because a model is shared across projects. The 422 is the same as for a slug that does not exist, and `GET /api/credentials` lists only the slugs that a model can use: otherwise the platform would show whose accounts exist. There is no route to create a credential or to read its secret.
 - **An update replaces everything.** `PUT /api/catalog/models/{slug}` takes the whole definition, every credential, and in `expected_version` the `version` that the change is based on. If someone else has changed the model since, the request is a 409.
 - **A slug never changes.** `definition.slug` must equal the slug in the path. To rename a model, create a new one and delete the old one.
 - **The deployments of a model are a fallback chain with one set of settings.** The gateway tries them in order and sends the same body to each, so they need the same `extra_body` and the same effective `cache_enabled`: that of the deployment or, when it is null, that of the model. The comparison is of the serialized text, so `1` and `1.0` count as different.
@@ -331,7 +522,7 @@ New viewers and memberships with the role `member` or `observer` are not grants.
 
 These last two rules apply to requests. An import writes to the database without them, so a response accepts a model that breaks them. One such model would otherwise make the whole list unreadable.
 
-**A definition crosses the API without text that matches the credential patterns of the value scan.** An import scans only the values of `query_params`, so a description or an `extra_body` in the database can hold such text. A response shows `[redacted]` (`REDACTED`) in place of each value or mapping key that matches, and in place of the path of an `api_base`; further keys of one object show as `[redacted 2]` and so on. A request is refused when it holds text that a response would replace, and also when a whole value, key or URL path is such a placeholder, so that an update cannot store the placeholder: write the value again. A slug and the host of an `api_base` are names, so one made of words, such as `sk-platform-inference-gateway`, passes both ways although it matches a pattern. One that looks generated (20 letters and digits in a row, ten digits, or a Slack prefix) is treated as a key pasted by mistake: a request with it is refused, and a response shows `redacted-slug` (`REDACTED_SLUG`), or `redacted.invalid` for the host. The same holds for the slugs of credentials and of project bindings. Here the API differs from the scan of a file, which refuses every slug and host that matches but does not check mapping keys. A credential in another form, such as `Bearer ...`, is not recognised.
+**A definition crosses the API without text that matches the credential patterns of the value scan.** An import looks for such text only in the values of `query_params` and in the slug of a model, so a description or an `extra_body` in the database can hold such text. A response shows `[redacted]` (`REDACTED`) in place of each value or mapping key that matches, and in place of the path of an `api_base`; further keys of one object show as `[redacted 2]` and so on. A request is refused when it holds text that a response would replace, and also when a whole value, key or URL path is such a placeholder, so that an update cannot store the placeholder: write the value again. A slug and the host of an `api_base` are names, so one made of words, such as `sk-platform-inference-gateway`, passes both ways although it matches a pattern. One that looks generated (20 letters and digits in a row, ten digits, or a Slack prefix) is treated as a key pasted by mistake: a request with it is refused, and a response shows `redacted-slug` (`REDACTED_SLUG`), or `redacted.invalid` for the host. The same holds for the slugs of credentials and of project bindings. Here the API differs from the scan of a file, which refuses every slug and host that matches but does not check mapping keys. A credential in another form, such as `Bearer ...`, is not recognised. An import refuses a model whose slug looks generated, and one named `redacted-slug`.
 
 `ReconcileStatus` says whether the gateway serves the current version of a model. After a change it is `pending` until the gateway has taken the change over, or `failed` with the reason in `last_error`. That is a code (`ReconcileErrorCode`) and the place of the deployment, never text, because the answer of a gateway or a provider can repeat a key. `drifted` means that the gateway was changed from outside the platform, which the platform undoes.
 
@@ -362,7 +553,7 @@ make contracts-export
 python -m contracts.export_api [--check]
 ```
 
-This writes `libs/contracts/openapi/unified-api.openapi.json`, one self-contained `schemas/<Name>.schema.json` per component, and the index of the examples, `examples.index.json`, with sorted keys and a trailing newline. Only components that a route reaches get a file. Schema files that no component produces are deleted, and `examples/` is read but never changed. `--check` writes nothing; it prints the differences and exits 1 when a file differs, is missing or is no longer produced. Run `make contracts-export` after every change to the manifest, a contract model or an example, and commit the result. It also writes the TypeScript files of the frontend, which [`apps/ui/README.md`](../../apps/ui/README.md#api-contracts) lists; the Python command alone does not.
+This writes `libs/contracts/openapi/unified-api.openapi.json`, one self-contained `schemas/<Name>.schema.json` per component, the example index `examples.index.json` and the 422 example of each route with a path parameter. All have sorted keys and a trailing newline. Only components that a route reaches get a file. Schema files that no component produces are deleted. No other example is changed. `--check` writes nothing; it prints the differences and exits 1 when a file differs or is missing, or when a schema file is no longer produced. Run `make contracts-export` after every change to the manifest, a contract model or an example, and commit the result. It also writes the TypeScript files of the frontend, which [`apps/ui/README.md`](../../apps/ui/README.md#api-contracts) lists; the Python command alone does not. If the change affects an implemented route, also [record the contract of the frontend again](../../apps/ui/README.md#the-recorded-contract).
 
 ### Examples
 
@@ -373,8 +564,18 @@ Every documented response with a JSON body has one primary example. A 204 and a 
 | `<domain>/<operationId>.<status>.json` | The primary example. Always needed for a 2xx status; for an error only when its text differs from the shared one. It keeps the code of the shared one: an example with another code is a variant |
 | `_errors/<status>.json` | The shared primary example of an error status |
 | `_errors/403.csrf_failed.json` | The shared 403 of a route with an unsafe method. A `GET` route uses `_errors/403.json` |
+| `<domain>/<operationId>.422.json` | Generated for a route with a path parameter; do not edit it. It shows the error for an invalid first parameter, written by the real model. If the route also has a query or a body, the shared 422 is its variant `422.body`, unless the route has a file of its own for that variant. Delete the file when its route goes or loses its path parameter. The export does not notice a leftover file while the route still documents a 422 |
 | `<domain>/<operationId>.<status>.<variant>.json` | A further example of the same status, such as `getMe.200.observer.json`. The variant is a lowercase name that may hold digits and underscores |
 
 `contracts.openapi.resolve_examples` implements this lookup, and the export writes its result to `examples.index.json`: for each operation id, the file of each `<status>` and `<status>.<variant>`. Read the index instead of repeating the lookup. The export fails, and names the problem, when a response has no example or a file belongs to no route (whatever its suffix; hidden files are ignored), so a shared error file can be added only once a route documents its status.
 
 `test_examples.py` validates every example against its response model. The primary example of a paged list has a `next_cursor` of null, and only a `.paged` variant has a cursor. Ids are a prefix, `aexample` and 16 digits, as in `user-aexample0000000000000001`, and timestamps are fixed.
+
+## Unified permissions
+
+`contracts.permissions` defines the shared models, RFC 8785 (JCS) canonical hashing, and `PolicyEngine` protocol used by the unified permissions system ([ADR 018](../../docs/adr/018-unified-permissions.md)). Nothing enforces these contracts yet.
+
+- **Action classes:** `ActionClass` is partitioned into disjoint `STRICTLY_GATED_ACTION_CLASSES` (`code_publish`, `pr_auto_merge`, `outbound_voice`, `host_exec`, `capability_proposal`) and `GRANTABLE_ACTION_CLASSES` (`ci_rerun`, `pr_requeue`, `tracker_write`, `message_send`, `external_api_write`, `browser_submit`). `TAINT_OPT_IN_ACTION_CLASSES` (`ci_rerun`, `pr_requeue`) is the strict subset of non-prose, non-code classes eligible for `allow_when_tainted`. `is_strictly_gated`, `is_grantable_action_class`, and `may_opt_in_when_tainted` fail closed on unknown values.
+- **Structured targets and limits:** `TargetRef` binds actions to NFC-normalized, visible provider identifiers (`provider`, `resource_kind`, `external_resource_id`, optional `path_segments` and `display_label`) and rejects path traversal (`..`, `.`), backslashes, percent escapes, wildcards (`*`, `?`, `%`, standalone `_`), control characters, and invisible/bidi characters. `GrantLimits` enforces positive integer bounds and paired fields (`per_subject_max` with `per_subject_kind`; `per_window_max` with `window_seconds`). `derive_subject_key` deterministically computes a server-side `subject_key` from canonical target identity and structured IDs, ignoring `display_label`.
+- **Proposals, frozen envelopes, and RFC 8785 hashing:** `ActionProposal` carries the caller's request (naming `binding_id` and never `account_id`, with `CallerKind` `agent` or `workflow_step`, optional `agent_id` for agents, and optional non-authorizing `SuggestedGrantHint`, never a caller-supplied `tainted` flag or `subject_ids`). `FrozenActionEnvelope` binds `run_id`, `caller_kind`, broker-resolved `account_id` and `credential_id`, `tool_fingerprint`, and gateway-computed `disclosure_note`. Both models deeply freeze `arguments` (bounded in depth, node count, and byte size, with IEEE-754 safe integers `[-(2^53 - 1), 2^53 - 1]` — larger 64-bit IDs must be passed as strings — and verbatim strings/keys without Unicode normalization per RFC 8785 §3.2.2.2) and omit `arguments` from `repr`. `canonical_action_envelope` serializes the envelope using RFC 8785 (UTF-16 code-unit key ordering, context-independent ECMAScript number formatting, rejecting `NaN`/`Infinity`/non-JSON types/NUL/lone surrogates), and `hash_action_envelope` computes its SHA-256 hex digest with domain separator `ENVELOPE_HASH_DOMAIN` (`"ad-perm-v1"`). `parse_jcs_json` enforces a raw byte limit before decoding and rejects duplicate keys, non-finite numbers, and decoded NUL or lone surrogate characters.
+- **PolicyEngine protocol:** `PolicyEngine` (`evaluate(request: PolicyEvaluationRequest, *, tainted) -> PolicyVerdict` and `validate_toml(toml_source) -> PolicyValidationResult`) isolates policy evaluation behind a runtime-checkable protocol covering both external actions (via `PolicyEvaluationRequest.from_proposal`) and worker-side local/read-only tool calls (with optional `agent_id`). `DefaultDenyPolicyEngine` fails closed (`PolicyDecision.deny`, reason `"policy_engine_not_configured"`) until a concrete engine is configured.

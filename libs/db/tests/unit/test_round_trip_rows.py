@@ -38,9 +38,11 @@ LIST_ORDER = {
     "path_zone_overrides": ("risk_profile_id",),
 }
 # How a row that another row points at is named, in place of an id that a
-# definitions import regenerates. A credential keeps its id in every scope.
+# definitions import regenerates. A credential and an outside
+# account keep theirs in every scope.
 NAMES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("users", ("login",)),
+    ("data_areas", ("owner_id", "slug")),
     ("projects", ("owner_id", "slug")),
     ("repo_bindings", ("project_id", "slug")),
     ("user_identities", ("surface", "tailnet", "external_id")),

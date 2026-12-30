@@ -371,6 +371,11 @@ def test_the_policy_carries_the_mode_the_reason_and_both_switches(chart: Path) -
         f"{ANNOTATION}image-policy-reason": "",
         f"{ANNOTATION}image-policy-allows-tags": "false",
         f"{ANNOTATION}image-policy-includes-test-images": "false",
+        f"{ANNOTATION}image-policy-emergency-images": "[]",
+        f"{ANNOTATION}image-policy-namespaces": json.dumps(
+            sorted(COVERED), separators=(",", ":")
+        ),
+        f"{ANNOTATION}image-policy-previous-images": "0",
     }
     # A delete character and a line separator are not printable in a YAML scalar.
     reason = (
@@ -392,6 +397,25 @@ def test_the_policy_carries_the_mode_the_reason_and_both_switches(chart: Path) -
     assert annotations[f"{ANNOTATION}image-policy-allows-tags"] == "true"
     assert annotations[f"{ANNOTATION}image-policy-includes-test-images"] == "true"
     assert binding["spec"]["validationActions"] == ["Warn", "Audit"]
+
+
+def test_the_policy_records_its_emergency_images_and_counts_the_earlier_ones(
+    chart: Path,
+) -> None:
+    reason = "Line one.\nLine 'two' \"three\" \\ <&> {{ not a template }}"
+    emergency = {**EMERGENCY, "reason": reason}
+    # Only the last entry is approved for no other reason than an earlier deploy.
+    values = {
+        **LISTED,
+        "emergencyImages": [emergency],
+        "previousImages": [FIRST, THIRD, FAKE, FAKE],
+    }
+    policy, _ = pair(chart, values)
+    annotations = policy["metadata"]["annotations"]
+    recorded = annotations[f"{ANNOTATION}image-policy-emergency-images"]
+    assert json.loads(recorded) == [emergency]
+    assert annotations[f"{ANNOTATION}image-policy-previous-images"] == "1"
+    assert {FIRST, THIRD, FAKE} <= set(approved(policy))
 
 
 def test_report_mode_prints_a_warning_with_the_reason(

@@ -6,13 +6,13 @@ MISE := mise
 RUN := $(MISE) exec --
 NX := $(RUN) pnpm exec nx
 NX_PARALLEL ?= 3
-NX_CI_TARGETS := lint,format-check,typecheck,test,build
+NX_CI_TARGETS := lint,format-check,typecheck,test,build,pact-check
 NX_PYTEST_PROJECTS := core,sandbox-exec,contracts,db,repo-tests
 # Prek hooks whose checks are owned by cached Nx targets; `lint-residual` skips them in CI.
 # Keep in sync with project.json targets (tests/unit/test_security_gates.py enforces parity).
 NX_OWNED_HOOKS := ruff ruff-format biome typecheck pytest helm-lint kubeconform kube-linter checkov
 # renovate: datasource=pypi depName=checkov
-CHECKOV_VERSION ?= 3.4.14
+CHECKOV_VERSION ?= 3.4.15
 # Public test recipient: dbMigrator.backupEncryption.recipients needs at least one entry, so every charts/platform render passes it.
 PLATFORM_CI := -f charts/platform/ci/test-recipient-values.yaml
 POLICY_CI := -f charts/image-policy/ci/test-images-values.yaml
@@ -42,7 +42,7 @@ export CLUSTER_NAME KUBE_CONTEXT KUBECONFIG NAMESPACE RELEASE_NAME SUBSTRATE_NAM
 export SUBSTRATE_RELEASE_NAME PROVIDER_NAMESPACE PROVIDER_RELEASE_NAME PROFILE IMAGE_TAG CADDY_IMAGE MOCK_TAILNET
 
 .PHONY: help setup typecheck build-frontend lint lint-residual format test pytest-unit image-matrix nx-graph nx-affected nx-ci ci map quality-delta quality-panel test-gate dev-temporal replay-fixtures
-.PHONY: cluster-up cluster-down check-cluster deploy mock-tailnet-down teardown test-integration pytest-integration
+.PHONY: cluster-up cluster-down check-cluster deploy image-policy-status mock-tailnet-down teardown test-integration pytest-integration
 .PHONY: lint-helm lint-checkov lint-kubernetes lint-kube update-schemas check-schema
 .PHONY: scan-iac scan-secrets scan-secrets-staged scan-image scan-local scan-mock-images actions-lock verify-actions-lock
 
@@ -50,6 +50,7 @@ help:
 	@printf '%s\n' 'setup / typecheck / build-frontend / lint / format / pytest-unit' \
 	  'cluster-up [CLUSTER_NAME=platform-dev] [REUSE_CLUSTER=true]' \
 	  'deploy [CLUSTER_NAME=platform-dev] [PROFILE=kind|full] [DEPLOY_VALUES=<yaml>] [IMAGE_POLICY_VALUES=<absolute yaml>] [MOCK_TAILNET=true]' \
+	  'image-policy-status [CLUSTER_NAME=platform-dev] (whether the image policy enforces, and what needs attention)' \
 	  'mock-tailnet-down [CLUSTER_NAME=platform-dev] (removes the mock tailnet and its ingress)' \
 	  'scan-mock-images (Trivy scan of the mock tailnet'"'"'s third-party images)' \
 	  'test-integration [CLUSTER_NAME=platform-dev] (uses an existing cluster and the mock tailnet)' \
@@ -145,6 +146,10 @@ check-cluster:
 
 deploy:
 	./tools/scripts/deploy.sh deploy
+
+# Make turns every exit status into 2. Call the script itself to tell report mode from a problem.
+image-policy-status: check-cluster
+	$(RUN) uv run --locked python tools/scripts/image_policy.py status $(if $(CLUSTER_NAME),--kind) --context "$(KUBE_CONTEXT)"
 
 mock-tailnet-down: check-cluster
 	$(RUN) uv run --locked python tools/scripts/mock_tailnet.py down --context "$(KUBE_CONTEXT)"

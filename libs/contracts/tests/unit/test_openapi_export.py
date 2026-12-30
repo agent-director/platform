@@ -10,7 +10,14 @@ from uuid import UUID
 import pytest
 from jsonschema import Draft202012Validator
 from openapi_spec_validator import validate
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, create_model
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    create_model,
+)
 
 from contracts import export_api
 from contracts.conventions import (
@@ -19,7 +26,7 @@ from contracts.conventions import (
     ErrorResponse,
     PageQuery,
 )
-from contracts.definitions import LogicalModelDefinition
+from contracts.definitions import LogicalModelDefinition, Slug
 from contracts.export_api import (
     DOCUMENT_NAME,
     EXAMPLES_INDEX_NAME,
@@ -27,9 +34,10 @@ from contracts.export_api import (
     SCHEMA_DIALECT,
     example_files,
     main,
+    path_error_examples,
     render,
 )
-from contracts.manifest import Binary, Route
+from contracts.manifest import ROUTES, Binary, Route
 from contracts.openapi import (
     SCHEMA_REF_PREFIX,
     ContractError,
@@ -38,6 +46,13 @@ from contracts.openapi import (
     map_references,
     resolve_examples,
     schema_names,
+)
+from contracts.uids import (
+    CUID2_BODY_PATTERN,
+    FIRST_PARTY_PREFIXES,
+    ProjectId,
+    UserId,
+    id_pattern,
 )
 
 # Throwaway models and routes
@@ -301,19 +316,33 @@ def test_the_manifest_document_describes_health() -> None:
     assert "ApiHealthResponse" in doc["components"]["schemas"]
 
 
-def _formats(node: object) -> set[str]:
+def _values_for_key(node: object, key: str) -> set[str]:
     if isinstance(node, dict):
-        own = {node["format"]} if isinstance(node.get("format"), str) else set()
-        return own.union(*(_formats(value) for value in node.values()))
+        own = {node[key]} if isinstance(node.get(key), str) else set()
+        return own.union(*(_values_for_key(value, key) for value in node.values()))
     if isinstance(node, list):
-        return set().union(*(_formats(value) for value in node))
+        return set().union(*(_values_for_key(value, key) for value in node))
     return set()
 
 
 def test_no_uuid_in_manifest_document(throwaway: dict[str, Any]) -> None:
     # Ids are prefixed text. The throwaway document proves that a UUID is found.
-    assert "uuid" in _formats(throwaway)
-    assert "uuid" not in _formats(build_openapi())
+    assert "uuid" in _values_for_key(throwaway, "format")
+    assert "uuid" not in _values_for_key(build_openapi(), "format")
+
+
+def test_an_id_is_recognised_by_the_end_of_its_pattern() -> None:
+    # apps/ui/scripts/merge-pacts.mjs tells an id, which verifies by its shape, from
+    # a slug, which must be equal, by this ending. test_module_boundaries.py compares
+    # the script's copy of it.
+    ending = f"-{CUID2_BODY_PATTERN}$"
+    found = _values_for_key(build_openapi(), "pattern")
+    ids = found & {id_pattern(prefix) for prefix in FIRST_PARTY_PREFIXES.values()}
+    assert id_pattern("project") in ids
+    assert {pattern for pattern in found if pattern.endswith(ending)} == ids
+    slug = TypeAdapter(Slug).json_schema()["pattern"]
+    assert slug in found
+    assert not slug.endswith(ending)
 
 
 def test_one_path_holds_every_method_of_its_routes() -> None:
@@ -909,6 +938,32 @@ def test_variants_are_listed_next_to_the_primary_example() -> None:
     }
 
 
+def test_a_route_with_a_path_and_other_input_has_two_validation_errors() -> None:
+    responses = {200: Created, **errors(422)}
+    path = {"path": "/things/{item_id}", "path_params": ThingPath}
+    routes = [
+        route(operation_id="queried", query=ItemQuery, responses=responses, **path),
+        route(operation_id="sent", request=ItemBody, responses=responses, **path),
+        route(operation_id="pathOnly", responses=responses, **path),
+        route(operation_id="queryOnly", query=ItemQuery, responses=responses),
+    ]
+    files = [f"catalog/{item.operation_id}.200.json" for item in routes]
+    files += ["_errors/422.json", "catalog/sent.422.json"]
+    index = resolve_examples(routes, files)
+    shared = "examples/_errors/422.json"
+    assert index["sent"]["422"] == "examples/catalog/sent.422.json"
+    assert index["sent"]["422.body"] == index["queried"]["422.body"] == shared
+    assert "422.body" not in index["pathOnly"].keys() | index["queryOnly"].keys()
+
+    own = resolve_examples(routes, [*files, "catalog/sent.422.body.json"])
+    assert own["sent"]["422.body"] == "examples/catalog/sent.422.body.json"
+    alone = [f"catalog/sent.{key}.json" for key in ("200", "422", "422.body")]
+    assert resolve_examples(routes[1:2], alone)["sent"] == own["sent"]
+
+    with pytest.raises(ContractError, match=r"missing example: sent 422\.body"):
+        resolve_examples(routes, [name for name in files if "_errors" not in name])
+
+
 def test_responses_without_a_json_body_are_exempt() -> None:
     assert example_is_exempt(None)
     assert example_is_exempt(Binary)
@@ -984,6 +1039,87 @@ def test_every_example_problem_is_reported_in_order() -> None:
     ]
 
 
+# The 422 examples of path parameters
+
+
+class ProjectModel(BaseModel):
+    project_id: ProjectId
+    slug: Slug
+
+
+class UserAndSlug(BaseModel):
+    user_id: UserId
+    slug: Slug
+
+
+class Unchecked(BaseModel):
+    project_id: Annotated[
+        str, Field(json_schema_extra={"pattern": id_pattern("project")})
+    ]
+
+
+@pytest.mark.parametrize(
+    ("path", "model", "detail"),
+    [
+        (
+            "/projects/{project_id}/models/{slug}",
+            ProjectModel,
+            "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'",
+        ),
+        (
+            # The order of the path counts, not the order of the fields.
+            "/models/{slug}/users/{user_id}",
+            UserAndSlug,
+            "slug: String should match pattern '^[a-z0-9][a-z0-9-]{0,62}$'",
+        ),
+    ],
+)
+def test_a_path_example_reports_only_the_first_parameter(
+    path: str, model: type[BaseModel], detail: str
+) -> None:
+    found = path_error_examples(
+        [route(path=path, path_params=model, responses={200: Created, **errors(422)})]
+    )
+    assert found == {
+        "catalog/listThings.422.json": {"detail": detail, "code": "validation_failed"}
+    }
+
+
+def test_only_a_route_with_path_parameters_gets_a_path_example() -> None:
+    query_only = route(query=ItemQuery, responses={200: Created, **errors(422)})
+    assert path_error_examples([route(), query_only]) == {}
+
+
+def test_a_path_parameter_of_an_unknown_kind_stops_the_export() -> None:
+    unknown = route(
+        path="/things/{item_id}",
+        path_params=ThingPath,
+        responses={200: Created, **errors(422)},
+    )
+    with pytest.raises(ContractError, match=r"listThings: .*\{item_id\}"):
+        path_error_examples([unknown])
+
+
+def test_a_path_model_that_accepts_the_invalid_value_stops_the_export() -> None:
+    lax = route(
+        path="/projects/{project_id}",
+        path_params=Unchecked,
+        responses={200: Created, **errors(422)},
+    )
+    with pytest.raises(ContractError, match="listThings: accepts"):
+        path_error_examples([lax])
+
+
+def test_the_index_names_a_path_example_before_its_file_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "catalog/getModel.422.json"
+    files = [file for file in example_files() if file != name]
+    monkeypatch.setattr(export_api, "example_files", lambda: files)
+    index = json.loads(render()[EXAMPLES_INDEX_NAME])
+    assert index["getModel"]["422"] == f"examples/{name}"
+
+
 # The exporter
 
 
@@ -1002,6 +1138,10 @@ def _committed() -> dict[str, bytes]:
     }
     for path in (OPENAPI_DIR / "schemas").glob("*.schema.json"):
         files[f"schemas/{path.name}"] = path.read_bytes()
+    for listed in ROUTES:
+        if listed.path_params is not None:
+            name = f"examples/{listed.domain}/{listed.operation_id}.422.json"
+            files[name] = (OPENAPI_DIR / name).read_bytes()
     return files
 
 
@@ -1036,7 +1176,7 @@ def test_render_is_deterministic_and_canonical() -> None:
         assert "\r" not in text
         assert text == json.dumps(json.loads(text), indent=2, sort_keys=True) + "\n"
         assert name in (DOCUMENT_NAME, EXAMPLES_INDEX_NAME) or name.startswith(
-            "schemas/"
+            ("schemas/", "examples/")
         )
 
 

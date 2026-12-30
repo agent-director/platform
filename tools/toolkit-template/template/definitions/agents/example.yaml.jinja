@@ -26,7 +26,9 @@ default_tool_scope:
   # Each entry is <integration slug>/<tool name>@<major version>. The integration is
   # defined in this repository or declared in definitions/requires.yaml.
   # platform/<tool name>@<major version> names a tool the platform provides and is
-  # not declared. An entry may not repeat.
+  # not declared. An entry may not repeat. The slug has at most 63 characters. The
+  # tool name has at most 128: letters, digits, underscores, dots and hyphens. The
+  # major version is a whole number from 1 to 999999, without leading zeros.
   tools:{{ '' if include_mcp else ' []' }}
 {%- if include_mcp %}
     - {{ project_slug }}-mcp/echo@1

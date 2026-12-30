@@ -113,6 +113,19 @@ test("ROUTES says what the OpenAPI document says", () => {
 	assert.deepEqual(Object.keys(ROUTES), seen.sort());
 });
 
+test("index.ts has one alias for each model", () => {
+	const { components } = readJson("unified-api.openapi.json");
+	const source = fs.readFileSync(
+		path.join(uiRoot, "src/contracts/index.ts"),
+		"utf8",
+	);
+	const aliases = Array.from(
+		source.matchAll(/^export type (\w+) = components\["schemas"\]\["\1"\];$/gm),
+		([, name]) => name,
+	);
+	assert.deepEqual(aliases, Object.keys(components.schemas).sort());
+});
+
 test("EXAMPLES holds the files that the index of the examples names", () => {
 	const index: Record<string, Record<string, string>> = readJson(
 		"examples.index.json",

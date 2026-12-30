@@ -4,6 +4,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,12 @@ from typing import Any, cast
 import psycopg.errors
 import pytest
 import yaml
-from _catalogue_support import GOOD_CONTRACT, contracts_accepts, text_cases
+from _catalogue_support import (
+    GOOD_CONTRACT,
+    condition_text,
+    contracts_accepts,
+    text_cases,
+)
 from _import_support import (
     Signer,
     app_engine,
@@ -38,6 +44,8 @@ from agent_director_db.yamlio import snapshot as snapshot_module
 from agent_director_db.yamlio.export import export_definitions
 from agent_director_db.yamlio.grants import (
     ENTRY_KEYS,
+    DefinitionLocks,
+    LockTargets,
     RoleGrantEntry,
     audit_view,
     lock_targets,
@@ -184,7 +192,7 @@ def test_a_login_the_target_does_not_have_is_an_unresolved_reference(
     ref = export_signed(
         app_engine(source), signer, tmp_path / "r", references_only_users=True
     )
-    _claim(_rejection(target, ref, signer), "projects[0]: unresolved reference owner")
+    _claim(_rejection(target, ref, signer), "data_areas[0]: unresolved reference owner")
     rewrite_rows(
         full, signer, "agents.yaml", lambda rows: rows[0].update(owner="ghost")
     )
@@ -455,11 +463,54 @@ def test_an_unknown_enum_value_is_refused_for_every_enum_field(exported: Any) ->
             lambda r: r.update(surface="x"),
             f"user_identities[0]: surface: {rule}",
         ),
+        (
+            "outside_accounts",
+            lambda r: r.update(kind="x"),
+            f"outside_accounts[0]: kind: {rule}",
+        ),
+        (
+            "project_integration_bindings",
+            lambda r: r.update(access="x"),
+            f"project_integration_bindings[0]: access: {enum}",
+        ),
     ]
     for kind, edit, expected in cases:
         changed = copy.deepcopy(rows[kind])
         edit(changed[0])
         assert _verdict(kind, changed) == expected, kind
+
+
+@pytest.mark.parametrize(
+    ("kind", "field", "value"),
+    [
+        ("data_areas", "id", "acct-" + "a" * 24),
+        ("outside_accounts", "id", "area-" + "a" * 24),
+        ("outside_accounts", "area", "Not a slug"),
+        ("project_areas", "area", "Not a slug"),
+        ("credentials", "account", "Not a slug"),
+        ("project_integration_bindings", "account", "Not a slug"),
+    ],
+)
+def test_the_ids_and_slugs_of_accounts_and_areas_have_their_shape(
+    kind: str, field: str, value: str, exported: Any
+) -> None:
+    rows = copy.deepcopy(_rows(exported[0])[kind])
+    rows[0][field] = value
+    assert _verdict(kind, rows) == (
+        f"{kind}[0]: {field}: a string does not match the required pattern"
+        " (string_pattern_mismatch)"
+    )
+
+
+@pytest.mark.parametrize("kind", ["credentials", "project_integration_bindings"])
+def test_a_row_that_does_not_say_whether_it_has_an_account_is_refused(
+    kind: str, exported: Any
+) -> None:
+    rows = copy.deepcopy(_rows(exported[0])[kind])
+    del rows[0]["account"]
+    verdict = _verdict(kind, rows)
+    assert verdict.startswith(f"{kind}[0]: account: ")
+    assert verdict.endswith("(missing)")
 
 
 def test_a_sentinel_in_a_rejected_field_is_never_echoed(exported: Any) -> None:
@@ -473,6 +524,11 @@ def test_a_sentinel_in_a_rejected_field_is_never_echoed(exported: Any) -> None:
         ("agents", lambda r: r.update({LEAK_SENTINEL: 1})),
         ("users", lambda r: r.update(platform_role=LEAK_SENTINEL)),
         ("credentials", lambda r: r.update(id=LEAK_SENTINEL)),
+        ("outside_accounts", lambda r: r.update(id=LEAK_SENTINEL)),
+        ("outside_accounts", lambda r: r.update(kind=LEAK_SENTINEL)),
+        ("outside_accounts", lambda r: r.update(provider=LEAK_SENTINEL)),
+        ("data_areas", lambda r: r.update(slug=LEAK_SENTINEL)),
+        ("project_areas", lambda r: r.update(area=LEAK_SENTINEL)),
         ("workflows", lambda r: r["nodes"][0].update(kind=LEAK_SENTINEL)),
         ("integrations", lambda r: r["transport"].update(command=[LEAK_SENTINEL])),
         (
@@ -637,9 +693,9 @@ def test_bundle_models_agree_with_the_contracts_on_the_text_boundaries(
             "condition",
             4096,
             False,
-            lambda r, v: r["edges"][1].update(condition=v),
+            lambda r, v: r["edges"][1].update(condition=condition_text(v)),
             lambda v: ContractEdge.model_validate(
-                {"from": "a", "to": "b", "condition": v}
+                {"from": "a", "to": "b", "condition": condition_text(v)}
             ),
         ),
     ]
@@ -1009,7 +1065,9 @@ def test_a_secret_shaped_extra_body_is_in_the_row_and_only_digested_in_the_audit
     seen_deployment = seen_binding = False
     for details in audits:
         for entry in details["role_grants"]:
-            if entry["target"] is None:
+            # A credential's own entry and a mixed project have tests of their own in
+            # test_import_accounts.py.
+            if entry["used_by"] is None:
                 continue
             original = full_targets[(entry["credential_ref"], entry["used_by"])]
             if "provider" in original:
@@ -1034,6 +1092,7 @@ def test_a_secret_shaped_extra_body_is_in_the_row_and_only_digested_in_the_audit
                     "config_sha256": _canonical_sha256(original["config"]),
                     "integration": original["integration"],
                     "access": original["access"],
+                    "account": {"id": original["account"]["id"]},
                 }
                 assert original["access"] in {"read", "change"}
                 assert set(transport) - {"kind"}
@@ -1080,7 +1139,7 @@ def _grants_and_locks(
     return grants, lock_targets(plan, snapshot, existing)
 
 
-def test_lock_targets_cover_every_kind_that_compute_role_grants_grants(
+def test_lock_targets_cover_every_kind_with_a_credential_grant(
     exported: Any, tmp_path: Path
 ) -> None:
     _full, signer, source, target = exported
@@ -1121,6 +1180,67 @@ def test_lock_targets_cover_every_kind_that_compute_role_grants_grants(
         "project_integration_bindings",
         "project_logical_model_bindings",
     }
+
+
+class _RecordingConnection:
+    """Stands in for a connection, keeps the locks and checks the order of their rows."""
+
+    def __init__(self) -> None:
+        self.locks: list[tuple[str, str, list[str]]] = []
+
+    def execute(self, statement: Any, parameters: dict[str, list[str]]) -> None:
+        found = re.search(r"FROM (\w+) .* ORDER BY (.+) FOR ([A-Z ]+)$", str(statement))
+        assert found is not None, str(statement)
+        order = {
+            "project_members": 'project_id COLLATE "C", user_id COLLATE "C"',
+            "project_areas": 'project_id COLLATE "C", area_id COLLATE "C"',
+        }.get(found[1], 'id COLLATE "C"')
+        assert found[2] == order, str(statement)
+        self.locks.append((found[1], found[3], parameters["ids"]))
+
+
+def test_an_apply_takes_its_row_locks_in_the_documented_order_and_once() -> None:
+    targets = LockTargets(
+        users=("u1",),
+        represented_users=("u1", "u2"),
+        credentials=("c1",),
+        accounts=("a1",),
+        areas=("d1",),
+        integrations=("i1",),
+        models=("m1",),
+        definitions=(
+            DefinitionLocks("integrations", ("i1", "i2"), ("i3",)),
+            DefinitionLocks("agents", (), ("g1",)),
+        ),
+        projects=("p1",),
+    )
+    held: set[tuple[str, str, str]] = set()
+    first = _RecordingConnection()
+    assert importer._lock_rows(cast("Any", first), targets, held) is True
+    # The order of the list in the docstring of ``yamlio/import_.py``.
+    assert first.locks == [
+        ("users", "UPDATE", ["u1"]),
+        ("project_members", "SHARE", ["u1"]),
+        ("users", "SHARE", ["u1", "u2"]),
+        ("credentials", "SHARE", ["c1"]),
+        ("outside_accounts", "SHARE", ["a1"]),
+        ("data_areas", "SHARE", ["d1"]),
+        ("integrations", "SHARE", ["i1"]),
+        ("logical_models", "UPDATE", ["m1"]),
+        ("model_deployments", "SHARE", ["m1"]),
+        ("integrations", "KEY SHARE", ["i1", "i2"]),
+        ("integrations", "NO KEY UPDATE", ["i3"]),
+        ("agents", "NO KEY UPDATE", ["g1"]),
+        ("projects", "UPDATE", ["p1"]),
+        ("project_areas", "SHARE", ["p1"]),
+    ]
+    again = _RecordingConnection()
+    assert importer._lock_rows(cast("Any", again), targets, held) is False
+    assert again.locks == []
+    # A later pass locks only what is new.
+    more = dataclasses.replace(targets, accounts=("a1", "a2"))
+    assert importer._lock_rows(cast("Any", again), more, held) is True
+    assert again.locks == [("outside_accounts", "SHARE", ["a2"])]
 
 
 def test_render_all_is_gone_because_export_renders_through_render_kind() -> None:
@@ -1286,10 +1406,11 @@ def test_a_stdio_binding_that_uses_an_existing_credential_is_a_grant(
     assert uses == [
         "project_integration_bindings:alice/alpha/a-tracker",
         "project_integration_bindings:alice/alpha/gh-http",
-        "project_integration_bindings:alice/alpha/local-stdio",
+        "project_integration_bindings:alice/alpha/gh-personal",
+        "project_integration_bindings:alice/alpha/sheets-stdio",
     ]
     stdio = next(
-        e for e in report.role_grants if str(e["used_by"]).endswith("local-stdio")
+        e for e in report.role_grants if str(e["used_by"]).endswith("sheets-stdio")
     )
     assert cast("dict[str, Any]", stdio["target"])["transport"]["kind"] == "stdio"
     _refused_then_nothing_written(

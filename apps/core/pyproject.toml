@@ -10,7 +10,7 @@ dependencies = [
     "fastapi",
     "uvicorn",
     "httpx",
-    "pyyaml==6.0.4",
+    "pyyaml==6.0.5",
     "cachetools==8.0.5",
     "psycopg[binary]==3.3.10",
 ]
@@ -26,7 +26,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["director", "git_remote", "unified_api", "orchestrator", "temporal_access"]
+packages = ["director", "git_remote", "repo_scan", "unified_api", "orchestrator", "temporal_access"]
 
 [tool.ruff]
 extend = "../../pyproject.toml"

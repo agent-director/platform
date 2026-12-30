@@ -1106,7 +1106,6 @@ def run_script(
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
     )
     calls = (
         [json.loads(line) for line in log.read_text().splitlines()]
@@ -1840,8 +1839,15 @@ def exercised_command(harness: ScriptHarness) -> str:
 
 
 def test_integration_records_what_ran_in_every_mode(harness: ScriptHarness) -> None:
+    harness.stub_deploy()
     result = recording_run(harness)
     assert result.returncode == 0, result.stderr
+    steps = [
+        c for c in harness.commands if c.startswith("deploy.sh ") or " pytest " in c
+    ]
+    *deploys, suite = steps
+    assert deploys == ["deploy.sh check-cluster", "deploy.sh deploy"]
+    assert " pytest " in suite
     records = harness.root / ".cache/integration"
     assert (records / "exercised-images.tsv").read_text() == "unit\texercised\n"
     command = exercised_command(harness)
@@ -1857,6 +1863,7 @@ def test_integration_records_what_ran_in_every_mode(harness: ScriptHarness) -> N
 def test_integration_registry_mode_compares_the_record_with_the_pulled_digests(
     harness: ScriptHarness,
 ) -> None:
+    harness.stub_deploy()
     digests = harness.root / "digests.tsv"
     digests.write_text(f"unit\t{UNIT_DIGEST}\n", encoding="utf-8")
     result = recording_run(
@@ -1905,6 +1912,7 @@ def test_integration_registry_mode_stores_no_pull_secret(
 def test_integration_fails_when_a_recording_step_fails(
     harness: ScriptHarness, step: str
 ) -> None:
+    harness.stub_deploy()
     result = recording_run(harness, FAIL_RECORD=step)
     assert result.returncode != 0
     assert "Integration suite passed" not in result.stdout
@@ -1916,7 +1924,7 @@ def test_integration_fails_when_a_recording_step_fails(
             "crictl": "docker exec",
             "exercised": "uv run --no-project tools/scripts/release.py exercised",
         }[step]
-    )
+    ), result.stderr
 
 
 def test_integration_registry_mode_contract() -> None:

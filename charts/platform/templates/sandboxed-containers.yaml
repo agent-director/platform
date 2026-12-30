@@ -4,6 +4,8 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: openshift-sandboxed-containers-operator
+  annotations:
+    helm.sh/resource-policy: keep
   labels:
     openshift.io/cluster-monitoring: "true"
     app.kubernetes.io/name: sandboxed-containers-operator
@@ -14,6 +16,8 @@ kind: OperatorGroup
 metadata:
   name: openshift-sandboxed-containers-operator
   namespace: openshift-sandboxed-containers-operator
+  annotations:
+    helm.sh/resource-policy: keep
   labels:
     app.kubernetes.io/name: sandboxed-containers-operator
 spec:
@@ -26,6 +30,8 @@ kind: Subscription
 metadata:
   name: sandboxed-containers-operator
   namespace: openshift-sandboxed-containers-operator
+  annotations:
+    helm.sh/resource-policy: keep
   labels:
     app.kubernetes.io/name: sandboxed-containers-operator
 spec:
@@ -41,6 +47,8 @@ kind: KataConfig
 metadata:
   name: cluster-kataconfig
   # KataConfig is a cluster-scoped resource, no namespace needed
+  annotations:
+    helm.sh/resource-policy: keep
   labels:
     app.kubernetes.io/name: sandboxed-containers-operator
 spec:

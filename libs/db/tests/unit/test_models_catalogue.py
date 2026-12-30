@@ -14,7 +14,12 @@ from typing import Any, cast
 import psycopg
 import psycopg.errors
 import pytest
-from _catalogue_support import GOOD_CONTRACT, contracts_accepts, text_cases
+from _catalogue_support import (
+    GOOD_CONTRACT,
+    condition_text,
+    contracts_accepts,
+    text_cases,
+)
 from _concurrency_support import lock_waiters, race, wait_until
 from _error_support import error_of_action, error_of_sql
 from _migration_support import DbEnv, connect, run_sql, scalar
@@ -64,13 +69,15 @@ from agent_director_db.models.config_schemas import (
     registered_json_columns,
     validate_row,
 )
+from agent_director_db.yamlio.schemas import BundleDataArea, BundleOutsideAccount
 from contracts import enums as contract_enums
-from contracts.catalog import CredentialType
+from contracts.catalog import REDACTED_SLUG, CredentialType
 from contracts.definitions import (
     AgentDefinition,
     AgentInstructionProfile,
     BlockDefinition,
     InstructionProfileDefinition,
+    IntegrationDefinition,
     IntegrationTransport,
     Slug,
     VariantDefinition,
@@ -109,6 +116,7 @@ CATALOGUE_TABLES = (
     *JOIN_TABLES,
 )
 BINDING_TABLES = tuple(binding.__tablename__ for binding in BINDING_ENTITIES.values())
+PROVIDER = "github"
 GOOD_TRANSPORT: dict[str, object] = {"kind": "http", "url": "https://h/"}
 EMPTY_OBJECT: dict[str, object] = {}
 NO_ITEMS: list[object] = []
@@ -172,6 +180,8 @@ class World:
     node: str
     policy: str
     battery: str
+    area: str
+    account: str
 
 
 class Builder:
@@ -283,6 +293,36 @@ class Builder:
         row.update(c)
         return self._put("credentials", row)
 
+    def area(self, **columns: object) -> str:
+        row: dict[str, object] = {
+            "id": make_id("area"),
+            "owner_id": self.owner,
+            "slug": self._slug("area"),
+            "name": "n",
+        }
+        row.update(columns)
+        return self._put("data_areas", row)
+
+    def account(self, area: str, **columns: object) -> str:
+        row: dict[str, object] = {
+            "id": make_id("acct"),
+            "owner_id": self.owner,
+            "slug": self._slug("acct"),
+            "name": "n",
+            "provider": PROVIDER,
+            "kind": "bot",
+            "area_id": area,
+        }
+        row.update(columns)
+        return self._put("outside_accounts", row)
+
+    def project_area(self, project: str, area: str) -> None:
+        _insert_row(
+            self.connection,
+            "project_areas",
+            {"owner_id": self.owner, "project_id": project, "area_id": area},
+        )
+
     def binding(self, entity: str, project: str, definition: str, **c: object) -> str:
         cls = BINDING_ENTITIES[entity]
         table = cls.__tablename__
@@ -334,7 +374,11 @@ def world(migrated_db: DbEnv) -> World:
         agent = builder.agent(model, slug="agent-1")
         variant = builder.variant(slug="variant-1")
         profile = builder.profile(slug="profile-1")
-        integration = builder.integration(slug="integ-1")
+        integration = builder.integration(slug="integ-1", provider=PROVIDER)
+        area = builder.area(slug="work")
+        account = builder.account(area, slug="bot-1")
+        builder.project_area(project, area)
+        builder.project_area(other_project, area)
         block = builder.block(slug="block-1")
         workflow, node = builder.workflow(block, slug="flow-1")
         policy = builder.definition(
@@ -365,6 +409,8 @@ def world(migrated_db: DbEnv) -> World:
         node,
         policy,
         battery,
+        area,
+        account,
     )
 
 
@@ -475,6 +521,7 @@ def test_owner_scoping_and_composite_foreign_keys() -> None:
     references = [
         ("credentials", "project_id", "projects"),
         ("credentials", "integration_id", "integrations"),
+        ("credentials", "account_id", "outside_accounts"),
         ("model_deployments", "logical_model_id", "logical_models"),
         ("model_deployments", "credential_id", "credentials"),
         ("agents", "logical_model_id", "logical_models"),
@@ -495,6 +542,7 @@ def test_owner_scoping_and_composite_foreign_keys() -> None:
         ("workflow_nodes", "child_workflow_id", "workflows"),
         ("workflow_edges", "workflow_id", "workflows"),
         ("project_integration_bindings", "credential_id", "credentials"),
+        ("project_integration_bindings", "account_id", "outside_accounts"),
     ]
     references += [(name, "overrides_id", name) for name in CATALOGUE_DEFINITIONS]
     for name, binding in zip(BINDING_TABLES, BINDING_ENTITIES.items(), strict=True):
@@ -546,9 +594,27 @@ def test_natural_keys_and_deferred_positions() -> None:
     }
 
 
+def test_the_slug_of_a_model_cannot_be_a_generated_key() -> None:
+    generated = "sk-" + "a1b2c3d4e5f6" * 3
+    with pytest.raises(RowValidationError) as caught:
+        validate_row(LogicalModel, {"slug": generated})
+    assert generated not in str(caught.value)
+    with pytest.raises(RowValidationError):
+        validate_row(LogicalModel, {"slug": REDACTED_SLUG})
+    validate_row(LogicalModel, {"slug": "sk-platform-inference-gateway"})
+
+
 def test_every_slug_and_node_key_carries_the_registry_built_rule() -> None:
-    columns = [(name, "slug") for name in (*CATALOGUE_DEFINITIONS, "credentials")]
+    tables = (
+        *CATALOGUE_DEFINITIONS,
+        "credentials",
+        "data_areas",
+        "outside_accounts",
+    )
+    columns = [(name, "slug") for name in tables]
     columns.append(("workflow_nodes", "node_key"))
+    columns.append(("integrations", "provider"))
+    columns.append(("outside_accounts", "provider"))
     for name, column in columns:
         table = _meta(name)
         rules = {
@@ -860,8 +926,8 @@ def test_credential_scope_and_project_agree(world: World) -> None:
         assert_check_rejects(
             world.env,
             "INSERT INTO credentials (id, owner_id, slug, scope, project_id,"
-            " credential_type) VALUES (%s, %s, 'c', %s, %s, 'generic')",
-            (make_id("cred"), world.owner, scope, project),
+            " credential_type, account_id) VALUES (%s, %s, 'c', %s, %s, 'generic', %s)",
+            (make_id("cred"), world.owner, scope, project, world.account),
             "ck_credentials_scope_matches_project",
         )
     assert_check_rejects(
@@ -884,14 +950,20 @@ def test_credential_slugs_are_unique_per_owner_and_project(world: World) -> None
     with _transaction(world.env) as connection:
         builder = Builder(connection, world.owner)
         builder.credential(slug="shared")
-        builder.credential(slug="shared", scope="project", project=world.project)
-        builder.credential(slug="shared", scope="project", project=world.other_project)
+        for project in (world.project, world.other_project):
+            builder.credential(
+                slug="shared",
+                scope="project",
+                project=project,
+                account_id=world.account,
+            )
     for scope, project in (("global", None), ("project", world.project)):
         error = error_of_sql(
             world.env,
             "INSERT INTO credentials (id, owner_id, slug, scope, project_id,"
-            " credential_type) VALUES (%s, %s, 'shared', %s, %s, 'generic')",
-            (make_id("cred"), world.owner, scope, project),
+            " credential_type, account_id)"
+            " VALUES (%s, %s, 'shared', %s, %s, 'generic', %s)",
+            (make_id("cred"), world.owner, scope, project, world.account),
         )
         assert isinstance(error, psycopg.errors.UniqueViolation)
     assert_check_rejects(
@@ -938,7 +1010,12 @@ def test_secret_name_equals_the_id_and_cannot_be_written(world: World) -> None:
 def test_credential_scope_and_project_are_immutable(world: World) -> None:
     with _transaction(world.env) as connection:
         builder = Builder(connection, world.owner)
-        scoped = builder.credential(slug="p", scope="project", project=world.project)
+        scoped = builder.credential(
+            slug="p",
+            scope="project",
+            project=world.project,
+            account_id=world.account,
+        )
         free = builder.credential(slug="g")
     for statement, params in (
         (
@@ -970,7 +1047,10 @@ def test_a_deployment_credential_must_be_global(world: World) -> None:
     with _transaction(world.env) as connection:
         builder = Builder(connection, world.owner)
         project_credential = builder.credential(
-            slug="p", scope="project", project=world.project
+            slug="p",
+            scope="project",
+            project=world.project,
+            account_id=world.account,
         )
         global_credential = builder.credential(slug="g")
     error = error_of_sql(
@@ -979,6 +1059,7 @@ def test_a_deployment_credential_must_be_global(world: World) -> None:
         (project_credential, world.deployment),
     )
     assert error.sqlstate == "P0001"
+    assert "only a global credential can be used here" in str(error)
     with connect(world.env) as connection:
         run_sql(
             connection,
@@ -991,6 +1072,32 @@ def test_a_deployment_credential_must_be_global(world: World) -> None:
         world.owner,
     )
     assert isinstance(insert_error, psycopg.errors.RaiseException)
+    assert "only a global credential can be used here" in str(insert_error)
+
+
+@pytest.mark.parametrize("made_for_a_tool", [False, True])
+def test_a_deployment_takes_only_a_credential_that_is_nobodys_account(
+    made_for_a_tool: bool, world: World
+) -> None:
+    with _transaction(world.env) as connection:
+        credential = Builder(connection, world.owner).credential(
+            account_id=world.account,
+            integration_id=world.integration if made_for_a_tool else None,
+        )
+    inserted = _commit_error(
+        world.env,
+        lambda b: b.deployment(world.model, 5, credential_id=credential),
+        world.owner,
+    )
+    updated = error_of_sql(
+        world.env,
+        "UPDATE model_deployments SET credential_id = %s WHERE id = %s",
+        (credential, world.deployment),
+    )
+    for error in (inserted, updated):
+        assert error is not None
+        assert error.sqlstate == "P0001"
+        assert "a credential of an outside account cannot be used here" in str(error)
 
 
 def test_deployment_positions_are_unique_per_model_but_reorderable(
@@ -1869,26 +1976,42 @@ def test_an_integration_binding_cannot_use_another_projects_credential(
 ) -> None:
     with _transaction(world.env) as connection:
         builder = Builder(connection, world.owner)
-        own = builder.credential(slug="own", scope="project", project=world.project)
-        foreign = builder.credential(
-            slug="foreign", scope="project", project=world.other_project
+        account = {"account_id": world.account}
+        own = builder.credential(
+            slug="own", scope="project", project=world.project, **account
         )
-        shared = builder.credential(slug="shared")
+        foreign = builder.credential(
+            slug="foreign", scope="project", project=world.other_project, **account
+        )
+        shared = builder.credential(slug="shared", **account)
     error = _commit_error(
         world.env,
         lambda b: b.binding(
-            "integrations", world.project, world.integration, credential_id=foreign
+            "integrations",
+            world.project,
+            world.integration,
+            credential_id=foreign,
+            **account,
         ),
         world.owner,
     )
     assert isinstance(error, psycopg.errors.RaiseException)
+    assert "only in its own project" in str(error)
     with _transaction(world.env) as connection:
         Builder(connection, world.owner).binding(
-            "integrations", world.project, world.integration, credential_id=own
+            "integrations",
+            world.project,
+            world.integration,
+            credential_id=own,
+            **account,
         )
     with _transaction(world.env) as connection:
         Builder(connection, world.owner).binding(
-            "integrations", world.other_project, world.integration, credential_id=shared
+            "integrations",
+            world.other_project,
+            world.integration,
+            credential_id=shared,
+            **account,
         )
     error = error_of_sql(
         world.env,
@@ -1897,6 +2020,7 @@ def test_an_integration_binding_cannot_use_another_projects_credential(
         (foreign, world.project),
     )
     assert error.sqlstate == "P0001"
+    assert "only in its own project" in str(error)
     # Moving a binding to another project keeps the rule.
     with connect(world.env) as connection:
         run_sql(
@@ -1910,7 +2034,7 @@ def test_an_integration_binding_cannot_use_another_projects_credential(
         (world.other_project, world.project),
     )
     assert error.sqlstate == "P0001"
-    assert "credential" in str(error)
+    assert "only in its own project" in str(error)
 
 
 def test_two_overrides_of_one_global_cannot_share_a_project(world: World) -> None:
@@ -1970,18 +2094,27 @@ def test_a_credential_made_for_an_integration_binds_only_that_integration(
 ) -> None:
     with _transaction(world.env) as connection:
         builder = Builder(connection, world.owner)
-        shared = builder.integration(slug="shared", name="same", is_global=True)
-        override = builder.integration(slug="mine", name="same", overrides_id=shared)
-        for_shared = builder.credential(integration_id=shared)
-        for_override = builder.credential(integration_id=override)
-        in_project = builder.credential(
-            scope="project", project=world.project, integration_id=shared
+        shared = builder.integration(
+            slug="shared", name="same", is_global=True, provider=PROVIDER
         )
-        free = builder.credential()
+        override = builder.integration(
+            slug="mine", name="same", overrides_id=shared, provider=PROVIDER
+        )
+        account = {"account_id": world.account}
+        for_shared = builder.credential(integration_id=shared, **account)
+        for_override = builder.credential(integration_id=override, **account)
+        in_project = builder.credential(
+            scope="project", project=world.project, integration_id=shared, **account
+        )
+        free = builder.credential(**account)
 
     def bind(integration: str, credential: str) -> Callable[[Builder], object]:
         return lambda b: b.binding(
-            "integrations", world.project, integration, credential_id=credential
+            "integrations",
+            world.project,
+            integration,
+            credential_id=credential,
+            **account,
         )
 
     # An override has a transport of its own, so the credential of the definition it
@@ -2067,6 +2200,7 @@ def test_a_binding_written_before_its_credential_is_refused(world: World) -> Non
                 "project_id": world.project,
                 "name": "tool",
                 "integration_id": world.integration,
+                "account_id": world.account,
                 "credential_id": credential,
             },
         ),
@@ -2093,41 +2227,53 @@ def test_a_binding_written_before_its_credential_is_refused(world: World) -> Non
     assert scalar(world.env, "SELECT count(*) FROM credentials") == 0
 
 
+@pytest.mark.parametrize("table", ["project_integration_bindings", "model_deployments"])
 def test_a_credential_cannot_be_swapped_between_the_scope_check_and_the_foreign_key(
-    world: World, migrated_db: DbEnv
+    table: str, world: World, migrated_db: DbEnv
 ) -> None:
-    """The scope check holds the credential, so its id cannot pass to another one.
+    """The checks hold the credential, so its id cannot pass to another one.
 
-    A last trigger stops the binding's ``INSERT`` after the scope check and before
-    the foreign key check, the only moment in which the row is not yet referenced.
+    A last trigger stops the ``INSERT`` after the checks and before the foreign key
+    check, the only moment in which the row is not yet referenced. For a deployment
+    only the scope check holds the credential; for a binding the account check does too.
     """
     pause = 7311
-    credential, binding = make_id("cred"), make_id("binding")
+    credential = make_id("cred")
+    if table == "model_deployments":
+        scope = "'global', NULL, 'generic', NULL"
+        insert = (
+            "INSERT INTO model_deployments (id, owner_id, logical_model_id, position,"
+            " provider, upstream_model, credential_id)"
+            f" SELECT '{make_id('deploy')}', owner_id, logical_model_id, 7, 'p', 'm',"
+            f" '{credential}' FROM model_deployments WHERE id = '{world.deployment}'"
+        )
+    else:
+        scope = f"'project', '{world.project}', 'generic', '{world.account}'"
+        insert = (
+            "INSERT INTO project_integration_bindings"
+            " (id, owner_id, project_id, name, integration_id, account_id,"
+            " credential_id)"
+            f" VALUES ('{make_id('binding')}', '{world.owner}', '{world.project}',"
+            f" 'tool', '{world.integration}', '{world.account}', '{credential}')"
+        )
     with connect(migrated_db.owner) as owner:
         run_sql(
             owner,
             f"""
             CREATE FUNCTION zz_pause() RETURNS trigger LANGUAGE plpgsql AS
               $$ BEGIN PERFORM pg_advisory_xact_lock({pause}); RETURN NEW; END $$;
-            CREATE TRIGGER zz_pause BEFORE INSERT ON project_integration_bindings
+            CREATE TRIGGER zz_pause BEFORE INSERT ON {table}
               FOR EACH ROW EXECUTE FUNCTION zz_pause();
             GRANT EXECUTE ON FUNCTION zz_pause() TO platform_app;
             INSERT INTO credentials
-              (id, owner_id, slug, scope, project_id, credential_type)
-              VALUES ('{credential}', '{world.owner}', 'swapped', 'project',
-                      '{world.project}', 'generic')
+              (id, owner_id, slug, scope, project_id, credential_type, account_id)
+              VALUES ('{credential}', '{world.owner}', 'swapped', {scope})
             """,
         )
 
     def bind() -> None:
         with connect(migrated_db.app) as binder:
-            run_sql(
-                binder,
-                "INSERT INTO project_integration_bindings "
-                "(id, owner_id, project_id, name, integration_id, credential_id) "
-                f"VALUES ('{binding}', '{world.owner}', '{world.project}', 'tool', "
-                f"'{world.integration}', '{credential}')",
-            )
+            run_sql(binder, insert)
 
     thread = threading.Thread(target=bind)
     with connect(migrated_db.owner) as gate, connect(migrated_db.app) as thief:
@@ -2145,8 +2291,7 @@ def test_a_credential_cannot_be_swapped_between_the_scope_check_and_the_foreign_
     assert (
         scalar(
             migrated_db.owner,
-            "SELECT count(*) FROM project_integration_bindings "
-            f"WHERE credential_id = '{credential}'",
+            f"SELECT count(*) FROM {table} WHERE credential_id = '{credential}'",
         )
         == 1
     )
@@ -2492,7 +2637,6 @@ def test_a_url_with_userinfo_is_refused_as_a_whole_text_value() -> None:
         (Block, "inline_script"),
         (Block, "override_instructions"),
         (Block, "workspace_mode"),
-        (WorkflowEdge, "condition"),
         (ModelDeployment, "provider"),
         (ModelDeployment, "upstream_model"),
         (ModelDeployment, "api_base"),
@@ -2512,6 +2656,17 @@ def test_a_url_with_userinfo_is_refused_as_a_whole_text_value() -> None:
     assert _rejected(Block, {"command": "not a list"}) is not None
     assert _rejected(Block, {"command": ["a", 1]}) is not None
     assert _rejected(Block, {"command": None}) is None
+
+
+def test_a_condition_that_does_not_parse_is_refused_on_write() -> None:
+    for good in ("output.ok == 'yes'", "status == 'failed'", None):
+        assert _rejected(WorkflowEdge, {"condition": good}) is None
+    hostile = "ssh://" + "git@github.com/org/repo.git"
+    for bad in ("", "SENTINEL", "output.a == SENTINEL", "output.a" * 600, hostile):
+        failure = _rejected(WorkflowEdge, {"condition": bad})
+        assert failure is not None, bad
+        assert failure.column == "condition"
+        assert str(failure) == "condition: the value fails the condition syntax rule"
 
 
 def test_the_text_rule_does_not_cover_clone_urls_or_unregistered_columns() -> None:
@@ -2827,6 +2982,7 @@ class Boundary:
         self.variant = self.builder.variant(slug="bv")
         self.profile = self.builder.profile(slug="bp")
         self.integration = self.builder.integration(slug="bi")
+        self.area = self.builder.area(slug="bd")
         self.count = 0
 
     def accepts(self, action: Callable[[], object]) -> bool:
@@ -2849,6 +3005,35 @@ def _boundary(env: Mapping[str, str], owner: str) -> Generator[Boundary]:
         connection.transaction(force_rollback=True),
     ):
         yield Boundary(connection, owner)
+
+
+_BUNDLE_STAMPS = {
+    "created_at": "2026-01-01T00:00:00.000000Z",
+    "updated_at": "2026-01-01T00:00:00.000000Z",
+    "version": 1,
+}
+
+
+def _bundle_area(**fields: object) -> object:
+    return BundleDataArea.model_validate(
+        {"owner": "alice", "slug": "s", "name": "n", **_BUNDLE_STAMPS, **fields}
+    )
+
+
+def _bundle_account(**fields: object) -> object:
+    return BundleOutsideAccount.model_validate(
+        {
+            "owner": "alice",
+            "slug": "s",
+            "name": "n",
+            "provider": "p",
+            "kind": "bot",
+            "represents": None,
+            "area": "a",
+            **_BUNDLE_STAMPS,
+            **fields,
+        }
+    )
 
 
 def test_text_limits_and_non_blank_rules_agree_with_contracts(world: World) -> None:
@@ -2922,6 +3107,15 @@ def test_text_limits_and_non_blank_rules_agree_with_contracts(world: World) -> N
             lambda v: variant_def(description=v),
             _definition_extra(table),
         )
+    add("data_areas", "name", 256, True, lambda v: _bundle_area(name=v))
+    add(
+        "outside_accounts",
+        "name",
+        256,
+        True,
+        lambda v: _bundle_account(name=v),
+        _definition_extra("outside_accounts"),
+    )
     add("model_deployments", "provider", 256, True, lambda v: deployment(provider=v))
     add(
         "model_deployments",
@@ -2975,7 +3169,9 @@ def test_text_limits_and_non_blank_rules_agree_with_contracts(world: World) -> N
         "condition",
         4096,
         False,
-        lambda v: ContractEdge.model_validate({"from": "a", "to": "b", "condition": v}),
+        lambda v: ContractEdge.model_validate(
+            {"from": "a", "to": "b", "condition": condition_text(v)}
+        ),
     )
 
     with _boundary(world.env, world.owner) as b:
@@ -2999,6 +3195,11 @@ def _definition_extra(table: str) -> Callable[[Boundary], dict[str, object]]:
             "integrations": {"kind": "platform_mcp", "transport": GOOD_TRANSPORT},
             "instruction_profiles": {"category": "identity", "body": "b"},
             "variants": {"prompt_prefix": "p"},
+            "outside_accounts": {
+                "provider": PROVIDER,
+                "kind": "bot",
+                "area_id": b.area,
+            },
             "agents": {
                 "logical_model_id": b.model,
                 "default_tool_scope": {"tools": []},
@@ -3358,6 +3559,18 @@ SLUG_CASES: list[tuple[str, bool]] = [
 ]
 
 
+def _integration_with(**fields: object) -> object:
+    return IntegrationDefinition.model_validate(
+        {
+            "slug": "s",
+            "name": "n",
+            "kind": "platform_mcp",
+            "transport": GOOD_TRANSPORT,
+            **fields,
+        }
+    )
+
+
 def test_slugs_and_node_keys_agree_with_contracts_and_the_id_rule(
     world: World,
 ) -> None:
@@ -3378,6 +3591,28 @@ def test_slugs_and_node_keys_agree_with_contracts_and_the_id_rule(
                 contracts_slug,
                 expected,
             )
+            for table, column, contract in (
+                ("data_areas", "slug", _bundle_area),
+                ("outside_accounts", "slug", _bundle_account),
+                ("outside_accounts", "provider", _bundle_account),
+                ("integrations", "provider", _integration_with),
+            ):
+                row = _row_for(b, table, _definition_extra(table)(b))
+                row[column] = value
+                _agrees(
+                    f"{table}.{column} {value!r}",
+                    b.accepts(
+                        lambda table=table, row=row: _insert_row(
+                            b.connection, table, row
+                        )
+                    ),
+                    contracts_accepts(
+                        lambda contract=contract, column=column, value=value: contract(
+                            **{column: value}
+                        )
+                    ),
+                    expected,
+                )
             node_row: dict[str, object] = {
                 "id": make_id("wnode"),
                 "owner_id": b.owner,

@@ -32,6 +32,7 @@ from pydantic.config import JsonDict
 
 from contracts.conventions import PageQuery
 from contracts.definitions import Slug
+from contracts.text import is_visible
 from contracts.uids import ProjectId, UserId, UserIdentityId
 
 # Roles and permissions
@@ -273,19 +274,12 @@ def effective_permissions(
 _NO_CONTROL = r"^\s*[^\x00-\x1f\x7f-\x9f]+\s*$"
 
 
-# Characters that show nothing although `str.isprintable` accepts them: the
-# default-ignorable code points of Unicode, and U+2800 BRAILLE PATTERN BLANK.
-_BLANK = re.compile(
-    r"[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]"
-)
-
-
 def _require_visible(value: str) -> str:
     """Refuse characters that show nothing, which make two names look the same.
 
     Different letters that look alike still pass.
     """
-    if not value.isprintable() or _BLANK.search(value):
+    if not is_visible(value):
         raise ValueError("must not contain invisible characters")
     return value
 
@@ -364,10 +358,7 @@ def _require_readable(value: str) -> str:
             "must not contain a line separator or a character that changes the text "
             "direction"
         )
-    if not any(
-        char.isprintable() and not char.isspace() and not _BLANK.match(char)
-        for char in value
-    ):
+    if not any(is_visible(char) and not char.isspace() for char in value):
         raise ValueError("must contain a visible character")
     return value
 

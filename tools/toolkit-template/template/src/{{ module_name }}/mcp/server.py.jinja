@@ -5,7 +5,9 @@ integration with `transport.kind: stdio` (see `definitions/integrations/`) start
 it. On stdio, stdout carries only protocol messages: never `print()` here. Write
 diagnostics to stderr or use `logging`, which writes to stderr.
 
-Add tools with `@mcp.tool` and resources with `@mcp.resource(uri)`.
+Add tools with `@mcp.tool(version="1.0.0")` and resources with
+`@mcp.resource(uri)`. Every tool needs a version. After a change to a tool, raise its
+version and run `make snapshot-tools`; README.md says by how much.
 """
 
 from fastmcp import FastMCP
@@ -13,7 +15,7 @@ from fastmcp import FastMCP
 mcp = FastMCP({{ project_slug | tojson }})
 
 
-@mcp.tool
+@mcp.tool(version="1.0.0")
 def echo(text: str) -> str:
     """Return the text unchanged."""
     return text

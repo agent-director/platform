@@ -210,15 +210,20 @@ empty list and on the inventory exist only here.
 {{- $_ := include "image-policy.inventory" . -}}
 {{- end -}}
 
-{{/* The approved list as JSON: sorted, unique. Read it with fromJsonArray. */}}
-{{- define "image-policy.approvedImages" -}}
+{{/* The approved images without previousImages, as JSON. Read it with fromJsonArray. */}}
+{{- define "image-policy.currentImages" -}}
 {{- include "image-policy.validate" . -}}
 {{- $inventory := include "image-policy.inventory" . | fromJsonArray -}}
 {{- $emergency := list -}}
 {{- range .Values.emergencyImages -}}
 {{- $emergency = append $emergency .image -}}
 {{- end -}}
-{{- concat .Values.firstPartyImages .Values.additionalImages .Values.previousImages $emergency $inventory | sortAlpha | uniq | toJson -}}
+{{- concat .Values.firstPartyImages .Values.additionalImages $emergency $inventory | sortAlpha | uniq | toJson -}}
+{{- end -}}
+
+{{/* The approved list as JSON: sorted, unique. Read it with fromJsonArray. */}}
+{{- define "image-policy.approvedImages" -}}
+{{- concat (include "image-policy.currentImages" . | fromJsonArray) .Values.previousImages | sortAlpha | uniq | toJson -}}
 {{- end -}}
 
 {{/* What helm install prints after the release. */}}

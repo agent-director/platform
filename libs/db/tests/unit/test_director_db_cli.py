@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
-from _migration_support import DbEnv, connect, packaged_head
+from _migration_support import DbEnv, PgServer, connect, packaged_head
 
 from agent_director_db import cli, migrate, vikunja
 from agent_director_db.locks import MIGRATION_LOCK_KEY, LockTimeout
@@ -120,11 +120,31 @@ def test_heads_and_help_open_no_database_connection() -> None:
     assert "usage: director-db" in helped.stdout
     for argv in (
         *([c, "--help"] for c in ("upgrade", "current", "check", "heads", "revision")),
+        ["backup", "--help"],
+        ["backup", "dump", "--help"],
+        ["backup", "seal", "--help"],
         ["vikunja", "--help"],
         ["vikunja", "prepare", "--help"],
         ["vikunja", "provision", "--help"],
     ):
         assert _run(argv, {}).returncode == 0
+
+
+def test_settle_stderr_keeps_exit_code_when_fd_2_is_closed() -> None:
+    script = (
+        "import os, sys; "
+        "from agent_director_db import cli; "
+        "os.close(2); "
+        "sys.stderr.write('buffered'); "
+        "cli._settle_stderr()"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0
 
 
 def test_vikunja_help_lists_prepare_and_provision() -> None:
@@ -328,6 +348,9 @@ def test_heads_and_help_never_create_an_engine(
     for argv in (
         ["--help"],
         *([c, "--help"] for c in ("upgrade", "current", "check", "heads", "revision")),
+        ["backup", "--help"],
+        ["backup", "dump", "--help"],
+        ["backup", "seal", "--help"],
         ["vikunja", "--help"],
         ["vikunja", "prepare", "--help"],
         ["vikunja", "provision", "--help"],
@@ -466,4 +489,85 @@ def test_vikunja_provision_unreachable_database_exits_75(
     )
     assert result.returncode == 75
     assert "database not reachable" in result.stderr
+    assert SENTINEL not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["dump", "--work", "/w", "--installation", "home"],
+        ["dump", "--work", "/w", "--no-vikunja"],
+        [
+            *("dump", "--work", "/w", "--installation", "home", "--no-vikunja"),
+            *("--vikunja-credentials", "/c"),
+        ],
+        [
+            *("dump", "--work", "/w", "--installation", "home", "--no-vikunja"),
+            *("--lock-timeout", "0"),
+        ],
+        [
+            *("dump", "--work", "/w", "--installation", "home", "--no-vikunja"),
+            *("--dump-timeout", "0"),
+        ],
+        ["dump", "--installation", "home", "--no-vikunja"],
+        ["dump", "--work", "", "--installation", "home", "--no-vikunja"],
+        [
+            *("dump", "--work", "/w", "--installation", "home"),
+            *("--vikunja-credentials", ""),
+        ],
+        [
+            *("dump", "--work", "/w", "--installation", "home"),
+            *("--vikunja-credentials", "/c", "--vikunja-database", ""),
+        ],
+        ["seal", "--work", "/w"],
+        ["seal", "--out", "/o"],
+        ["seal", "--work", "", "--out", "/o"],
+        ["seal", "--work", "/w", "--out", ""],
+    ],
+)
+def test_backup_invalid_arguments_exit_2(args: list[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["backup", *args])
+    assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("option", ["--lock-timeout", "--dump-timeout"])
+@pytest.mark.parametrize("value", ["inf", "nan", "-1"])
+def test_backup_dump_always_has_a_time_limit(option: str, value: str) -> None:
+    args = ["dump", "--work", "/w", "--installation", "home", "--no-vikunja"]
+    args.append(f"{option}={value}")
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["backup", *args])
+    assert excinfo.value.code == 2
+
+
+def test_backup_dump_has_the_documented_defaults() -> None:
+    args = cli.build_parser().parse_args(
+        ["backup", "dump", "--work", "/w", "--installation", "home", "--no-vikunja"]
+    )
+    assert args.lock_timeout == 300
+    assert args.dump_timeout == 600
+    # The database that the platform chart creates for the task tracker.
+    assert args.vikunja_database == "vikunja"
+
+
+def test_backup_dump_with_an_unreachable_database_exits_75(
+    fresh_db: DbEnv, pg_server: PgServer, tmp_path: Path
+) -> None:
+    env = {
+        **_with_sentinel(fresh_db.owner),
+        "PATH": f"{pg_server.bin_dir}{os.pathsep}{os.defpath}",
+        "PGPORT": "1",
+        "PLATFORM_RELEASE": "1.2.3",
+    }
+    result = _run(
+        [
+            *("backup", "dump", "--work", str(tmp_path / "work")),
+            *("--installation", "home", "--no-vikunja"),
+        ],
+        env,
+    )
+    assert result.returncode == 75
+    assert "retry the backup dump" in result.stderr
     assert SENTINEL not in result.stdout + result.stderr

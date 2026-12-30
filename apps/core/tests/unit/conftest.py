@@ -1,9 +1,13 @@
+import logging
+import sys
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from orchestrator.failures import SDK_LOGGERS
 from temporal_access import CA_FILE, CERT_FILE, KEY_FILE
 from unified_api.main import app, get_admin_allowlist, get_cached_yaml
 
@@ -21,6 +25,19 @@ def _no_temporal_certificate(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the developer's own Temporal certificate out of the tests."""
     for name in (CA_FILE, CERT_FILE, KEY_FILE):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _restore_failure_output(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Undo what the worker's ``main`` changes for the whole process."""
+    factory = logging.getLogRecordFactory()
+    monkeypatch.setattr(logging, "raiseExceptions", logging.raiseExceptions)
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+    monkeypatch.setattr(sys, "unraisablehook", sys.unraisablehook)
+    yield
+    logging.setLogRecordFactory(factory)
+    for adapter in SDK_LOGGERS:
+        vars(adapter).pop("process", None)
 
 
 @pytest.fixture

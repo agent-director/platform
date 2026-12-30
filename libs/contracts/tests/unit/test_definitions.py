@@ -8,6 +8,7 @@ import json
 import math
 import re
 import time
+import traceback
 import tracemalloc
 from collections.abc import Callable
 from typing import Any, Literal, Self, cast
@@ -523,6 +524,34 @@ def test_exemption_does_not_cover_a_plain_mapping_named_inputs() -> None:
         Holder.model_validate({"inputs": {"api_key": "v"}})
 
 
+class _SchemaHolder(GuardedModel):
+    __free_key_fields__ = frozenset({"spec"})
+
+    spec: dict[str, Any]
+    other: dict[str, Any] | None = None
+
+
+class _SchemaHolders(GuardedModel):
+    holders: list[_SchemaHolder]
+    spec: dict[str, Any] | None = None
+
+
+def test_a_model_can_name_a_field_with_free_keys() -> None:
+    holder = {"spec": _inputs_with_token_property()}
+    assert _SchemaHolder.model_validate(holder)
+    assert _SchemaHolders.model_validate({"holders": [holder]})
+
+
+def test_free_keys_are_free_only_below_the_named_field() -> None:
+    free = _inputs_with_token_property()
+    with pytest.raises(ValidationError, match="secret-like key at other"):
+        _SchemaHolder.model_validate({"spec": {}, "other": free})
+    with pytest.raises(ValidationError, match="secret-like key at spec"):
+        _SchemaHolders.model_validate({"holders": [], "spec": free})
+    with pytest.raises(ValidationError, match="URL userinfo is not allowed"):
+        _SchemaHolder.model_validate({"spec": {"token": "https://u:p@h"}})
+
+
 def test_values_inside_contract_inputs_are_still_screened() -> None:
     userinfo = "https://u:p@h"
     with pytest.raises(ValidationError, match="URL userinfo is not allowed"):
@@ -587,6 +616,51 @@ def test_value_scan_rejects_secrets_in_command_and_inline_script(name: str) -> N
             SAMPLES["integrations"]()
             | {"transport": {"kind": "stdio", "command": ["srv", secret]}}
         )
+
+
+# The provider of an integration
+
+
+def _integration(**changes: Any) -> dict[str, Any]:
+    return SAMPLES["integrations"]() | {
+        "kind": "platform_mcp",
+        "transport": {"kind": "stdio", "command": ["server"]},
+        **changes,
+    }
+
+
+def test_an_integration_names_no_provider_unless_it_signs_in() -> None:
+    assert AuthoredIntegration.model_validate(_integration()).provider is None
+
+
+@pytest.mark.parametrize(
+    "transport",
+    [
+        {"kind": "stdio", "command": ["server"]},
+        {"kind": "http", "url": "https://mcp.example.com/"},
+    ],
+)
+def test_a_platform_integration_may_name_a_provider(transport: dict[str, Any]) -> None:
+    model = AuthoredIntegration.model_validate(
+        _integration(provider="slack", transport=transport)
+    )
+    assert model.provider == "slack"
+
+
+def test_a_sandbox_integration_cannot_name_a_provider() -> None:
+    with pytest.raises(
+        ValidationError, match="only a platform_mcp integration sets provider"
+    ):
+        AuthoredIntegration.model_validate(
+            _integration(kind="sandbox_mcp", provider="slack")
+        )
+    AuthoredIntegration.model_validate(_integration(kind="sandbox_mcp", provider=None))
+
+
+@pytest.mark.parametrize("provider", ["Slack", "", "a b", "acct-" + "a" * 24, 1])
+def test_a_provider_has_the_shape_of_a_slug(provider: object) -> None:
+    with pytest.raises(ValidationError, match="provider"):
+        AuthoredIntegration.model_validate(_integration(provider=provider))
 
 
 # Scan opt-out for an outer subclass
@@ -1541,9 +1615,16 @@ def test_string_caps_count_characters(kind: str, field: str, limit: int) -> None
         model.model_validate({**sample, field: _CHAR * (limit + 1)})
 
 
-def _with_condition(text: str) -> dict[str, Any]:
+def _edge_with_condition(text: str) -> dict[str, Any]:
     edge = {"from": "a", "to": "b", "condition": text}
     return {**SAMPLES["workflows"](), "edges": [edge]}
+
+
+def _with_long_condition(text: str) -> dict[str, Any]:
+    """A workflow whose condition is valid and as long as ``text``."""
+    frame = "output.a == ''"
+    assert len(text) >= len(frame)
+    return _edge_with_condition(f"{frame[:-1]}{text[len(frame) :]}'")
 
 
 def _with_required_input(text: str) -> dict[str, Any]:
@@ -1562,13 +1643,49 @@ TEXT_FIELDS: dict[str, tuple[type[BaseModel], Callable[[str], dict[str, Any]], i
     ),
     "workspace_mode": (AuthoredBlock, lambda text: _block(workspace_mode=text), 256),
     "required_inputs": (AuthoredBlock, _with_required_input, 256),
-    "condition": (AuthoredWorkflow, _with_condition, 4096),
+    "condition": (AuthoredWorkflow, _with_long_condition, 4096),
     "override_instructions": (
         AuthoredBlock,
         lambda text: _block(override_instructions=text),
         65536,
     ),
 }
+
+
+@pytest.mark.parametrize("text", ["", " ", "ok", "os.system('x')", "output.a = 1"])
+def test_a_condition_must_parse(text: str) -> None:
+    for model, data in (
+        (WorkflowEdge, {"from": "a", "to": "b", "condition": text}),
+        (AuthoredWorkflow, _edge_with_condition(text)),
+    ):
+        with pytest.raises(ValidationError, match="the condition fails at character"):
+            model.model_validate(data)
+
+
+def test_a_refused_condition_is_not_echoed() -> None:
+    with pytest.raises(ValidationError) as caught:
+        AuthoredWorkflow.model_validate(
+            _edge_with_condition("output.SENTINEL == 'SENTINEL' SENTINEL")
+        )
+    assert "SENTINEL" not in str(caught.value)
+
+
+def test_a_refused_condition_does_not_keep_the_parser_in_memory() -> None:
+    with pytest.raises(ValidationError) as caught:
+        AuthoredWorkflow.model_validate(_edge_with_condition("(" * 16 + "x"))
+    error = caught.value.errors()[0].get("ctx", {})["error"]
+    functions = [frame.name for frame in traceback.extract_tb(error.__traceback__)]
+    assert functions == ["_check_condition"]
+    assert error.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["output.verdict == 'approve'", "status == 'failed'", " output.ok\n", None],
+)
+def test_a_condition_is_kept_as_written(text: str | None) -> None:
+    edge = WorkflowEdge.model_validate({"from": "a", "to": "b", "condition": text})
+    assert edge.condition == text
 
 
 @pytest.mark.parametrize("field", sorted(TEXT_FIELDS))

@@ -13,6 +13,7 @@ from typing import Any, ClassVar
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    Computed,
     ForeignKeyConstraint,
     Text,
     UniqueConstraint,
@@ -34,10 +35,15 @@ from agent_director_db.base import (
 )
 from agent_director_db.enums import IntegrationAccess, enum_check
 from agent_director_db.models import (  # noqa: F401 - registers the tables
+    accounts,
     catalogue,
     policy,
 )
-from agent_director_db.models.catalogue import register_tool_name, tool_name_checks
+from agent_director_db.models.catalogue import (
+    owner_fk,
+    register_tool_name,
+    tool_name_checks,
+)
 from agent_director_db.models.config_schemas import (
     EmptyBindingConfig,
     IntegrationBindingConfig,
@@ -137,7 +143,10 @@ class ProjectIntegrationBinding(BindingMixin, Base):
     """An integration bound to a project, with its own settings and credential.
 
     A project may bind one integration several times, each time under another
-    ``name``. ``access`` is stored and not enforced here.
+    ``name``. ``access`` is stored and not enforced here. ``account_id`` is who the
+    tool acts as: a binding without an account has no credential, and one with an
+    account but no credential cannot be used. ``credential_set`` is generated, for a
+    reader that may not know which credential it is.
     """
 
     __tablename__ = "project_integration_bindings"
@@ -149,7 +158,11 @@ class ProjectIntegrationBinding(BindingMixin, Base):
         Text, nullable=False, server_default=text("'read'")
     )
 
+    account_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
     credential_id: Mapped[str | None] = mapped_column(IdText, nullable=True)
+    credential_set: Mapped[bool] = mapped_column(
+        Boolean, Computed("credential_id IS NOT NULL", persisted=True), nullable=False
+    )
     # The default is the canonical form of an empty ``IntegrationBindingConfig``,
     # so a row written without a config round-trips byte for byte.
     config: Mapped[dict[str, Any]] = mapped_column(
@@ -168,11 +181,8 @@ class ProjectIntegrationBinding(BindingMixin, Base):
             UniqueConstraint("project_id", "name"),
             *tool_name_checks(),
             enum_check(IntegrationAccess, "access", name="access_values"),
-            ForeignKeyConstraint(
-                ["owner_id", "credential_id"],
-                ["credentials.owner_id", "credentials.id"],
-                ondelete="RESTRICT",
-            ),
+            owner_fk("account_id", "outside_accounts"),
+            owner_fk("credential_id", "credentials"),
         )
 
 

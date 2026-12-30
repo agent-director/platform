@@ -1,6 +1,8 @@
 """Lifecycle failure paths use fake tools only; they never touch a real cluster."""
 
 import asyncio
+import base64
+import contextlib
 import json
 import os
 import re
@@ -30,6 +32,7 @@ from tests.integration.conftest import (
     lifecycle_values,
     parse_resources,
 )
+from tests.unit.test_chart_contracts import helm_template
 
 SUBSTRATE_USER_ANNOTATION = "agent-director.io/substrate-database-user"
 SUBSTRATE_DATABASE_ANNOTATION = "agent-director.io/substrate-database"
@@ -38,8 +41,12 @@ FAKE_MISE = r"""#!/bin/bash
 set -euo pipefail
 [[ "$1" == exec && "$2" == -- ]] || exit 90
 shift 2
-# One write per entry: bash splits a long line, and the other side of a pipe would land in the middle of it.
-/usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$*" >> "$FAKE_LOG"
+# One write per entry, so that the other side of a pipe never lands in the middle of it. bash splits a line with a line
+# break, and on macOS one of more than 1024 bytes, so those cost another process. The limit counts characters, and the
+# entries are ASCII.
+entry="$*"
+if [[ ${#entry} -lt 800 && "$entry" != *$'\n'* ]]; then printf '%s\n' "$entry" >> "$FAKE_LOG"
+else /usr/bin/perl -e 'syswrite STDOUT, "@ARGV\n"' -- "$entry" >> "$FAKE_LOG"; fi
 command=$1
 shift
 if [[ "$command" == jq ]]; then exec "$FAKE_JQ" "$@"; fi
@@ -87,7 +94,7 @@ case "$command" in
         esac
         ;;
       *' get events '*)
-        printf '%s\n' 'platform-unit FailedCreate replicaset/unit image not approved'
+        printf '%s\n' 'platform-unit FailedCreate replicaset/unit exceeded quota'
         exit "${FAKE_EVENTS_STATUS:-0}"
         ;;
       *' get configmap '*)
@@ -184,7 +191,7 @@ case "$command" in
         fi
         if [[ -n "${FAKE_PLATFORM_PID_FILE:-}" && " $* " == *' charts/platform '* ]]; then
           printf '%s' "$$" > "$FAKE_PLATFORM_PID_FILE"
-          exec sleep 30
+          exec sleep 900
         fi
         if [[ " $* " == *' charts/platform '* && "${FAIL_STAGE:-}" == platform ]]; then exit 48; fi
         if [[ " $* " == *' charts/agent-substrate '* && "${FAIL_STAGE:-}" == substrate ]]; then exit 52; fi
@@ -236,13 +243,25 @@ case "$command" in
         ;;
       *' pytest '*)
         if [[ -n "${FAKE_ORPHAN_PID_FILE:-}" ]]; then
-          sleep 30 &
+          if [[ "${FAKE_ORPHAN_IGNORE_TERM:-}" == 1 ]]; then
+            trap '' TERM
+          fi
+          sleep 900 &
           printf '%s' "$!" > "$FAKE_ORPHAN_PID_FILE"
           exit "${FAKE_ORPHAN_STATUS:-0}"
         fi
         if [[ -n "${FAKE_TEST_PID_FILE:-}" ]]; then
-          printf '%s' "$$" > "$FAKE_TEST_PID_FILE"
-          exec sleep 30
+          if [[ "${FAKE_TEST_IGNORE_TERM:-}" == 1 ]]; then
+            trap '' TERM
+          fi
+          if [[ -n "${FAKE_TEST_GRANDCHILD_PID_FILE:-}" ]]; then
+            sleep 900 &
+            printf '%s' "$!" > "${FAKE_TEST_GRANDCHILD_PID_FILE}.tmp"
+            mv "${FAKE_TEST_GRANDCHILD_PID_FILE}.tmp" "$FAKE_TEST_GRANDCHILD_PID_FILE"
+          fi
+          printf '%s' "$$" > "${FAKE_TEST_PID_FILE}.tmp"
+          mv "${FAKE_TEST_PID_FILE}.tmp" "$FAKE_TEST_PID_FILE"
+          exec sleep 900
         fi
         [[ "${FAIL_STAGE:-}" != pytest ]] || exit 50
         ;;
@@ -274,6 +293,21 @@ sys.path.insert(0, str(Path(os.environ["FAKE_ROOT"]) / "tools/scripts"))
 import image_policy  # noqa: E402
 
 LIVE = Path(os.environ["FAKE_ROOT"]) / "live-policy.yaml"
+# One ReplicaSet whose pod the policy refused.
+DENIAL = image_policy.refusal_text("image-policy-approved-images", "0123456789ab", "refused.unit/x:1")
+REFUSED = {
+    "events": {"items": [{"message": DENIAL, "involvedObject": {"uid": "1"}}]},
+    image_policy.POD_OWNERS: {
+        "items": [
+            {
+                "kind": "ReplicaSet",
+                "metadata": {"name": "refused-unit", "namespace": "platform-unit", "uid": "1"},
+                "spec": {"replicas": 1},
+                "status": {},
+            }
+        ]
+    },
+}
 
 
 def stage_fails(stage: str) -> bool:
@@ -282,7 +316,11 @@ def stage_fails(stage: str) -> bool:
 
 def live_objects(argv, *, stdin, timeout):
     kind = argv[argv.index("get") + 1]
-    if kind.startswith("pods,"):
+    if kind == "events" and os.environ.get("FAKE_EVENTS_STATUS", "0") != "0":
+        return subprocess.CompletedProcess(argv, 1, "", "the fake events cannot be read")
+    if kind in REFUSED:
+        return subprocess.CompletedProcess(argv, 0, json.dumps(REFUSED[kind]), "")
+    if kind.startswith("pods"):
         return subprocess.CompletedProcess(argv, 0, '{"items": []}', "")
     documents = yaml.safe_load_all(LIVE.read_text()) if LIVE.exists() else ()
     found = [item for item in documents if item["kind"].lower() == kind]
@@ -320,7 +358,7 @@ def wait_active(argv: list[str]) -> int:
     if pid_file := os.environ.get("FAKE_IMAGE_POLICY_PID_FILE"):
         if not args.all:
             Path(pid_file).write_text(str(os.getpid()))
-            time.sleep(30)
+            time.sleep(900)
     if stage_fails("image-policy-all" if args.all else "image-policy"):
         print("image-policy: the fake policy is not active", file=sys.stderr)
         return 49
@@ -390,6 +428,13 @@ class ScriptHarness:
         jq = shutil.which("jq")
         helm = shutil.which("helm")
         assert jq is not None and helm is not None
+        # Scaled for a busy machine, not replaced, so that an unusable default still fails.
+        sql_probe_timeout = re.search(
+            r"^SQL_PROBE_TIMEOUT=\$\{SQL_PROBE_TIMEOUT:-(.+)\}$",
+            (scripts / "deploy.sh").read_text(),
+            re.MULTILINE,
+        )
+        assert sql_probe_timeout is not None
         self.env = {
             **os.environ,
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
@@ -409,6 +454,7 @@ class ScriptHarness:
             "PROFILE": "full",
             "READINESS_ATTEMPTS": "1",
             "READINESS_INTERVAL": "0",
+            "SQL_PROBE_TIMEOUT": str(10 * int(sql_probe_timeout[1])),
             "BUILD_IMAGES": "false",
             "FAKE_CLUSTERS": "owned-unit",
             "KUBECONFIG": str(directory / "global-kubeconfig"),
@@ -436,6 +482,11 @@ class ScriptHarness:
             "FAKE_MOCK_NAMESPACE",
             "FAKE_DIAGNOSE_STATUS",
             "FAKE_TEST_PID_FILE",
+            "FAKE_TEST_GRANDCHILD_PID_FILE",
+            "FAKE_TEST_IGNORE_TERM",
+            "FAKE_ORPHAN_PID_FILE",
+            "FAKE_ORPHAN_STATUS",
+            "FAKE_ORPHAN_IGNORE_TERM",
             "FAKE_SUBSTRATE_VALUES_CAPTURE",
             "FAKE_PLATFORM_PID_FILE",
             "FAKE_RUSTFS_TLS",
@@ -650,9 +701,14 @@ class ScriptHarness:
             env=self.env,
             capture_output=True,
             text=True,
-            # Only stops a hang; a loaded host needs far longer than an idle one.
-            timeout=110,
             check=False,
+        )
+
+    def stub_deploy(self) -> None:
+        """Replace deploy.sh, for tests of what test-integration.sh does around it."""
+        (self.root / "tools/scripts/deploy.sh").write_text(
+            '#!/bin/bash\nprintf "deploy.sh %s\\n" "$*" >> "$FAKE_LOG"\n',
+            encoding="utf-8",
         )
 
     def own_cluster(self) -> None:
@@ -984,8 +1040,12 @@ def deploy_leftovers(harness: ScriptHarness) -> list[str]:
     )
 
 
-def event_reads(harness: ScriptHarness) -> list[str]:
-    return [command for command in harness.commands if " get events " in command]
+def status_reads(harness: ScriptHarness) -> list[str]:
+    return [
+        command
+        for command in harness.commands
+        if " tools/scripts/image_policy.py status " in command
+    ]
 
 
 def substrate_upgrades(harness: ScriptHarness) -> list[str]:
@@ -1365,8 +1425,46 @@ DEFAULT_SIGINT = (
 )
 
 
+def started_child(process: subprocess.Popen[Any], pid_file: Path) -> int:
+    """Wait until a fake tool of the script has written its process ID, and return it."""
+    while not (pid_file.exists() and (text := pid_file.read_text())):
+        assert process.poll() is None, "the script ended before its child started"
+        time.sleep(0.05)
+    return int(text)
+
+
+def interrupt_deploy(
+    harness: ScriptHarness,
+    pid_file: Path,
+    signum: signal.Signals,
+    *,
+    child_signum: signal.Signals,
+) -> str:
+    """Signal a deploy and the child that wrote ``pid_file``, and return the standard error."""
+    errors = harness.root / "stderr"
+    deploy = ["/bin/bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"]
+    with errors.open("w") as stderr:
+        process = subprocess.Popen(
+            [sys.executable, "-c", DEFAULT_SIGINT, *deploy],
+            cwd=harness.root,
+            env=harness.env,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
+        )
+    try:
+        child_pid = started_child(process, pid_file)
+        process.send_signal(signum)
+        os.kill(child_pid, child_signum)
+        assert process.wait() == 128 + signum
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    return errors.read_text()
+
+
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
-def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_events(
+def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_status(
     harness: ScriptHarness, signum: signal.Signals
 ) -> None:
     seed_live_policy(harness, "1.0.0")
@@ -1374,30 +1472,11 @@ def test_interrupted_platform_upgrade_skips_the_catch_up_and_the_events(
     pid_file = harness.root / "platform-helm.pid"
     harness.env["FAKE_PLATFORM_PID_FILE"] = str(pid_file)
     harness.env["FAKE_RUSTFS_TLS"] = "true"
-    deploy = ["/bin/bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"]
-    process = subprocess.Popen(
-        [sys.executable, "-c", DEFAULT_SIGINT, *deploy],
-        cwd=harness.root,
-        env=harness.env,
-        stdout=subprocess.DEVNULL,
-        stderr=(harness.root / "stderr").open("w"),
-    )
-    try:
-        deadline = time.monotonic() + 60
-        while not pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert pid_file.exists()
-        # A terminal signals both. bash runs its trap once the foreground helm call ends, and its
-        # INT trap only if that call ended by SIGINT too.
-        process.send_signal(signum)
-        os.kill(int(pid_file.read_text()), signum)
-        assert process.wait(timeout=60) == 128 + signum
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
-    assert event_reads(harness) == []
-    assert KEEPS_EARLIER in (harness.root / "stderr").read_text()
+    # A terminal signals both. bash runs its trap once the foreground helm call ends, and its
+    # INT trap only if that call ended by SIGINT too.
+    errors = interrupt_deploy(harness, pid_file, signum, child_signum=signum)
+    assert status_reads(harness) == []
+    assert KEEPS_EARLIER in errors
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
 
@@ -1434,54 +1513,283 @@ def test_cluster_context_mismatch_fails_before_any_tool(harness: ScriptHarness) 
 def test_integration_preserves_cluster_after_pytest_failure(
     harness: ScriptHarness,
 ) -> None:
+    harness.stub_deploy()
     harness.env["FAIL_STAGE"] = "pytest"
     result = harness.run("test-integration.sh", "owned-unit")
-    assert result.returncode != 0
+    # The status of the fake pytest; a later step would fail with another one.
+    assert result.returncode == 50
     assert any(
         "pytest tests/integration/ -n 0" in command for command in harness.commands
     )
     assert not any("delete cluster" in command for command in harness.commands)
 
 
-def test_integration_signal_terminates_only_its_owned_child(
+def integration_run_owned_leftovers(harness: ScriptHarness) -> list[Path]:
+    return list((harness.root / ".cache/integration").glob("run-owned.*"))
+
+
+def write_fake_perl(harness: ScriptHarness, body: str) -> None:
+    fake_perl = harness.root / "bin" / "perl"
+    fake_perl.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+    fake_perl.chmod(0o755)
+
+
+def interrupt_integration(
     harness: ScriptHarness,
+    pid_file: Path,
+    sig: signal.Signals,
+    expected_code: int,
+    *,
+    extra_pid_files: tuple[Path, ...] = (),
 ) -> None:
-    pid_file = harness.root / "test-child.pid"
-    harness.env["FAKE_TEST_PID_FILE"] = str(pid_file)
-    # It must outlive the deploy before the suite, which a loaded host makes slow.
-    unrelated = subprocess.Popen(["sleep", "120"])
-    process = subprocess.Popen(
-        [
-            "/bin/bash",
-            str(harness.root / "tools/scripts" / "test-integration.sh"),
-            "owned-unit",
-        ],
-        cwd=harness.root,
-        env=harness.env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    errors = harness.root / "stderr"
+    # Like the child, it runs longer than pytest lets the test run, so only a signal ends it.
+    unrelated = subprocess.Popen(["sleep", "900"])
+    child_pid = None
+    extra_pids: list[int] = []
+    with errors.open("w") as stderr:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                DEFAULT_SIGINT,
+                "/bin/bash",
+                str(harness.root / "tools/scripts" / "test-integration.sh"),
+                "owned-unit",
+            ],
+            cwd=harness.root,
+            env=harness.env,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
+        )
     try:
-        deadline = time.monotonic() + 60
-        while not pid_file.exists() and time.monotonic() < deadline:
-            if process.poll() is not None:
-                pytest.fail(
-                    "Integration launcher exited before signal-test child started"
-                )
-            time.sleep(0.05)
-        assert pid_file.exists()
-        child_pid = int(pid_file.read_text())
-        process.send_signal(signal.SIGTERM)
-        assert process.wait(timeout=10) == 143
+        child_pid = started_child(process, pid_file)
+        for extra_file in extra_pid_files:
+            extra_pids.append(started_child(process, extra_file))
+        process.send_signal(sig)
+        assert process.wait() == expected_code, errors.read_text(encoding="utf-8")
         with pytest.raises(ProcessLookupError):
             os.kill(child_pid, 0)
+        # The system can give the ID to another process now.
+        child_pid = None
+        for extra_pid in extra_pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(extra_pid, 0)
+        extra_pids.clear()
         assert unrelated.poll() is None
+        assert not integration_run_owned_leftovers(harness)
     finally:
         if process.poll() is None:
             process.kill()
-            process.wait(timeout=5)
-        unrelated.terminate()
-        unrelated.wait(timeout=5)
+            process.wait()
+        if child_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
+        for extra_pid in extra_pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(extra_pid, signal.SIGKILL)
+        unrelated.kill()
+        unrelated.wait()
+
+
+@pytest.mark.parametrize(
+    ("sig", "expected_code"),
+    [(signal.SIGTERM, 143), (signal.SIGINT, 130)],
+)
+def test_integration_signal_terminates_only_its_owned_child(
+    harness: ScriptHarness,
+    sig: signal.Signals,
+    expected_code: int,
+) -> None:
+    harness.stub_deploy()
+    pid_file = harness.root / "test-child.pid"
+    grandchild_pid_file = harness.root / "test-grandchild.pid"
+    harness.env["FAKE_TEST_PID_FILE"] = str(pid_file)
+    harness.env["FAKE_TEST_GRANDCHILD_PID_FILE"] = str(grandchild_pid_file)
+    interrupt_integration(
+        harness,
+        pid_file,
+        sig,
+        expected_code,
+        extra_pid_files=(grandchild_pid_file,),
+    )
+
+
+def test_integration_signal_escalates_to_sigkill_when_child_ignores_sigterm(
+    harness: ScriptHarness,
+) -> None:
+    harness.stub_deploy()
+    pid_file = harness.root / "stubborn-child.pid"
+    grandchild_pid_file = harness.root / "stubborn-grandchild.pid"
+    harness.env["FAKE_TEST_PID_FILE"] = str(pid_file)
+    harness.env["FAKE_TEST_GRANDCHILD_PID_FILE"] = str(grandchild_pid_file)
+    harness.env["FAKE_TEST_IGNORE_TERM"] = "1"
+    interrupt_integration(
+        harness,
+        pid_file,
+        signal.SIGTERM,
+        143,
+        extra_pid_files=(grandchild_pid_file,),
+    )
+
+
+def test_integration_signal_teardown_succeeds_when_ps_fails(
+    harness: ScriptHarness,
+) -> None:
+    harness.stub_deploy()
+    fake_ps = harness.root / "bin" / "ps"
+    fake_ps.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_ps.chmod(0o755)
+    pid_file = harness.root / "ps-fail-child.pid"
+    grandchild_pid_file = harness.root / "ps-fail-grandchild.pid"
+    harness.env["FAKE_TEST_PID_FILE"] = str(pid_file)
+    harness.env["FAKE_TEST_GRANDCHILD_PID_FILE"] = str(grandchild_pid_file)
+    interrupt_integration(
+        harness,
+        pid_file,
+        signal.SIGTERM,
+        143,
+        extra_pid_files=(grandchild_pid_file,),
+    )
+
+
+def test_integration_run_owned_does_not_rely_on_racy_ps_probe(
+    harness: ScriptHarness,
+) -> None:
+    """Simulates ps observing a child before setpgid completes (parent PGID returned)."""
+    harness.stub_deploy()
+    fake_ps = harness.root / "bin" / "ps"
+    fake_ps.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' '{os.getpgrp()}'\n", encoding="utf-8"
+    )
+    fake_ps.chmod(0o755)
+    harness.env["FAIL_STAGE"] = "pytest"
+    result = harness.run("test-integration.sh", "owned-unit")
+    assert result.returncode == 50, result.stderr
+    assert "Operational child was not isolated" not in result.stderr
+    assert not integration_run_owned_leftovers(harness)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["no-handshake", "wrong-pgid", "self-isolated-wrong-pgid"],
+)
+def test_integration_run_owned_refuses_to_signal_unisolated_group(
+    harness: ScriptHarness,
+    mode: str,
+) -> None:
+    child_pid_file = harness.root / "unisolated-child.pid"
+    grandchild_pid_file = harness.root / "unisolated-grandchild.pid"
+    tracked_files: list[Path] = []
+    if mode == "no-handshake":
+        perl_body = "exit 1\n"
+    elif mode == "wrong-pgid":
+        tracked_files = [child_pid_file]
+        perl_body = (
+            f"printf '%s' \"$$\" > '{child_pid_file}.tmp'\n"
+            f"mv '{child_pid_file}.tmp' '{child_pid_file}'\n"
+            f"printf '%s\\n' '{os.getpgrp()}' >&9\n"
+            "exec sleep 900\n"
+        )
+    else:
+        tracked_files = [child_pid_file, grandchild_pid_file]
+        perl_body = (
+            "exec /usr/bin/perl -e '\n"
+            "  setpgrp(0, 0) or die;\n"
+            "  my $gc = fork();\n"
+            '  if (defined $gc && $gc == 0) { exec "sleep", "900"; exit 1; }\n'
+            f'  open(my $g, ">", "{grandchild_pid_file}.tmp") or die;\n'
+            "  print $g $gc; close $g;\n"
+            f'  rename("{grandchild_pid_file}.tmp", "{grandchild_pid_file}") or die;\n'
+            f'  open(my $c, ">", "{child_pid_file}.tmp") or die;\n'
+            "  print $c $$; close $c;\n"
+            f'  rename("{child_pid_file}.tmp", "{child_pid_file}") or die;\n'
+            '  open(my $r, ">&=", 9) or die;\n'
+            '  print $r "0\\n"; close $r;\n'
+            '  exec "sleep", "900";\n'
+            "'\n"
+        )
+    write_fake_perl(harness, perl_body)
+    unrelated = subprocess.Popen(["sleep", "900"])
+    verified_dead: set[Path] = set()
+    try:
+        result = harness.run("test-integration.sh", "owned-unit")
+        assert result.returncode == 1
+        assert "Operational child was not isolated in its own group." in result.stderr
+        for pid_path in tracked_files:
+            assert pid_path.exists()
+            pid = int(pid_path.read_text())
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+            verified_dead.add(pid_path)
+        assert unrelated.poll() is None
+        assert not integration_run_owned_leftovers(harness)
+    finally:
+        for pid_path in tracked_files:
+            if pid_path not in verified_dead and pid_path.exists():
+                with contextlib.suppress(ProcessLookupError, ValueError):
+                    os.kill(int(pid_path.read_text()), signal.SIGKILL)
+        unrelated.kill()
+        unrelated.wait()
+
+
+def test_integration_run_owned_stops_unisolated_child_on_pre_handshake_signal(
+    harness: ScriptHarness,
+) -> None:
+    child_pid_file = harness.root / "pre-handshake-child.pid"
+    write_fake_perl(
+        harness,
+        f"printf '%s' \"$$\" > '{child_pid_file}.tmp'\n"
+        f"mv '{child_pid_file}.tmp' '{child_pid_file}'\n"
+        "exec sleep 900\n",
+    )
+    interrupt_integration(harness, child_pid_file, signal.SIGTERM, 143)
+
+
+@pytest.mark.parametrize("ignore_term", [False, True])
+def test_integration_cleans_up_grandchild_when_child_exits_immediately(
+    harness: ScriptHarness,
+    ignore_term: bool,
+) -> None:
+    harness.stub_deploy()
+    orphan_pid_file = harness.root / "orphan.pid"
+    harness.env["FAKE_ORPHAN_PID_FILE"] = str(orphan_pid_file)
+    harness.env["FAKE_ORPHAN_STATUS"] = "50"
+    if ignore_term:
+        harness.env["FAKE_ORPHAN_IGNORE_TERM"] = "1"
+    orphan_verified_dead = False
+    try:
+        result = harness.run("test-integration.sh", "owned-unit")
+        assert result.returncode == 50, result.stderr
+        assert orphan_pid_file.exists()
+        orphan_pid = int(orphan_pid_file.read_text())
+        with pytest.raises(ProcessLookupError):
+            os.kill(orphan_pid, 0)
+        orphan_verified_dead = True
+        assert not integration_run_owned_leftovers(harness)
+    finally:
+        if not orphan_verified_dead and orphan_pid_file.exists():
+            with contextlib.suppress(ProcessLookupError, ValueError):
+                os.kill(int(orphan_pid_file.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_code"),
+    [("missing", 127), ("not-executable", 126)],
+)
+def test_integration_run_owned_propagates_exec_failure_exit_codes(
+    harness: ScriptHarness,
+    mode: str,
+    expected_code: int,
+) -> None:
+    deploy = harness.root / "tools/scripts/deploy.sh"
+    if mode == "missing":
+        deploy.unlink()
+    else:
+        deploy.chmod(0o644)
+    result = harness.run("test-integration.sh", "owned-unit")
+    assert result.returncode == expected_code, result.stderr
+    assert not integration_run_owned_leftovers(harness)
 
 
 class FakeForwardProcess:
@@ -2276,9 +2584,21 @@ def test_make_pytest_integration_uses_the_base_directory_of_the_script() -> None
     ) in makefile
 
 
-def test_make_mock_tailnet_down_checks_the_cluster_and_uses_its_kubeconfig() -> None:
+@pytest.mark.parametrize(
+    ("target", "command"),
+    [
+        ("mock-tailnet-down", f"{MOCK_COMMAND} down --context"),
+        (
+            "image-policy-status",
+            "uv run --locked python tools/scripts/image_policy.py status --kind --context",
+        ),
+    ],
+)
+def test_a_make_target_checks_the_cluster_and_uses_its_kubeconfig(
+    target: str, command: str
+) -> None:
     result = subprocess.run(
-        ["make", "--dry-run", "mock-tailnet-down", "CLUSTER_NAME=owned-unit"],
+        ["make", "--dry-run", target, "CLUSTER_NAME=owned-unit"],
         cwd=REPO_ROOT,
         env={
             key: value
@@ -2291,11 +2611,34 @@ def test_make_mock_tailnet_down_checks_the_cluster_and_uses_its_kubeconfig() -> 
     )
     assert result.stdout.splitlines() == [
         "./tools/scripts/deploy.sh check-cluster",
-        f'mise exec -- {MOCK_COMMAND} down --context "kind-owned-unit"',
+        f'mise exec -- {command} "kind-owned-unit"',
     ]
     makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
     assert re.search(r"(?m)^export .*\bMOCK_TAILNET\b", makefile)
     assert re.search(r"(?m)^export .*\bKUBECONFIG\b", makefile)
+
+
+def test_make_image_policy_status_accepts_kind_switches_only_on_a_kind_cluster() -> (
+    None
+):
+    result = subprocess.run(
+        ["make", "--dry-run", "image-policy-status", "CLUSTER_NAME="],
+        cwd=REPO_ROOT,
+        env={
+            **{
+                key: value
+                for key, value in os.environ.items()
+                if key not in {"MAKEFLAGS", "MFLAGS", "MAKELEVEL"}
+            },
+            "KUBE_CONTEXT": "other",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "image_policy.py status" in result.stdout
+    assert '--context "other"' in result.stdout
+    assert "--kind" not in result.stdout
 
 
 @pytest.mark.parametrize("port", [None, 51159])
@@ -2892,12 +3235,28 @@ def seed_live_policy(harness: ScriptHarness, version: str, *previous: str) -> No
     (harness.root / "live-policy.yaml").write_text(rendered.stdout)
 
 
+def test_a_first_install_approves_the_same_images_from_start_to_end(
+    deployed: Deployed,
+) -> None:
+    # There is no earlier list to keep.
+    assert installed_list(deployed.harness, "upgrade") == installed_list(
+        deployed.harness, "final"
+    )
+
+
+def test_the_seeded_policy_is_the_one_that_a_finished_deploy_leaves(
+    harness: ScriptHarness, deployed: Deployed
+) -> None:
+    """The upgrade tests start from this seed instead of running a first deploy."""
+    seed_live_policy(harness, "local")
+    seeded = (harness.root / "live-policy.yaml").read_text()
+    assert seeded == (deployed.harness.root / "live-policy.yaml").read_text()
+
+
 def test_an_upgrade_approves_both_versions_until_it_is_finished(
     harness: ScriptHarness,
 ) -> None:
-    assert deploy_version(harness, "1.0.0").returncode == 0
-    # A first install has no earlier list.
-    assert installed_list(harness, "upgrade") == installed_list(harness, "final")
+    seed_live_policy(harness, "1.0.0")
     result = deploy_version(harness, "2.0.0")
     assert result.returncode == 0, result.stderr
     assert {OLD_IMAGE, NEW_IMAGE} <= installed_list(harness, "upgrade")
@@ -3078,7 +3437,10 @@ def test_a_failed_first_wait_stops_before_any_workload_command(
     assert "the fake policy is not active" in result.stderr
     assert "image policy is not active" in result.stderr
     assert started_workloads(harness) == []
-    assert harness.commands[-1].startswith(POLICY_WAIT)
+    # Only the reads that explain the failure come after the wait.
+    after = harness.commands[harness.commands.index(" ".join(waits(harness)[0])) + 1 :]
+    assert after[0] == status_reads(harness)[0]
+    assert [line for line in after[1:] if " get events " not in line] == []
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
     assert "Deployed" not in result.stdout
@@ -3090,7 +3452,7 @@ def test_a_failed_first_wait_stops_before_any_workload_command(
     ("stage", "status"),
     [("controller", 1), ("platform", 48), ("substrate", 52), ("image-policy-all", 1)],
 )
-def test_a_deploy_that_fails_after_the_first_wait_prints_the_refused_pods(
+def test_a_deploy_that_fails_after_the_first_wait_prints_the_status_of_the_policy(
     harness: ScriptHarness, stage: str, status: int, events_status: str
 ) -> None:
     harness.env.update(
@@ -3102,17 +3464,22 @@ def test_a_deploy_that_fails_after_the_first_wait_prints_the_refused_pods(
     )
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode == status
-    (read,) = event_reads(harness)
+    (read,) = status_reads(harness)
     assert read == (
-        "kubectl --context kind-owned-unit --request-timeout=15s get events"
-        " --all-namespaces --field-selector reason=FailedCreate"
+        "uv run --locked python tools/scripts/image_policy.py status --context kind-owned-unit"
+        f" --kubeconfig {harness.root}/.cache/clusters/owned-unit/kubeconfig"
+        " --release image-policy --kind"
     )
-    explanation, event = (
-        line for line in result.stderr.splitlines() if "FailedCreate" in line
-    )
-    assert "FailedCreate events of all namespaces" in explanation
-    assert event.endswith("image not approved")
-    assert "FailedCreate" not in result.stdout
+    explanation = result.stderr.index("The status of the image policy follows")
+    assert explanation < result.stderr.index("approved-images: enforcing [Audit, Deny]")
+    refused = "ReplicaSet refused-unit in namespace platform-unit lacks 1 pods"
+    unread = "refused pods were not looked up"
+    assert (refused in result.stderr) == (events_status == "0")
+    assert (unread in result.stderr) == (events_status == "1")
+    assert "enforcing [" not in result.stdout
+    # The status is about the policy alone, so the events of other refusals come after it.
+    events = result.stderr.index("replicaset/unit exceeded quota")
+    assert result.stderr.index("covered namespaces: ") < events
     if stage == "platform":
         # The catch-up comes after it.
         (catch_up,) = substrate_upgrades(harness)
@@ -3120,8 +3487,8 @@ def test_a_deploy_that_fails_after_the_first_wait_prints_the_refused_pods(
     assert deploy_leftovers(harness) == []
 
 
-def test_a_successful_deploy_reads_no_events(deployed: Deployed) -> None:
-    assert event_reads(deployed.harness) == []
+def test_a_successful_deploy_reads_no_status(deployed: Deployed) -> None:
+    assert status_reads(deployed.harness) == []
 
 
 def test_a_failed_policy_upgrade_stops_before_the_wait_and_any_workload(
@@ -3134,7 +3501,8 @@ def test_a_failed_policy_upgrade_stops_before_the_wait_and_any_workload(
     assert result.returncode == 56
     assert started_workloads(harness) == []
     assert not policy_lines(harness, POLICY_WAIT)
-    assert event_reads(harness) == []
+    # The status names a manual change, which is what makes such an upgrade fail.
+    assert len(status_reads(harness)) == 1
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
 
@@ -3214,25 +3582,8 @@ def test_an_interrupted_first_wait_installs_nothing_else_and_removes_the_files(
     pid_file = harness.root / "wait.pid"
     harness.env["FAKE_IMAGE_POLICY_PID_FILE"] = str(pid_file)
     harness.env["FAKE_RUSTFS_TLS"] = "true"
-    process = subprocess.Popen(
-        ["/bin/bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"],
-        cwd=harness.root,
-        env=harness.env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        deadline = time.monotonic() + 30
-        while not pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert pid_file.exists()
-        process.send_signal(signal.SIGTERM)
-        os.kill(int(pid_file.read_text()), signal.SIGKILL)
-        assert process.wait(timeout=10) == 128 + signal.SIGTERM
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
+    interrupt_deploy(harness, pid_file, signal.SIGTERM, child_signum=signal.SIGKILL)
+    assert status_reads(harness) == []
     assert started_workloads(harness) == []
     assert substrate_upgrades(harness) == []
     assert deploy_leftovers(harness) == []
@@ -3347,3 +3698,517 @@ def test_help_names_the_policy_variables(harness: ScriptHarness) -> None:
     assert "IMAGE_POLICY_VALUES" in result.stdout
     assert "IMAGE_POLICY_ALLOW_TAGS" in result.stdout
     assert harness.commands == []
+
+
+# --- Is the live rule for Temporal's tokens the installed one? ----------------------------
+
+SAME, DIFFERENT, CANNOT_READ = 0, 10, 11
+NO_DEPLOYED_REVISION = (
+    "cannot read: no deployed revision in the history of release unit-release; "
+    "after a failed rollback, deploy again first\n"
+)
+TOKEN_POLICY = "ValidatingAdmissionPolicy"
+TOKEN_BINDING = "ValidatingAdmissionPolicyBinding"
+# A cluster and its Helm release as one JSON file. Like the API server, `create --dry-run=server` fills in defaults and
+# refuses a name that exists; like kubectl, every `create` fails for a kind that the cluster does not have.
+FAKE_RULE_TOOLS = r"""
+import json
+import os
+import subprocess
+import sys
+
+import yaml
+
+assert sys.argv[1:3] == ["exec", "--"]
+tool, *arguments = sys.argv[3:]
+if tool == "jq":
+    sys.exit(subprocess.run([tool, *arguments]).returncode)
+with open(os.environ["FAKE_CLUSTER"]) as file:
+    cluster = json.load(file)
+with open(os.environ["FAKE_LOG"], "a") as file:
+    file.write(json.dumps([tool, *arguments]) + "\n")
+command = " ".join([tool, *arguments])
+if any(text in command for text in cluster["fails"]):
+    sys.exit("Unable to connect to the server: dial tcp 10.0.0.1:6443: i/o timeout")
+
+
+def option(name):
+    return arguments[arguments.index(name) + 1]
+
+
+KINDS = ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")
+if tool == "helm":
+    assert option("--kube-context") == "unit-context"
+    assert not [name for name in os.environ if name.startswith("HELM_KUBE")]
+    assert option("--namespace") == "unit-namespace"
+    assert "unit-release" in arguments
+    if arguments[0] == "history":
+        history = [
+            {"revision": index, "status": item["status"]}
+            for index, item in enumerate(cluster["revisions"], start=1)
+        ]
+        print(json.dumps(history))
+    else:
+        assert arguments[:2] == ["get", "manifest"]
+        print(cluster["revisions"][int(option("--revision")) - 1]["manifest"])
+    sys.exit()
+assert tool == "kubectl" and option("--context") == "unit-context"
+if "get" in arguments:
+    assert "--ignore-not-found" in arguments
+    kind = next(kind for kind in KINDS if kind.lower() == option("get"))
+    found = cluster["live"].get(kind)
+    if found is not None and found["metadata"]["name"] == arguments[arguments.index("get") + 2]:
+        print(json.dumps(found))
+    sys.exit()
+assert "create" in arguments
+dry_run = next(item for item in arguments if item.startswith("--dry-run="))
+text = sys.stdin.read().strip()
+# kubectl reads YAML documents, or JSON objects that follow each other without a separator, and prints such objects.
+if text.startswith("{"):
+    text = "\n---\n".join(text.splitlines())
+documents = [item for item in yaml.safe_load_all(text) if item]
+if not documents:
+    sys.exit("error: no objects passed to create")
+for document in documents:
+    if document["kind"] not in KINDS:
+        sys.exit(f'error: no matches for kind "{document["kind"]}"')
+    if dry_run == "--dry-run=server":
+        if any(item["metadata"]["name"] == document["metadata"]["name"] for item in cluster["live"].values()):
+            sys.exit("Error from server (AlreadyExists)")
+        document["spec"].setdefault("matchPolicyDefault", "Equivalent")
+        document["metadata"]["uid"] = "made-by-the-server"
+for document in documents:
+    print(json.dumps(document, indent=4))
+"""
+
+
+class RuleCheck:
+    """``check-token-rule.sh`` against a release of the real chart, whose rule is live and unchanged at first."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        scripts = directory / "tools/scripts"
+        scripts.mkdir(parents=True)
+        shutil.copy(REPO_ROOT / "tools/scripts/check-token-rule.sh", scripts)
+        (directory / "bin").mkdir()
+        fake = directory / "bin/mise"
+        fake.write_text(f"#!{sys.executable}\n{FAKE_RULE_TOOLS}", encoding="utf-8")
+        fake.chmod(0o755)
+        self.manifest = self.render()
+        self.name = self.rule(self.manifest)[TOKEN_POLICY]["metadata"]["name"]
+        self.cluster: dict[str, Any] = {
+            "fails": [],
+            "revisions": [{"status": "deployed", "manifest": self.manifest}],
+            "live": self.live(self.manifest),
+        }
+
+    @staticmethod
+    def render(**settings: str | int | bool | None) -> str:
+        result = helm_template(REPO_ROOT / "charts/platform", settings)
+        assert result.returncode == 0, result.stderr
+        # A kind that no cluster here knows, as a custom resource whose operator is gone, and a text that looks like a rule.
+        # They come first, so that the manifest can also end with the rule.
+        return (
+            "---\napiVersion: example.dev/v1\nkind: Unknown\nmetadata:\n  name: x\n"
+            "---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\n"
+            "data:\n  text: |\n    ---\n    kind: ValidatingAdmissionPolicy\n"
+        ) + result.stdout
+
+    @staticmethod
+    def rule(manifest: str) -> dict[str, dict[str, Any]]:
+        return {
+            item["kind"]: item
+            for item in yaml.safe_load_all(manifest)
+            if item and item["kind"] in (TOKEN_POLICY, TOKEN_BINDING)
+        }
+
+    @classmethod
+    def live(cls, manifest: str) -> dict[str, dict[str, Any]]:
+        rule = cls.rule(manifest)
+        for item in rule.values():
+            item["spec"]["matchPolicyDefault"] = "Equivalent"
+            item["metadata"]["resourceVersion"] = "7"
+        return rule
+
+    def run(
+        self, *arguments: str, **environment: str
+    ) -> subprocess.CompletedProcess[str]:
+        (self.directory / "cluster.json").write_text(json.dumps(self.cluster))
+        return subprocess.run(
+            [
+                "/bin/bash",
+                str(self.directory / "tools/scripts/check-token-rule.sh"),
+                *(
+                    arguments
+                    or ("unit-context", "unit-release", "unit-namespace", self.name)
+                ),
+            ],
+            env={
+                **os.environ,
+                "PATH": f"{self.directory / 'bin'}:{os.environ['PATH']}",
+                **environment,
+                "FAKE_CLUSTER": str(self.directory / "cluster.json"),
+                "FAKE_LOG": str(self.directory / "log"),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    @property
+    def commands(self) -> list[list[str]]:
+        log = self.directory / "log"
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+@pytest.fixture
+def rule_check(tmp_path: Path) -> RuleCheck:
+    return RuleCheck(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [{}, {"HELM_KUBEAPISERVER": "https://other.example", "HELM_KUBETOKEN": "x"}],
+    ids=["plain", "helm-variables"],
+)
+def test_token_rule_check_says_same_and_changes_nothing(
+    rule_check: RuleCheck, environment: dict[str, str]
+) -> None:
+    result = rule_check.run(**environment)
+    assert (result.returncode, result.stderr) == (SAME, "")
+    assert result.stdout == (
+        f"same: {rule_check.name} is the rule of revision 1 of release unit-release\n"
+    )
+    for command in rule_check.commands:
+        # An API server that never answers must not hang the caller.
+        assert command[0] == "helm" or "--request-timeout=15s" in command
+        dry_run = {"--dry-run=client", "--dry-run=server"} & set(command)
+        assert command[0] == "helm" or "get" in command or dry_run, command
+
+
+@pytest.mark.parametrize(
+    ("kind", "path", "value"),
+    [
+        (TOKEN_POLICY, "failurePolicy", "Ignore"),
+        (TOKEN_POLICY, "matchConditions", []),
+        (TOKEN_BINDING, "validationActions", ["Audit"]),
+        (TOKEN_BINDING, "matchResources", {"namespaceSelector": {}}),
+    ],
+)
+def test_token_rule_check_names_the_object_whose_spec_differs(
+    rule_check: RuleCheck, kind: str, path: str, value: object
+) -> None:
+    rule_check.cluster["live"][kind]["spec"][path] = value
+    result = rule_check.run()
+    assert result.returncode == DIFFERENT, result.stderr
+    assert result.stdout == (
+        f"different: {kind}/{rule_check.name} is not the one of release unit-release\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [(TOKEN_POLICY,), (TOKEN_BINDING,), (TOKEN_POLICY, TOKEN_BINDING)],
+    ids=["policy", "binding", "both"],
+)
+def test_token_rule_check_names_every_missing_object(
+    rule_check: RuleCheck, missing: tuple[str, ...]
+) -> None:
+    for kind in missing:
+        del rule_check.cluster["live"][kind]
+    result = rule_check.run()
+    assert result.returncode == DIFFERENT, result.stderr
+    assert result.stdout.splitlines() == [
+        f"different: {kind}/{rule_check.name} is missing" for kind in missing
+    ]
+
+
+@pytest.mark.parametrize(
+    ("failing", "reason"),
+    [
+        ("get validatingadmissionpolicy ", "the policy {name} in the cluster"),
+        ("get validatingadmissionpolicybinding ", "the binding {name} in the cluster"),
+        ("helm history", "the history of release unit-release"),
+        ("helm get manifest", "revision 1 of release unit-release"),
+        ("--dry-run=client", "the rule in revision 1 of release unit-release"),
+        (
+            "--dry-run=server",
+            "no dry run of the rule in revision 1 of release unit-release",
+        ),
+        ("", "the policy {name} in the cluster"),
+    ],
+)
+def test_token_rule_check_never_calls_a_failed_read_a_difference(
+    rule_check: RuleCheck, failing: str, reason: str
+) -> None:
+    # Both objects are gone as well, which is only known once the cluster has answered.
+    rule_check.cluster |= {"fails": [failing], "live": {}}
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert result.stdout == f"cannot read: {reason.format(name=rule_check.name)}\n"
+    assert "i/o timeout" in result.stderr
+
+
+def test_token_rule_check_does_not_go_on_without_a_revision_that_it_cannot_read(
+    rule_check: RuleCheck,
+) -> None:
+    """The live rule is that of the first revision, so a comparison with the second alone would call it different."""
+    newer = RuleCheck.render(**{"temporal.access.generation": 2})
+    rule_check.cluster["revisions"].append({"status": "failed", "manifest": newer})
+    assert rule_check.run().returncode == SAME
+    rule_check.cluster["fails"] = ["--revision 1"]
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert result.stdout == "cannot read: revision 1 of release unit-release\n"
+
+
+def test_token_rule_check_cannot_read_an_empty_history(rule_check: RuleCheck) -> None:
+    rule_check.cluster |= {"revisions": [], "live": {}}
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert result.stdout == NO_DEPLOYED_REVISION
+
+
+def test_token_rule_check_cannot_compare_a_release_without_the_rule(
+    rule_check: RuleCheck,
+) -> None:
+    reason = "cannot read: release unit-release holds no ValidatingAdmissionPolicy"
+    without = RuleCheck.render(
+        **{"temporal.enabled": False, "temporalDev.enabled": True}
+    )
+    rule_check.cluster |= {
+        "revisions": [{"status": "deployed", "manifest": without}],
+        "live": {},
+    }
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert result.stdout == f"{reason} named {rule_check.name}\n"
+    # Another rule in the release does not count.
+    rule_check.cluster["revisions"][0]["manifest"] = rule_check.manifest
+    result = rule_check.run("unit-context", "unit-release", "unit-namespace", "other")
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert result.stdout == f"{reason} named other\n"
+
+
+@pytest.mark.parametrize("kind", [TOKEN_POLICY, TOKEN_BINDING])
+def test_token_rule_check_needs_both_objects_in_the_release(
+    rule_check: RuleCheck, kind: str
+) -> None:
+    """A release that lost one of them would otherwise agree with a cluster that lost it too."""
+    documents = [
+        item
+        for item in yaml.safe_load_all(rule_check.manifest)
+        if item and item["kind"] != kind
+    ]
+    rule_check.cluster["revisions"][0]["manifest"] = yaml.safe_dump_all(documents)
+    del rule_check.cluster["live"][kind]
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert "does not hold exactly one policy and one binding" in result.stdout
+
+
+@pytest.mark.parametrize("kind", [TOKEN_POLICY, TOKEN_BINDING])
+def test_token_rule_check_refuses_duplicate_objects_in_the_release(
+    rule_check: RuleCheck, kind: str
+) -> None:
+    """A revision with two policies or two bindings of the same name is ambiguous."""
+    documents = [item for item in yaml.safe_load_all(rule_check.manifest) if item]
+    duplicate = next(
+        item
+        for item in documents
+        if item["kind"] == kind and item["metadata"]["name"] == rule_check.name
+    )
+    documents.append(duplicate)
+    rule_check.cluster["revisions"][0]["manifest"] = yaml.safe_dump_all(documents)
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert "does not hold exactly one policy and one binding" in result.stdout
+
+
+def test_token_rule_check_reads_a_rule_at_the_end_of_the_manifest(
+    rule_check: RuleCheck,
+) -> None:
+    documents = [item for item in yaml.safe_load_all(rule_check.manifest) if item]
+    # The binding comes first here, unlike in the chart.
+    order = (TOKEN_BINDING, TOKEN_POLICY)
+    documents.sort(
+        key=lambda item: order.index(item["kind"]) if item["kind"] in order else -1
+    )
+    assert [item["kind"] for item in documents[-2:]] == list(order)
+    rule_check.cluster["revisions"][0]["manifest"] = yaml.safe_dump_all(documents)
+    assert rule_check.run().returncode == SAME
+
+
+def test_token_rule_check_accepts_every_rule_since_the_last_successful_deploy(
+    rule_check: RuleCheck,
+) -> None:
+    newer = RuleCheck.render(**{"temporal.access.generation": 2})
+    newest = RuleCheck.render(**{"temporal.access.generation": 3})
+    assert rule_check.name in newer and rule_check.name in newest
+    rule_check.cluster["revisions"] = [
+        {"status": "superseded", "manifest": RuleCheck.render()},
+        {"status": "deployed", "manifest": rule_check.manifest},
+        {"status": "failed", "manifest": newer},
+        # An upgrade that was interrupted.
+        {"status": "pending-upgrade", "manifest": newest},
+    ]
+    for manifest, revision in ((rule_check.manifest, 2), (newer, 3), (newest, 4)):
+        rule_check.cluster["live"] = RuleCheck.live(manifest)
+        result = rule_check.run()
+        assert result.returncode == SAME, result.stdout
+        assert f"revision {revision} " in result.stdout
+    # An older revision than the deployed one does not count.
+    superseded = rule_check.cluster["revisions"][0]["manifest"]
+    rule_check.cluster["live"] = RuleCheck.live(superseded)
+    assert rule_check.run().returncode == DIFFERENT
+    # After a successful upgrade the older rule is a difference, even if Helm could not mark its revision as superseded.
+    rule_check.cluster["revisions"][3]["status"] = "deployed"
+    rule_check.cluster["live"] = RuleCheck.live(rule_check.manifest)
+    for status in ("deployed", "superseded"):
+        rule_check.cluster["revisions"][1]["status"] = status
+        assert rule_check.run().returncode == DIFFERENT
+
+
+@pytest.mark.parametrize(
+    "statuses",
+    [
+        ("superseded", "superseded", "failed"),
+        # A second failed rollback supersedes the first one, which never was installed.
+        ("superseded", "superseded", "superseded", "failed"),
+        ("failed", "superseded", "failed"),
+    ],
+    ids=["rollback", "two-rollbacks", "never-installed"],
+)
+def test_token_rule_check_gives_no_answer_after_a_failed_rollback(
+    rule_check: RuleCheck, statuses: tuple[str, ...]
+) -> None:
+    """Helm may then mark no revision as deployed. A guess could blame a whole rule or accept an old one."""
+    rule_check.cluster["revisions"] = [
+        {"status": status, "manifest": rule_check.manifest} for status in statuses
+    ]
+    result = rule_check.run()
+    assert result.returncode == CANNOT_READ, result.stderr
+    assert result.stdout == NO_DEPLOYED_REVISION
+
+
+def test_token_rule_check_accepts_every_failed_install(rule_check: RuleCheck) -> None:
+    newer = RuleCheck.render(**{"temporal.access.generation": 2})
+    rule_check.cluster["revisions"] = [
+        {"status": "failed", "manifest": manifest}
+        for manifest in (rule_check.manifest, newer)
+    ]
+    for manifest in (rule_check.manifest, newer):
+        rule_check.cluster["live"] = RuleCheck.live(manifest)
+        assert rule_check.run().returncode == SAME
+
+
+def test_token_rule_check_never_blames_an_object_of_an_accepted_revision(
+    rule_check: RuleCheck,
+) -> None:
+    documents = [item for item in yaml.safe_load_all(rule_check.manifest) if item]
+    (binding,) = (item for item in documents if item["kind"] == TOKEN_BINDING)
+    binding["spec"]["validationActions"] = ["Deny"]
+    newer = yaml.safe_dump_all(documents).replace("/g1-", "/g2-")
+    rule_check.cluster["revisions"].append({"status": "failed", "manifest": newer})
+    # The policy is that of the deployed revision, and the binding that of the failed one.
+    rule_check.cluster["live"][TOKEN_BINDING] = RuleCheck.live(newer)[TOKEN_BINDING]
+    result = rule_check.run()
+    assert result.returncode == DIFFERENT, result.stderr
+    assert result.stdout == (
+        f"different: the policy and the binding {rule_check.name} belong to different "
+        "revisions of release unit-release\n"
+    )
+    del rule_check.cluster["live"][TOKEN_BINDING]
+    result = rule_check.run()
+    assert result.returncode == DIFFERENT, result.stderr
+    assert result.stdout == f"different: {TOKEN_BINDING}/{rule_check.name} is missing\n"
+
+
+def test_token_rule_check_compares_with_the_last_rule_when_a_later_release_has_none(
+    rule_check: RuleCheck,
+) -> None:
+    without = RuleCheck.render(
+        **{"temporal.enabled": False, "temporalDev.enabled": True}
+    )
+    rule_check.cluster["revisions"].append({"status": "failed", "manifest": without})
+    assert rule_check.run().returncode == SAME
+    del rule_check.cluster["live"][TOKEN_BINDING]
+    result = rule_check.run()
+    assert result.returncode == DIFFERENT, result.stderr
+    assert result.stdout == f"different: {TOKEN_BINDING}/{rule_check.name} is missing\n"
+
+
+def _secret_values(manifest: str) -> set[str]:
+    candidates: list[str] = []
+    for item in yaml.safe_load_all(manifest):
+        if not item or item["kind"] != "Secret":
+            continue
+        for value in item.get("data", {}).values():
+            raw = str(value)
+            candidates.append(raw)
+            candidates.append(base64.b64decode(raw).decode("utf-8", errors="ignore"))
+        candidates.extend(str(value) for value in item.get("stringData", {}).values())
+    return {value for value in candidates if len(value) > 8}
+
+
+def test_token_rule_check_prints_nothing_else_of_the_release(
+    rule_check: RuleCheck,
+) -> None:
+    """The manifest holds the release's Secrets."""
+    secrets_of_release = _secret_values(rule_check.manifest)
+    assert secrets_of_release
+    # No fake command contains the first text.
+    for failing, expected_code in (
+        ("nothing fails", SAME),
+        ("--dry-run=client", CANNOT_READ),
+        ("--dry-run=server", CANNOT_READ),
+    ):
+        rule_check.cluster["fails"] = [failing]
+        result = rule_check.run()
+        assert result.returncode == expected_code, result.stdout + result.stderr
+        if expected_code == CANNOT_READ:
+            assert result.stdout.startswith("cannot read: "), result.stdout
+        leaked = [
+            value
+            for value in secrets_of_release
+            if value in result.stdout + result.stderr
+        ]
+        assert not leaked
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("context",),
+        ("a",) * 5,
+        # kubectl takes an empty context for the current one.
+        ("", "release", "namespace", "name"),
+        ("context", "", "namespace", "name"),
+        ("context", "release", "", "name"),
+        ("context", "release", "namespace", ""),
+        # Leading dashes would be parsed as flags by kubectl or helm.
+        ("-context", "release", "namespace", "name"),
+        ("context", "--release", "namespace", "name"),
+        ("context", "release", "-n", "name"),
+        ("context", "release", "namespace", "--all-namespaces"),
+        # Help flags with extra arguments must not silently exit 0.
+        ("--help", "extra"),
+        ("-h", "release", "namespace", "name"),
+        ("--help", "release", "namespace", "name"),
+    ],
+)
+def test_token_rule_check_needs_an_explicit_target(
+    rule_check: RuleCheck, arguments: tuple[str, ...]
+) -> None:
+    result = rule_check.run(*arguments)
+    assert result.returncode == 2
+    assert result.stderr.startswith("Usage: ")
+    assert not (rule_check.directory / "log").exists()
+
+
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_token_rule_check_explains_itself(rule_check: RuleCheck, flag: str) -> None:
+    result = rule_check.run(flag)
+    assert (result.returncode, result.stderr) == (0, "")
+    assert "(10)" in result.stdout and "(11)" in result.stdout
+    assert not (rule_check.directory / "log").exists()

@@ -190,7 +190,7 @@ export const ROUTES: Readonly<Record<OperationId, ApiRoute>> = {
     ],
     "constraints": [
       "allow_role_grants=true additionally requires platform.users.manage",
-      "applying a credential grant additionally requires platform.catalog.manage",
+      "applying a credential or account grant additionally requires platform.catalog.manage",
       "a user has at most one pending or running job",
       "a bundle that is unknown, or that the caller may not use, is a 404",
       "expected_sha256 must equal the sha256 of the bundle (409)",
@@ -214,7 +214,7 @@ export const ROUTES: Readonly<Record<OperationId, ApiRoute>> = {
       "a slug must not have the form of a platform id",
       "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing",
       "the slug must not be in use by another logical model (409)",
-      "each deployment credential must name an existing global credential (422)",
+      "each deployment credential must name an existing global credential; one that belongs to an outside account, as every one made for an integration does, counts as missing, and the answer does not say so (422)",
       "the host of each deployment must be one that the configuration of the platform allows for its provider and its credential (422)",
       "a deployment without api_base uses the default host of its provider, and needs api_base when the provider has none (422)",
       "extra_body with lora needs cache_prompt false in extra_body and cache_enabled false (422)",
@@ -647,7 +647,8 @@ export const ROUTES: Readonly<Record<OperationId, ApiRoute>> = {
       "platform.catalog.view"
     ],
     "constraints": [
-      "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing"
+      "the catalog and the credential list hold what belongs to the owner of the installation; a record of another owner counts as missing",
+      "a credential that belongs to an outside account, as every one made for an integration does, is left out"
     ],
     "auth": "human",
     "status": "planned",
@@ -851,7 +852,7 @@ export const ROUTES: Readonly<Record<OperationId, ApiRoute>> = {
       "a slug never changes: definition.slug must equal the one in the path (422)",
       "expected_version must be the current version of the model (409)",
       "the name of a model that overrides another model, or that another model overrides, cannot be changed (409)",
-      "each deployment credential must name an existing global credential (422)",
+      "each deployment credential must name an existing global credential; one that belongs to an outside account, as every one made for an integration does, counts as missing, and the answer does not say so (422)",
       "the host of each deployment must be one that the configuration of the platform allows for its provider and its credential (422)",
       "a deployment without api_base uses the default host of its provider, and needs api_base when the provider has none (422)",
       "extra_body with lora needs cache_prompt false in extra_body and cache_enabled false (422)",

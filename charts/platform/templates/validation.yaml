@@ -37,11 +37,11 @@
 {{- if has $frontendPort (list (int $frontend.httpPort) (int $frontend.membershipPort) (include "platform.temporalMetricsPort" . | int) (include "platform.temporalPprofPort" . | int)) }}
 {{- fail (printf "temporal.server.frontend.service.port must not be %d: Temporal's frontend already listens on that port for another purpose" $frontendPort) }}
 {{- end }}
-{{- /* Every platform object is named <fullname>-<component> and every Temporal object <temporal fullname>-<suffix>; equal names of the same kind fail at install, not at render. */}}
+{{- /* Every platform object is named <fullname>-<component> and every Temporal object <temporal fullname>-<suffix>; equal names of the same kind fail at install, not at render. Names that end in a hash cannot collide and are left out. */}}
 {{- $platformName := include "platform.fullname" . }}
 {{- $temporalName := include "platform.temporalFullname" . }}
 {{- $platformComponents := list "admin-allowlist" "caddy-config" "caddy-tailscale" "db-backup-policy" "db-backup-writer" "db-restore-trust" "frontend" "frontend-ingress" "langfuse" "langfuse-netpol" "langfuse-secret" "litellm" "litellm-config" "litellm-netpol" "rustfs" "rustfs-auth" "rustfs-bucket-init" "rustfs-bucket-init-netpol" "rustfs-data" "rustfs-netpol" "rustfs-tls" "rustfs-trust" "secrets" "tailscale-data" "tailscale-egress" "temporal-dev" "temporal-dev-netpol" "temporal-frontend-netpol" "temporal-namespace-netpol" "temporal-netpol" "temporal-schema" "temporal-schema-netpol" "unified-api" "unified-api-ingress" "vikunja" "vikunja-netpol" "vikunja-token-dashboard" "vikunja-token-orchestrator" "workers" "workers-netpol" }}
-{{- $temporalSuffixes := list "config" "dynamic-config" "frontend" "history" "matching" "worker" "frontend-headless" "history-headless" "matching-headless" "worker-headless" }}
+{{- $temporalSuffixes := list "frontend" "history" "matching" "worker" "frontend-headless" "history-headless" "matching-headless" "worker-headless" "namespace" "operator" "token-generation" }}
 {{- range $component := $platformComponents }}
 {{- range $suffix := $temporalSuffixes }}
 {{- if eq (printf "%s-%s" $platformName $component) (printf "%s-%s" $temporalName $suffix) }}
@@ -85,5 +85,36 @@
 {{- $withoutNames := regexReplaceAll `control_url[ \t]+https?://\S+|://|tailscale/` $caddyfile "" }}
 {{- if or (not (regexMatch $ready $caddyfile)) (ne (len (regexFindAll `/ready` $withoutNames -1)) 1) }}
 {{- fail "caddyConfig must contain the shipped `handle /ready` block inside its `:8080` listener, and no other mention of /ready; otherwise the pod could be Ready without a tailnet. Copy the block unchanged from caddyTailscale.caddyConfig in the chart's values.yaml; only whole comment lines and other white space may differ. No other `{...}`, a block or a placeholder, may stand before it in that listener" }}
+{{- end }}
+{{- end }}
+{{- if not .Values.sandboxedContainers.enabled }}
+{{- /* Deleting a live KataConfig reboots a single-node server. Check each custom resource's CRD first so clusters without OLM or Kata do not fail lookup discovery. */}}
+{{- $kataChecks := list
+  (dict "crd" "" "apiVersion" "v1" "kind" "Namespace" "namespace" "" "name" "openshift-sandboxed-containers-operator")
+  (dict "crd" "operatorgroups.operators.coreos.com" "apiVersion" "operators.coreos.com/v1" "kind" "OperatorGroup" "namespace" "openshift-sandboxed-containers-operator" "name" "openshift-sandboxed-containers-operator")
+  (dict "crd" "subscriptions.operators.coreos.com" "apiVersion" "operators.coreos.com/v1alpha1" "kind" "Subscription" "namespace" "openshift-sandboxed-containers-operator" "name" "sandboxed-containers-operator")
+  (dict "crd" "kataconfigs.kataconfiguration.openshift.io" "apiVersion" "kataconfiguration.openshift.io/v1" "kind" "KataConfig" "namespace" "" "name" "cluster-kataconfig")
+-}}
+{{- $unprotectedKata := list -}}
+{{- range $spec := $kataChecks }}
+{{- $crdPresent := true -}}
+{{- if $spec.crd }}
+{{- $crdPresent = not (empty (lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" $spec.crd)) -}}
+{{- end }}
+{{- if $crdPresent }}
+{{- $live := lookup $spec.apiVersion $spec.kind $spec.namespace $spec.name -}}
+{{- if $live }}
+{{- $meta := $live.metadata | default dict -}}
+{{- $labels := $meta.labels | default dict -}}
+{{- $annotations := $meta.annotations | default dict -}}
+{{- $owned := and (eq (index $labels "app.kubernetes.io/managed-by" | default "") "Helm") (eq (index $annotations "meta.helm.sh/release-name" | default "") $.Release.Name) (eq (index $annotations "meta.helm.sh/release-namespace" | default "") $.Release.Namespace) -}}
+{{- if and $owned (ne (index $annotations "helm.sh/resource-policy" | default "") "keep") }}
+{{- $unprotectedKata = append $unprotectedKata (printf "%s/%s" $spec.kind $spec.name) -}}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if $unprotectedKata }}
+{{- fail (printf "sandboxedContainers.enabled is false, but this release owns Kata resources without helm.sh/resource-policy=keep (%s); upgrading would delete them and reboot a single-node server. Annotate all four so Kata stays in place, then re-run the upgrade:\n  kubectl annotate --overwrite namespace/openshift-sandboxed-containers-operator kataconfig.kataconfiguration.openshift.io/cluster-kataconfig helm.sh/resource-policy=keep\n  kubectl annotate --overwrite -n openshift-sandboxed-containers-operator operatorgroup.operators.coreos.com/openshift-sandboxed-containers-operator subscription.operators.coreos.com/sandboxed-containers-operator helm.sh/resource-policy=keep" (join ", " $unprotectedKata)) }}
 {{- end }}
 {{- end }}

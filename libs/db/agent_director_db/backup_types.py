@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 DEFAULT_DUMP_TIMEOUT_S = 600.0
+DEFAULT_VIKUNJA_DATABASE = "vikunja"
 
 
 @dataclass(frozen=True)
@@ -24,7 +25,7 @@ class BackupHook(Protocol):
 
 
 class BackupError(Exception):
-    """A backup step failed; the migration aborts before any DDL."""
+    """A backup step failed. A migration that needed the backup aborts before any DDL."""
 
 
 class BackupConfigError(BackupError):
@@ -35,7 +36,7 @@ class BackupNotConfigured(BackupConfigError):
     """A required backup setting is absent."""
 
     def __init__(self, variable: str) -> None:
-        super().__init__(f"{variable} is required for the pre-migration backup")
+        super().__init__(f"{variable} is required for the backup")
         self.variable = variable
 
 
@@ -48,11 +49,19 @@ class BackupVerificationError(BackupError):
 
 
 class BackupTimeoutError(BackupError):
-    """``pg_dump`` or ``pg_restore --list`` exceeded the dump budget."""
+    """A backup step exceeded the time budget."""
 
 
 class BackupUploadError(BackupError):
     """The object store did not confirm a byte-identical upload."""
+
+
+class DumpBlockedError(BackupError):
+    """``pg_dump`` waited too long for a table that another session wants to change."""
+
+
+class BackupSetError(BackupError):
+    """A set's folder or file is unusable, or its databases do not belong together."""
 
 
 class NoBackupConfigured:

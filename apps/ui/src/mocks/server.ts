@@ -1,3 +1,4 @@
+import "./setup.ts";
 import { setupServer } from "msw/node";
 import { handlers } from "./handlers.ts";
 

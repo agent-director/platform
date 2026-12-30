@@ -25,6 +25,7 @@ from contracts.validate import (
     _load_yaml,
     _LoadError,
     _sanitize,
+    load_tree,
     main,
 )
 
@@ -93,7 +94,7 @@ def _assert_safe_lines(lines: list[str]) -> None:
 # Committed fixture trees
 
 
-@pytest.mark.parametrize(("name", "count"), [("good", 9), ("good-external", 2)])
+@pytest.mark.parametrize(("name", "count"), [("good", 10), ("good-external", 2)])
 def test_good_trees_exit_zero_with_a_success_line(
     capsys: pytest.CaptureFixture[str], name: str, count: int
 ) -> None:
@@ -130,6 +131,14 @@ def test_good_trees_exit_zero_with_a_success_line(
         (
             "bad-secret-key",
             "{d}/variants/concise.yaml: forbidden secret-like key at api_key",
+        ),
+        (
+            "bad-provider-id",
+            "{d}/integrations/sheets.yaml: provider: slug must not be an id",
+        ),
+        (
+            "bad-sandbox-provider",
+            "{d}/integrations/sheets.yaml: only a platform_mcp integration sets provider",
         ),
     ],
 )
@@ -672,6 +681,11 @@ REFERENCE_CASES: dict[str, tuple[str, str, str]] = {
         "instruction_profiles",
     ),
     "agent.variants": ("agents/a.yaml", _agent(variants=["missing"]), "variants"),
+    "agent.default_tool_scope.tools": (
+        "agents/a.yaml",
+        _agent(default_tool_scope={"tools": ["missing/read@1"]}),
+        "integrations",
+    ),
     "block.agent": (
         "blocks/b.yaml",
         _block(block_kind="llm", agent="missing"),
@@ -750,6 +764,36 @@ def test_local_definition_resolves_a_reference(
     _write(tmp_path, {"agents/a.yaml": _agent(), "logical_models/m.yaml": model})
     code, _ = _run(capsys, tmp_path)
     assert code == 0
+
+
+def test_load_tree_returns_the_models_of_a_valid_tree(tmp_path: Path) -> None:
+    files = {
+        "integrations/fs.yaml": _integration("fs"),
+        "requires.yaml": _requires(logical_models=["m"]),
+    }
+    _write(tmp_path, files)
+    loaded, errors = load_tree(tmp_path)
+    assert errors == []
+    assert {(item.kind, item.path) for item in loaded} == {
+        ("integrations", f"{tmp_path}/integrations/fs.yaml"),
+        ("requires", f"{tmp_path}/requires.yaml"),
+    }
+    [definition] = [item.model for item in loaded if item.kind == "integrations"]
+    assert isinstance(definition, contracts.AuthoredIntegration)
+    assert definition.slug == "fs"
+
+
+@pytest.mark.parametrize("name", ["agents/a.yaml", "agents/b.txt"])
+def test_load_tree_returns_no_model_beside_an_error(tmp_path: Path, name: str) -> None:
+    _write(tmp_path, {"integrations/fs.yaml": _integration("fs"), name: _agent()})
+    loaded, errors = load_tree(tmp_path)
+    assert loaded == []
+    assert [path for path, _ in errors] == [f"{tmp_path}/{name}"]
+
+
+def test_load_tree_reports_a_missing_directory(tmp_path: Path) -> None:
+    root = tmp_path / "missing"
+    assert load_tree(root) == ([], [(str(root), "not a directory")])
 
 
 def _tool_agent(*tools: str) -> str:

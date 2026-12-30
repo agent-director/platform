@@ -815,7 +815,8 @@ def test_a_reused_cluster_that_admits_the_worker_image_goes_on(
         f"kubectl --kubeconfig {kubeconfig} --context kind-{CLUSTER} --request-timeout=20s"
         " -n platform create --dry-run=server -f - -o name"
     )
-    # The security settings of the worker, so that Pod Security does not answer for the policy.
+    # The settings and resources of the worker, so that the dry run is refused only when the
+    # worker would be.
     sent = json.loads((driver.root / "admission-pod.json").read_text())
     assert sent["kind"] == "Pod"
     assert sent["metadata"] == {"name": "worker-nexus-admission"}
@@ -828,9 +829,11 @@ def test_a_reused_cluster_that_admits_the_worker_image_goes_on(
             "seccompProfile": {"type": "RuntimeDefault"},
         },
     }
-    # A quota refuses a pod without them.
-    small = {"cpu": "10m", "memory": "16Mi"}
-    assert container["resources"] == {"requests": small, "limits": small}
+    (deployment, *_) = yaml.safe_load_all(
+        re.sub(r"\{\{.*?\}\}", "x", KIND_MANIFEST.read_text())
+    )
+    (worker,) = deployment["spec"]["template"]["spec"]["containers"]
+    assert container["resources"] == worker["resources"]
     assert container["securityContext"] == {
         "allowPrivilegeEscalation": False,
         "capabilities": {"drop": ["ALL"]},
@@ -981,3 +984,25 @@ def test_the_samples_name_the_tool_and_the_image() -> None:
     integration = (TEMPLATE / "definitions/integrations/example.yaml.jinja").read_text()
     assert "- {{ project_slug }}-mcp/echo@1" in agent
     assert "image: {{ image_registry }}/{{ project_slug }}-mcp" in integration
+
+
+def test_the_sample_tool_has_the_version_that_the_sample_agent_names() -> None:
+    server = TEMPLATE / "src/{{ module_name }}/mcp/server.py.jinja"
+    assert '@mcp.tool(version="1.0.0")\ndef echo(' in server.read_text()
+    # A bare decorator would give a tool without a version, which check-tools refuses.
+    assert re.search(r"^@mcp\.tool$", server.read_text(), re.MULTILINE) is None
+
+
+def test_a_release_is_published_only_after_every_check() -> None:
+    jobs = yaml.safe_load(CI_TEMPLATE.read_text())["jobs"]
+    commands = [step["run"] for step in jobs["test"]["steps"] if "run" in step]
+    assert "make check" in commands
+    assert jobs["publish"]["needs"] == "test"
+    makefile = (TEMPLATE / "Makefile.jinja").read_text()
+    assert (
+        "\ncheck: lock-check test validate-definitions"
+        "{{ ' check-tools' if include_mcp else '' }}\n"
+    ) in makefile
+    # check-tools reads tools.json at the release tags.
+    checkout = next(s for s in jobs["test"]["steps"] if "checkout" in s.get("uses", ""))
+    assert checkout["with"]["fetch-depth"] == 0

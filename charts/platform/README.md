@@ -71,11 +71,11 @@ Vikunja's audit log needs a paid licence and stays off. Its request log on stdou
 
 ## Schema migrations
 
-`unified-api` runs `db-migrate` (the `db-migrator` image, `dbMigrator.*`) as an initContainer of a `Recreate` Deployment, so the previous pod is gone before the schema changes, and the API starts only after the migration succeeded. Only this initContainer holds the owner credential of the `platform` database (the task tracker's `vikunja` role owns a different database, see "Task tracker"). The `unified-api` main container holds no database credential, no RustFS credential and none of the migrator mounts; it does mount the task tracker's read-only token. `workers` hold only the `database.probeUser` credential, which can read `alembic_version` and nothing else; it is the only worker database credential today, and the workers also hold the task tracker's write token. A worker starts polling Temporal only once `alembic_version` equals the head recorded in its image (`DB_SCHEMA_HEAD_FILE`). After that, a head change only makes it report not ready (expand-only migrations keep it compatible). Workers write nothing to this database today, and continuous gating is not decided. `database.workerUser` is the narrow runtime role for run state: it can read definitions (including `projects` and `tasks`), write `runs` and `run_events` and nothing else; no workload uses its credential yet. `database.appUser` is created for operator-run export and import pods. By default no chart workload references its credential Secret; with `dbMigrator.firstRunRestore.enabled` only the `db-first-run-restore` initContainer does (see "First-run records restore").
+`unified-api` runs `db-migrate` (the `db-migrator` image, `dbMigrator.*`) as an initContainer of a `Recreate` Deployment, so the previous pod is gone before the schema changes, and the API starts only after the migration succeeded. No other workload holds the owner credential of the `platform` database; an operator's one-off pod uses it for a purge, a restore or a backup set (the task tracker's `vikunja` role owns a different database, see "Task tracker"). The `unified-api` main container holds no database credential, no RustFS credential and none of the migrator mounts; it does mount the task tracker's read-only token. `workers` hold only the `database.probeUser` credential, which can read `alembic_version` and nothing else; it is the only worker database credential today, and the workers also hold the task tracker's write token. A worker starts polling Temporal only once `alembic_version` equals the head recorded in its image (`DB_SCHEMA_HEAD_FILE`). After that, a head change only makes it report not ready (expand-only migrations keep it compatible). Workers write nothing to this database today, and continuous gating is not decided. `database.workerUser` is the narrow runtime role for run state: it can read definitions (including `projects` and `tasks`), write `runs` and `run_events` and nothing else; no workload uses its credential yet. `database.appUser` is created for operator-run export and import pods. By default no chart workload references its credential Secret; with `dbMigrator.firstRunRestore.enabled` only the `db-first-run-restore` initContainer does (see "First-run records restore").
 
 The chart fails to render when `dbMigrator.enabled` is set and `unifiedApi.replicaCount` is not 1, `unifiedApi` or `rustfs` is disabled, or `lockTimeoutSeconds + dumpBudgetSeconds` exceeds 420. DDL is not time-boxed, so that sum plus the expected DDL time must stay below the deploy wait (`MIGRATION_WAIT_TIMEOUT`, default 900 s and never below 480 s, used by `deploy.sh` for the platform release only; `WAIT_TIMEOUT` stays at 600 s for the other waits). `lockTimeoutSeconds` bounds the wait for the database, its roles and the migration lock; `dumpBudgetSeconds` is one budget for the whole backup (version check, dump, verification, encryption and upload).
 
-**Do not deploy while a purge, export or import runs.** Each takes the migration lock (an import exclusively, an export and a purge in shared mode), so a `helm upgrade` during one leaves `unified-api` down while `db-migrate` waits, and exits 75 when `lockTimeoutSeconds` passes. The kubelet restarts it with backoff until the operation ends. The converse holds too: a running migration makes an export wait and exit 75, and an import or a purge wait. `deploy.sh` has no database credential, so it cannot probe for this. A guard in the cluster belongs to in-cluster admin import and export Jobs, which no chart workload provides yet. A purge that loses a deadlock with a writer fails with `40P01` and can be retried. See "Interactions with deploys" in `libs/db/README.md`.
+**Do not deploy while a purge, export, import or `director-db backup dump` runs.** Each takes the migration lock (an import exclusively, the others in shared mode), so a `helm upgrade` during one leaves `unified-api` down while `db-migrate` waits, and exits 75 when `lockTimeoutSeconds` passes. The kubelet restarts it with backoff until the operation ends. The converse holds too: a running migration makes an export or a `backup dump` wait and exit 75, and an import or a purge wait. `deploy.sh` has no database credential, so it cannot probe for this. A guard in the cluster belongs to in-cluster admin import and export Jobs, which no chart workload provides yet. A purge that loses a deadlock with a writer fails with `40P01` and can be retried. See "Interactions with deploys" in `libs/db/README.md`.
 
 **Failed migration.** A revision that fails leaves the earlier ones committed, and the kubelet keeps retrying the `db-migrate` initContainer with backoff. To recover:
 
@@ -90,7 +90,7 @@ A runtime role that was dropped and created again keeps its `CONNECT` grant but 
 
 **Never use `--atomic` or `helm rollback` for this release.** A rollback after a migration runs old code against the new schema, and the workers would stay not ready. A rollback also brings back an earlier task tracker token (see "Rotating a task tracker token"). Recovery is a restore from the pre-migration dump. On a migration timeout, `deploy.sh` prints `kubectl logs -c db-migrate`; without `deploy.sh`, read that log yourself.
 
-Before every migration with pending revisions the migrator takes a `pg_dump` (schema `public`), encrypts it to the age recipients in `dbMigrator.backupEncryption.recipients` and uploads it to `rustfs.dbBackupBucket`. A fresh install takes no dump. The whole backup runs inside `dbMigrator.dumpBudgetSeconds`. The plain dump and its ciphertext share the scratch `emptyDir`, so `dbMigrator.scratchSizeLimit` (2Gi by default, passed to the migrator as `DB_BACKUP_SCRATCH_LIMIT_BYTES`) must exceed twice the dump: the default supports a dump of at most 1 GiB, and a larger database is refused before the dump with an error that names this value, not evicted. A dump is limited to 5 GiB in any case. `recipients` has no default: the schema requires at least one `age1…` X25519 public key while the migrator is enabled, so an install without one fails up front. Generate a key with `age-keygen -pq=false` and keep the identity off the cluster. `charts/platform/ci/test-recipient-values.yaml` holds a public test recipient for lint, render and scanner runs (`make lint-helm`, `check-schema`, `lint-kubernetes`, `lint-checkov`, `scan-iac`); pass it with `-f` to any `helm template` or `helm lint` of this chart. `deploy.sh` generates a throwaway identity under `.cache/clusters/<cluster>/` for kind and passes its recipient.
+Before every migration with pending revisions the migrator takes a `pg_dump` (schema `public`), encrypts it to the age recipients in `dbMigrator.backupEncryption.recipients` and uploads it to `rustfs.dbBackupBucket`. A fresh install takes no dump. The whole backup runs inside `dbMigrator.dumpBudgetSeconds`. The plain dump and its ciphertext share the scratch `emptyDir`, so `dbMigrator.scratchSizeLimit` (2Gi by default, passed to the migrator as `DB_BACKUP_SCRATCH_LIMIT_BYTES`) must exceed twice the dump: the default supports a dump of at most 1 GiB, and a larger database is refused before the dump with an error that names this value, not evicted. A dump is limited to 5 GiB in any case. `recipients` has no default: the schema requires at least one `age1…` X25519 public key while the migrator is enabled, so an install without one fails up front. Keep two: `director-db backup seal` refuses fewer. Generate a key with `age-keygen -pq=false` and keep the identity off the cluster. `charts/platform/ci/test-recipient-values.yaml` holds a public test recipient for lint, render and scanner runs (`make lint-helm`, `check-schema`, `lint-kubernetes`, `lint-checkov`, `scan-iac`); pass it with `-f` to any `helm template` or `helm lint` of this chart. `deploy.sh` generates a throwaway identity under `.cache/clusters/<cluster>/` for kind and passes its recipient.
 
 Database privileges: the migrator revokes `CONNECT` and `TEMPORARY` on the `platform` database from `PUBLIC` and grants `CONNECT` to the owner, to every runtime role and to the probe role, so another role of the cluster cannot connect, read the catalogue or create temporary objects. It also revokes `TEMPORARY` on the database and `CREATE` on schema `public` from every runtime role and the probe role by name. It re-asserts these grants and revokes before and after the migrations on every run, which also covers a database restored from a dump. A runtime role added later gets `CONNECT` by joining `RUNTIME_ROLES` in `libs/db`.
 
@@ -152,7 +152,7 @@ Only `vikunja-prepare` holds the backup writer key, the RustFS trust and the bac
 kubectl logs -n <ns> -l app=vikunja,app.kubernetes.io/instance=<release> -c vikunja-prepare --tail=-1 | grep 'backup s3://'
 ```
 
-`--tail=-1` is needed because a selector returns only ten lines by default. When a rollout fails, `deploy.sh` prints the end of the `db-migrate` log and of the logs of the three Vikunja initContainers (never the server's), and the same line is in the `vikunja-prepare` container's termination message in `kubectl describe pod`. Backups exist only for upgrades. There is no scheduled backup.
+`--tail=-1` is needed because a selector returns only ten lines by default. When a rollout fails, `deploy.sh` prints the end of the `db-migrate` log and of the logs of the three Vikunja initContainers (never the server's), and the same line is in the `vikunja-prepare` container's termination message in `kubectl describe pod`. The chart makes backups only before upgrades. There is no scheduled backup.
 
 **Interrupted first installation.** If the pod was replaced during the first start, while `vikunja-migrate` was creating the schema, one of two things shows. `vikunja-migrate` keeps failing on an old migration, or `vikunja-prepare` fails on the backup upload. The second happens when the new pod finds a `migration` table with no rows or only `SCHEMA_INIT`: it sees a database that is behind and tries to take a dump. The bucket and the backup writer user do not exist yet, because the `rustfs-bucket-init` hook creates them only after the release has become ready, and this pod is what the release waits for. The upload therefore cannot succeed until the database is recreated and the hook has run. Delete the pod, so that `vikunja-prepare` runs again, and read its log:
 
@@ -246,7 +246,7 @@ The image reference is the one of the running initContainer: `kubectl get deploy
    kubectl delete pod -n <ns> db-rustfs
    ```
 
-2. Decrypt on your workstation to a file, never a pipe, with the identity that matches a recipient: `age -d -i key.txt -o restore.dump restore.dump.age`. Check the exit status. Then check that `sha256sum restore.dump.age restore.dump` (on macOS `shasum -a 256 restore.dump.age restore.dump`) prints the `sha256(cipher)` and the `sha256(plain)` of the saved line, in that order. Stop if either differs.
+2. Make a new folder that only you can read and that is neither synced nor backed up, and change into it until step 5. Only `restore.dump`, the whole database in plain text, may be in it, because the folder is deleted at the end, also when you stop earlier. Everything else stays outside: the private key, the encrypted file, and any set that you take. Decrypt on your workstation to a file, never a pipe, with the identity that matches a recipient: `age -d -i <path of the private key> -o restore.dump <path of the encrypted file>`. Check the exit status. Then check that `sha256sum <path of the encrypted file> restore.dump` (on macOS `shasum -a 256` with the same files) prints the `sha256(cipher)` and the `sha256(plain)` of the saved line, in that order. Stop if either differs.
 3. Scale Vikunja to zero and wait until its pod is gone:
 
    ```sh
@@ -264,11 +264,11 @@ The image reference is the one of the running initContainer: `kubectl get deploy
 5. As the owner, copy the dump in, filter its table of contents, and restore it without `--role` and without `--no-privileges`:
 
    ```sh
-   kubectl exec -i -n <ns> db-vikunja -- sh -c 'cat > /work/restore.dump' < restore.dump
-   kubectl exec -n <ns> db-vikunja -- sh -c "pg_restore -l /work/restore.dump | grep -v -E ' SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public| EXTENSION - | COMMENT - EXTENSION ' > /work/restore.list"
-   kubectl exec -n <ns> db-vikunja -- pg_restore -L /work/restore.list --no-owner --exit-on-error -d vikunja /work/restore.dump
-   kubectl delete pod -n <ns> db-vikunja
+   kubectl exec -i -n <ns> db-vikunja -- sh -c 'cat > /work/restore.dump && sha256sum /work/restore.dump' < restore.dump
+   kubectl exec -n <ns> db-vikunja -- sh -c "pg_restore -l -f /work/all.list /work/restore.dump && grep -v -E ' SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public| EXTENSION - | COMMENT - EXTENSION ' /work/all.list > /work/restore.list && pg_restore -L /work/restore.list --no-owner --exit-on-error -d vikunja /work/restore.dump && echo restored"
    ```
+
+   `kubectl exec` can exit `0` when it has lost the connection, so go by what the commands print and not by the exit code. The first must print the `sha256(plain)` of the receipt line, or the dump was cut off. If the second does not print `restored`, start again at step 4: the tracker would start on a half-filled database without an error. Delete the pod and the folder of step 2 when `restored` has appeared, and also when you stop here: both hold the plain dump, and the pod holds the login of the owner.
 
 6. Scale Vikunja back to one with `kubectl scale`, so that nothing but the tracker changes during the restore. A deploy also sets the replica count back to one, but it applies the whole release.
 
@@ -382,21 +382,161 @@ Each enabled workload has a pod-label-scoped `NetworkPolicy` (`templates/network
 - Egress: configurable DNS peers (`networkPolicy.dnsEgress`, defaulting to `kube-system:53` and `openshift-dns:5353`) plus named peers only. `caddy-tailscale` reaches `frontend` and `unified-api`; `unified-api` reaches `litellm`, `langfuse`, `vikunja`, the database and, with the migrator enabled, `rustfs` on its service port (pod-wide: only the `db-migrate` initContainer uses it); `litellm` reaches `langfuse`; `langfuse` reaches the database; `vikunja` reaches the database and `rustfs` on its service port (pod-wide: only the `vikunja-prepare` initContainer uses it); Temporal's servers (full profile) reach the database and each other, its schema Job reaches the database, and its namespace Job (when `temporal.server.config.namespaces.create` is true) reaches the frontend port; `workers` reach Temporal, `unified-api`, `litellm`, `langfuse`, `vikunja`, substrate `ateapi` and, with the migrator enabled, the database (probe credential); `rustfs-bucket-init` reaches `rustfs` (including its `mc` initContainers) and DNS only; `frontend`, the Temporal dev server and `rustfs` have no egress.
 - Internet: only `caddy-tailscale`, `unified-api` and `litellm` may reach it (TCP 443; `caddy-tailscale` also UDP 443/3478 and direct-peer UDP), and every such rule excludes RFC 1918 and link-local ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`).
 
-Temporal's history and matching servers check nobody's identity, so these policies are the only protection of their ports. Whoever reaches the frontend can start, signal and stop every workflow. All of this needs a cluster network that enforces NetworkPolicies, and it does not limit `kubectl port-forward`. The policies select the servers by labels from their Deployments' immutable selectors, so during an upgrade they cover the old pods as well as the new ones. The exception is a changed `temporal.nameOverride`, which changes those labels: no policy covers the old pods until they are gone.
+Temporal's history and matching servers check no permissions. These policies limit who reaches their ports, and the certificates under "Temporal certificates" limit who can use them. The frontend asks for no certificate: whoever reaches it can start, signal and stop every workflow. The policies need a cluster network that enforces NetworkPolicies, and they do not limit `kubectl port-forward`. The policies select the servers by labels from their Deployments' immutable selectors, so during an upgrade they cover the old pods as well as the new ones. The exception is a changed `temporal.nameOverride`, which changes those labels: no policy covers the old pods until they are gone.
 
 The Temporal Deployments and Jobs accept `nodeSelector`, `tolerations`, `affinity` and `podAnnotations` under `temporal.server` and `temporal.schema`.
 
 ## Temporal configuration changes
 
-Temporal's servers read their configuration file only at start. The `checksum/config` annotation on the pods of the four server Deployments is the SHA-256 of the rendered `templates/temporal-config.yaml`, so a deploy that changes a setting in it restarts them. A `checksum/config` under `temporal.server.podAnnotations` has no effect. While the servers restart, workflows wait and then continue, because their state is in PostgreSQL. A step whose result could not be delivered in that time can run again.
+Temporal's servers read their configuration file only at start. The two ConfigMaps `<temporal>-config-<hash>` and `<temporal>-dynamic-config-<hash>` are immutable and named after their content, so a deploy that changes a setting restarts the four servers, and a new pod never starts with an outdated copy that its node still holds. While the servers restart, Temporal is interrupted (see "Interruption" under "Temporal certificates"). Workflows wait and then continue, because their state is in PostgreSQL. A step whose result could not be delivered in that time can run again.
 
-The first deploy that adds this annotation to an existing installation restarts the four servers once.
-
-The checksum does not cover the PostgreSQL password or CA. After either is rotated, neither the rotation nor a deploy restarts Temporal by itself. The servers get the password as an environment variable at start, so they keep the old one, and new database connections fail. Restart them once PostgreSQL uses the new password or certificate (with `temporal.nameOverride`, use that name instead of `temporal`):
+A new PostgreSQL password or CA is not such a setting. After either is rotated, neither the rotation nor a deploy restarts Temporal by itself. The servers get the password as an environment variable at start, so they keep the old one, and new database connections fail. Restart them once PostgreSQL uses the new password or certificate (with `temporal.nameOverride`, use that name instead of `temporal`):
 
 ```sh
 kubectl rollout restart -n <ns> deployment \
   -l app.kubernetes.io/name=temporal,app.kubernetes.io/instance=<release>
+```
+
+## Temporal certificates
+
+Temporal's four servers accept only each other on their internal gRPC ports (history 7234, matching 7235) and on the membership ports (6933, 6934, 6935, 6939). These ports are encrypted and require a certificate from a private CA. [ADR 012](../../docs/adr/012-temporal-access.md) gives the reasons.
+
+The chart makes the CA and one certificate for all four servers, also with `global.tls.useOcpServingCert: true`. They are in the Secret `<temporal>-internode-tls-<hash>` (`ca.crt`, `tls.crt`, `tls.key`), where `<temporal>` is the base name of the Temporal objects, for example `platform-temporal`, and the hash stands for `temporal.tls.revision` and the name in the certificate. The CA's private key is stored nowhere. A deploy keeps an existing certificate. **Whoever can read this Secret and reach these ports, also with `kubectl port-forward`, controls Temporal completely.** Never give both rights to a role that is not an administrator. **Helm's release history contains the servers' private key too:** each release is a Secret `sh.helm.release.v1.<release>.v<number>` with everything the chart rendered, and Helm keeps the last ten. Treat these Secrets, `helm get manifest` and an unredacted dry run like the key itself.
+
+**What is not protected yet.** The frontend's ports, 7233 (gRPC) and 7243 (HTTP), are not encrypted and ask for no certificate. The workers, Temporal's namespace Job and Temporal's own worker server call the frontend over them. Whoever reaches the frontend, also with `kubectl port-forward`, can do everything in Temporal, including its admin calls, without the Secret. The metrics port (9090) is not encrypted either, and the profiling port (7936) listens only inside the pod, where `kubectl port-forward` still reaches it.
+
+**Expiry.** Certificate and CA are valid for 10 years and are not renewed by themselves. Temporal's servers log a warning from 90 days and an error from 30 days before. To read the date, look up the Secret's name with the first command and put it into the second:
+
+```sh
+kubectl get secret -n <ns> -o name | grep -- -internode-tls-
+kubectl get -n <ns> <name from above> -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -enddate
+```
+
+**Renewal.** Raise `temporal.tls.revision` in your values and deploy. Do the same when the key may have leaked: the servers trust only the new CA after the restart. Keep the new number in your values, and always raise it to a number that you have never used. This also repairs a Secret whose contents were damaged by hand, which a deploy does not notice by itself. Do not delete the Secret to renew it: the new one would have the same name, and a node may still hand a new pod the old copy.
+
+**After a failed deploy.** Helm deletes the old Secret and ConfigMaps once it has applied all new objects, even if the deploy then times out. Later deploys do not know the ones that a failed deploy created. After the next successful deploy, list them with `kubectl get secrets,configmaps -n <ns> -l app.kubernetes.io/instance=<release> -o name | grep -E -- '-(internode-tls|config|dynamic-config)-[0-9a-f]{10}$'`. The four server Deployments name the three that are in use, or none after the way back; delete the others. A leftover Secret still holds its key, and a deploy with its revision number would use that certificate again. Do not go back to the earlier revision number either: Helm has already deleted its Secret, so a new certificate would get the old name.
+
+**Interruption.** Every deploy that changes the server pods interrupts Temporal: the first one with these certificates and every renewal, but also a new image or setting. Each old pod is told to stop before its successor starts (`maxSurge: 0`). With one replica per server, expect one to three minutes without Temporal. Servers with different certificates cannot reach each other. With `temporal.server.replicaCount` above 1, the first deploy and a renewal therefore split old and new pods into two separate groups until the last old pod is gone, so calls can fail in between. A new server can first try the addresses of servers that have just stopped, so it is normal that one or two of them restart once. The readiness check only sees an open port, so a deploy can report success up to a minute before Temporal works again. Workflows wait during that time and then continue. A step whose result could not be delivered can run again.
+
+**If the new servers cannot start.** This applies to every deploy that changes the server pods, for example to an image that cannot be pulled. With one replica per server the old pods have already stopped, so Temporal stays down until a deploy succeeds. Correct the values and deploy again. Workflows wait until then.
+
+**Way back.** Write down `temporal.tls.revision` and remove `temporal.tls` and `temporal.access` from your values, because a chart from before these certificates refuses both. Then deploy that chart with its images. This works only while both charts have the same database schema; otherwise the older image refuses to start (see "Schema migrations"). Deploying the old chart restarts the servers without encryption, with a similar interruption, and removes the Secret, unless the deploy that created it had failed (see "After a failed deploy"). When you return to a chart with certificates, set a revision above the one you wrote down, and see "Changing the generation". Do not use `helm rollback`: besides the reasons under "Schema migrations", it would bring back a certificate that a renewal has replaced. `kubectl rollout undo` does not work either, because the old pods need ConfigMaps and a Secret that Helm has deleted.
+
+A render without cluster access (`helm template`, or a GitOps tool that uses it) cannot read the existing Secret, so it makes a new certificate under the same name every time. A node may then still hand a new pod the old copy. That server cannot join the others, although Kubernetes shows it as ready. Restart all four server Deployments, with the command under "Temporal configuration changes", to repair it.
+
+## Tokens for Temporal
+
+**Temporal does not check tokens yet, and no pod uses one.** Whoever reaches the frontend still controls Temporal, as "Temporal certificates" says. The full profile already decides who can get a token, so that such tokens are worth something when Temporal starts to ask for them. [ADR 016](../../docs/adr/016-service-tokens.md) gives the reasons.
+
+Kubernetes signs tokens for ServiceAccounts, for any purpose (*audience*) that the requester names. A permission in Temporal is written into that audience:
+
+```text
+<temporal>-frontend.<ns>.svc/g1-<32 random digits>/default:write
+ address                     generation            Temporal namespace and role
+```
+
+An admission rule refuses every request for such a token unless account, permission and requester are on its lists. The rule is a `ValidatingAdmissionPolicy` with a binding of the same name, `<temporal>-tokens-<hash>`, called `<rule>` below. Both belong to the whole cluster, so whoever installs the chart needs the right to create these two kinds. Find the name with:
+
+```sh
+kubectl get validatingadmissionpolicy \
+  -l app.kubernetes.io/component=token-rule,app.kubernetes.io/instance=<release>
+```
+
+If a release in another namespace has the same name, this lists both rules. The one with your namespace in its annotation `agent-director.io/temporal-audience-prefix` is yours.
+
+**Who may have which permission.** All three are for the Temporal namespace in `workers.temporalNamespace`, and a token lives at most one hour.
+
+| ServiceAccount | Role | Who gets the token |
+|---|---|---|
+| `<fullname>-workers`, if `workers.enabled` | `write` | The kubelet, for a pod that runs with this account |
+| `<temporal>-namespace`, if `temporal.server.config.namespaces.create` | `admin` | The kubelet, for a pod that runs with this account |
+| `<temporal>-operator` | `admin` | People who may create tokens for this account. No ServiceAccount, so no install pipeline that runs as one, unless it may impersonate a person |
+
+`<fullname>-workers` also exists in the kind profile, which has no rule. Some rights are as powerful as the permissions themselves. Whoever may create or change pods or workloads in the platform's namespace, run commands in its pods, or replace the ConfigMaps and Secrets that they read, can use its accounts, so never run a sandbox there. A person who may create tokens there, for example with Kubernetes' role `edit`, can get the operator's. Whoever may impersonate a person or a node counts as that person or node.
+
+**Get the operator's token.** This prints it. Put your `workers.temporalNamespace` in place of `default`:
+
+```sh
+kubectl create token <temporal>-operator -n <ns> --duration 1h --audience "$(kubectl get \
+  validatingadmissionpolicy <rule> \
+  -o jsonpath='{.metadata.annotations.agent-director\.io/temporal-audience-prefix}')/default:admin"
+```
+
+A refusal names the rule: `… is forbidden: ValidatingAdmissionPolicy '<rule>' with binding '<rule>' denied request: …`. A pod whose token is refused stays in `ContainerCreating`, and its events show the same text.
+
+**Audiences that nobody in the cluster can get any more.** The rule refuses everything that starts with `<temporal>-frontend.<ns>.svc/` and is not on its lists. It also refuses every audience of the form `<name>:read`, `<name>:write`, `<name>:admin` or `<name>:worker`, in upper or lower case, when `<name>` has no `/` or `:`. Temporal would read such a text as a permission if its settings were ever incomplete. This also affects other programs, for example one that uses `repo:read`. Only `sandbox:read`, `sandbox:write`, `workspace:read` and `workspace:write` are let through, for OpenShell's logins. That is why `workers.temporalNamespace` must not be `sandbox` or `workspace`. It must not be `temporal-system` either, which is Temporal's own.
+
+**Changing `workers.temporalNamespace`.** The old namespace stays in Temporal with its workflows, but nobody can get a permission for it any more. Delete it in Temporal first if you do not need it.
+
+### Changing the generation
+
+A token cannot be withdrawn: not by deleting its pod, and not by deleting its account. The generation is the way to end all of them at once. Set `temporal.access.generation` to a number that you have never used and deploy. The chart then makes new random digits, and no older token fits any more. It keeps number and digits in the Secret `<temporal>-token-generation`, so a deploy with the same number changes nothing. Keep the new number in your values: a deploy that goes back to the old one makes new digits again.
+
+| Change the number after | Because |
+|---|---|
+| The first deploy with this rule, also after `temporal.enabled` was off or an older chart was installed | Helm creates the policy before its binding, and the binding needs about a second to work. The policy shows the generation. In that moment whoever may create tokens or pods, in any namespace, could get a token that is valid for years |
+| Someone changed or deleted the policy or its binding, even for a moment | The same |
+| A change of the frontend Service's name or namespace (`temporal.nameOverride`, `temporal.fullnameOverride`, `nameOverride`, `fullnameOverride`, the release) | No rule protected the new address before |
+| `helm rollback` (do not use it) or a restore of the cluster's state | Both bring back an older Secret with older digits. A number that equals the restored one changes nothing, so compare the policy's annotation before and after |
+| A token was stolen | It works for up to an hour otherwise |
+
+**Always use two deploys: first make sure that the rule is whole, then change the number.** In a single deploy someone could read the new generation and use it before the rule is back. Only a throw-away test cluster may skip this.
+
+Whoever may write Secrets in the platform's namespace could put digits of their choice into the Secret before the number changes. The Postgres operator has this right and needs it. It can also run commands in every pod there, so treat it like an administrator of this namespace. If you suspect someone who has or had the right, first make sure that they can write no more. Then delete the Secret `<temporal>-token-generation` right before the deploy that changes the number, because without it the chart always makes new digits.
+
+A changed number does not end a token with an audience like `temporal-system:admin` that was made while the rule was missing, because it contains no generation. Only a new signing key of the cluster does, once the old public key is no longer published.
+
+A render without cluster access (`helm template`, or a GitOps tool that uses it) cannot read the Secret, so every deploy makes a new generation and ends every token.
+
+### Is the rule whole?
+
+A successful Helm deploy does not prove it. Helm leaves in place what someone added to the rule by hand. What someone removed comes back without a word. A field that someone changed can make the deploy fail with an error that names the policy or its binding. The script compares the `spec` of both objects with the installed release and changes nothing:
+
+```sh
+tools/scripts/check-token-rule.sh <context> <release> <ns> <rule>
+```
+
+| Answer | Exit status | Meaning |
+|---|---|---|
+| `same` | 0 | Policy and binding are those of the installed release. After failed upgrades, those of the last successful one and of every failed one since then count too. So this does not show that a new number is active: compare the policy's annotation |
+| `different` | 10 | It names the object that is missing or changed, or says that policy and binding come from different revisions. Follow "Restoring the rule" |
+| `cannot read` | 11 | Not known, for example because the API server did not answer or the release holds no such rule. After a failed `helm rollback`, Helm may no longer record which revision is installed. Then deploy again before you run the script |
+
+Any other status means that the script itself failed. It sees only the present, not a change that was undone by hand or by a deploy. So run it **before** a deploy as well as after; no deploy command does it for you. The cluster's audit log shows a change that was undone, if the cluster keeps one. The script needs the rights of the installer, because the API server fills in default values in a dry run. It also needs a Helm release. Where a tool applies the output of `helm template`, it can only say `cannot read`. There, compare the `spec` of both live objects with the manifest that the tool applied, here and under "Restoring the rule", and skip step 1 there. In the policy the API server adds `matchPolicy: Equivalent`, an empty `namespaceSelector` and `objectSelector`, and `scope: "*"`; these are no change. If you render the chart anew for this, the 32 digits differ as well. Any other difference counts as `different`.
+
+### Restoring the rule
+
+Use one cluster for every command: `--context <context>` for `kubectl` and `--kube-context <context>` for `helm`. "Deploy" means the newest chart that you have deployed or tried to deploy, with its values, also when that deploy was cut off or failed, or when a `helm rollback` failed after it. Do not go back to an older chart here: the database schema may already be newer (see "Schema migrations").
+
+"Delete both" means `kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy <rule>`. Do it only where a step says so, and deploy right after it: until then the rule is missing. Step 6 ends the tokens with a generation that someone got in that time, so never leave it out.
+
+1. Look at `helm history <release> -n <ns>`. If the last revision is `pending-…` and no deploy is running, a deploy was cut off, and Helm refuses every further one. Remove Helm's record of this one revision with `kubectl delete secret -n <ns> sh.helm.release.v1.<release>.v<number>`, and deploy, with `helm upgrade --install` if it was the only revision. If this deploy fails because of the rule, go on with step 2. Do not use `helm rollback` or `helm uninstall` for it.
+2. Run the script. If it says `different` and names more than missing objects, delete both. If it says `cannot read`, remove the reason first; after a failed `helm rollback`, go on with step 3.
+3. Deploy. If this fails because of the policy or its binding, with a conflict or `is invalid`, delete both and deploy again. That can happen even after `same`, when someone had undone a change by hand. After any other error, delete nothing and remove its cause first.
+4. Run the script again. It must say `same`. If not, go back to step 2.
+5. Ask for an audience that is on no list. The answer must be a refusal that names the rule:
+
+   ```sh
+   kubectl create token <temporal>-operator -n <ns> --audience <temporal>-frontend.<ns>.svc/rule-check
+   ```
+
+6. Change the number in a second deploy. If this one fails with such an error, delete both, deploy again, and then use another new number in one more deploy, because the rule was missing for a moment.
+
+**In an emergency.** Almost every new pod in the cluster needs a token, and the rule looks at each request. If it ever keeps unrelated pods from starting, delete the binding with `kubectl delete validatingadmissionpolicybinding <rule>`. From then on whoever may create tokens or pods, in any namespace, can get any of them. The next deploy brings the binding back, and the problem with it. Restore the rule once the cause is gone.
+
+**Way back.** Remove `temporal.access` from your values, because a chart from before this rule refuses it, and deploy that chart. It removes the rule, the Secret and the three accounts, unless they are left over from a failed deploy. For an upgrade to a chart with the rule, do not use `--reuse-values`, which leaves the new setting out. Pass your values file or use `--reset-then-reuse-values`.
+
+**After a failed deploy.** After a failure Helm compares the next deploy with the last revision that it records as deployed, or with the failed one if there is none. So if a deploy that created a rule failed after an earlier one had succeeded, and you then go back to a chart or a name without that rule, Helm does not know it any more. The rule stays, with its Secret and accounts, and goes on refusing audiences in the whole cluster. A later uninstall does not remove it either, and deleting the namespace never removes a rule. The command at the top of this section lists the rules of every release with this name. Without the `instance` label it lists all of them. **Delete a leftover only after a deploy or an uninstall has succeeded.** Until then `helm get manifest` shows the failed release, and the rule that it does not name can be the one that still protects Temporal. After a successful deploy, the rule to keep is the one that `helm get manifest <release> -n <ns>` contains. Delete another one of this installation with:
+
+```sh
+kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy <rule>
+```
+
+After going back to a chart from before the rule, also delete the rest. No pod of that chart uses these accounts:
+
+```sh
+kubectl delete -n <ns> --ignore-not-found secret/<temporal>-token-generation serviceaccount/<temporal>-namespace \
+  serviceaccount/<temporal>-operator serviceaccount/<fullname>-workers
 ```
 
 ## Ingress
@@ -492,3 +632,40 @@ configuration, with these differences:
 Rate limiting (100 requests per 10 seconds per client) and body limits (10 MB for chat,
 1 MB elsewhere) apply before the WAF. Oversized requests get 413, or 500 when sent with
 chunked encoding.
+
+## Sandboxed Containers (Kata)
+
+`sandboxedContainers.enabled` is `false` by default: enabling or removing OpenShift
+Sandboxed Containers (`KataConfig`) reboots a single-node server, and no sandbox uses it.
+
+When `sandboxedContainers.enabled` is set to `true`, the chart renders the
+`openshift-sandboxed-containers-operator` `Namespace`, `OperatorGroup`, `Subscription`,
+and cluster-scoped `KataConfig` (`cluster-kataconfig`), each annotated with
+`helm.sh/resource-policy: keep` so a later upgrade with `sandboxedContainers.enabled=false`
+does not delete them or reboot the server.
+
+**Upgrading an existing installation that already has Kata.** On `helm upgrade`, Helm
+reads `helm.sh/resource-policy: keep` from the live object, not from the new chart
+(`helm uninstall` reads the stored release manifest, so `kubectl annotate` protects
+upgrades only). If this release owns any of the four live objects without that annotation
+and you upgrade with `sandboxedContainers.enabled=false`, template validation refuses the
+upgrade and prints the `kubectl annotate` commands to mark all four objects first:
+
+```sh
+kubectl annotate --overwrite namespace/openshift-sandboxed-containers-operator kataconfig.kataconfiguration.openshift.io/cluster-kataconfig helm.sh/resource-policy=keep
+kubectl annotate --overwrite -n openshift-sandboxed-containers-operator operatorgroup.operators.coreos.com/openshift-sandboxed-containers-operator subscription.operators.coreos.com/sandboxed-containers-operator helm.sh/resource-policy=keep
+```
+
+After annotating, re-run the upgrade; the four objects leave the release and Kata stays in
+place.
+
+**Removing a kept Kata installation.** Removing `KataConfig` reboots a single-node server;
+schedule a maintenance window first, then delete the objects in order and wait for
+`KataConfig` deletion to finish before removing the operator:
+
+```sh
+kubectl delete kataconfig.kataconfiguration.openshift.io/cluster-kataconfig
+kubectl wait --for=delete kataconfig.kataconfiguration.openshift.io/cluster-kataconfig --timeout=30m
+kubectl delete -n openshift-sandboxed-containers-operator subscription.operators.coreos.com/sandboxed-containers-operator operatorgroup.operators.coreos.com/openshift-sandboxed-containers-operator
+kubectl delete namespace/openshift-sandboxed-containers-operator
+```

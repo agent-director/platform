@@ -611,13 +611,15 @@ def _seed_every_value(
             **more,
         }
 
-    # Only an operator may pick a lighter profile than ``full``.
+    # Only operator, external_event and schedule tasks may pick a lighter profile than ``full``.
     tasks = [
         *(task(task_origin=origin) for origin in enums.TASK_ORIGIN.values),
         *(
             task(workflow_profile=profile, workflow_profile_overridden_by_user_id=alice)
             for profile in enums.WORKFLOW_PROFILE.values
         ),
+        task(task_origin="external_event", workflow_profile="oneshot"),
+        task(task_origin="schedule", workflow_profile="outline"),
         *(task(change_class=change) for change in enums.CHANGE_CLASS.values),
         *(
             task(

@@ -250,7 +250,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List the global credentials, without their secrets */
+        /** List the global credentials that a model can use, without their secrets */
         get: operations["listCredentials"];
         put?: never;
         post?: never;
@@ -876,7 +876,7 @@ export interface components {
             rotated_at: string | null;
             /**
              * Scope
-             * @description Credentials of a single project are not listed.
+             * @description Credentials of a single project are not listed, and neither are those of an outside account or made for an integration, which a model cannot use.
              * @constant
              */
             scope: "global";
@@ -1077,7 +1077,7 @@ export interface components {
         ImportRequestCreate: {
             /**
              * Allow Role Grants
-             * @description Accept a bundle that holds grants, which are the rows that `role_grants` of a dry run lists. New viewers and project members who are not admins do not need it. False with `apply`: the importer refuses a bundle that holds any grant, and writes nothing.
+             * @description Accept a bundle that holds grants, which are the rows that `role_grants` of a dry run lists. New viewers and project members who are not admins do not need it, nor do the other rows that `role_grants` names as no grants. False with `apply`: the importer refuses a bundle that holds any grant, and writes nothing.
              * @default false
              */
             allow_role_grants?: boolean;
@@ -1138,7 +1138,7 @@ export interface components {
             kind: "import";
             /**
              * Role Grants
-             * @description Every row that gives someone privileged access: a user who is a platform admin or operator or the break-glass user; a project admin; an identity that is linked to an existing user, or is verified and linked to a new user with a privileged role, or is a break-glass identity; and a row that adds or uses a credential. New viewers and project members who are not admins are no grants and show only in `counts`. The list is in the order of the importer, and is never shortened or redacted, because `role_grants_sha256` covers it.
+             * @description Every row that gives someone privileged access: a user who is a platform admin or operator or the break-glass user; a project admin; an identity that is linked to an existing user, or is verified and linked to a new user with a privileged role, or is a break-glass identity; a row that adds or uses a credential; a tool bound to an outside account; and a project that gets an area and then has more than one, so that its data may mix. New viewers and project members who are not admins, a tool bound without an account, a new account or area, the first area of a project, and a binding of an agent, block or workflow are no grants and show only in `counts`. The list is in the order of the importer, and is never shortened or redacted, because `role_grants_sha256` covers it.
              */
             role_grants: components["schemas"]["RoleGrant"][];
             /**
@@ -1163,7 +1163,7 @@ export interface components {
             definition: components["schemas"]["LogicalModelDefinition"];
             /**
              * Deployment Credentials
-             * @description The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one.
+             * @description The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one. A credential that belongs to an outside account, or was made for an integration, counts as missing.
              */
             deployment_credentials: (string | null)[];
             /**
@@ -1256,7 +1256,7 @@ export interface components {
             definition: components["schemas"]["LogicalModelDefinition"];
             /**
              * Deployment Credentials
-             * @description The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one.
+             * @description The slug of the global credential of each deployment, in the order of `definition.deployments`; null for a deployment without one. A credential that belongs to an outside account, or was made for an integration, counts as missing.
              */
             deployment_credentials: (string | null)[];
             /**
@@ -1716,14 +1716,14 @@ export interface components {
         };
         /**
          * RoleGrant
-         * @description One row of a bundle that gives someone privileged access.
+         * @description One grant: a row that gives someone privileged access, or a project that ends up with several areas.
          *
          *     `role_grants` of an import result says which rows count. `scope` tells which fields apply. A field that does not apply is null.
          */
         RoleGrant: {
             /**
              * Break Glass
-             * @description Whether the grant concerns the break-glass user or identity.
+             * @description Whether the grant concerns the break-glass user or identity, also as the user whom the account of a tool or credential represents.
              */
             break_glass: boolean;
             /** Credential Id */
@@ -1735,12 +1735,12 @@ export interface components {
             credential_ref: string | null;
             /**
              * Identity
-             * @description The account that is linked to the user, as `<surface>:<id>`.
+             * @description The sign-in identity that is linked to the user, as `<surface>:<id>`.
              */
             identity: string | null;
             /**
              * Login
-             * @description The user who gains access; null for a credential.
+             * @description The user who gains access. In the scope `account`, for a tool bound to an account without a credential, the user whom the account represents, if any, and null for a project with several areas. Null in the scope `credential`: there `target.account.represents` names that user, if any.
              */
             login: string | null;
             /**
@@ -1750,7 +1750,7 @@ export interface components {
             memberships: string[] | null;
             /**
              * Project Owner
-             * @description The login of the owner of the project.
+             * @description The login of the owner of the project; set for a project admin and for a project with several areas.
              */
             project_owner: string | null;
             /** Project Slug */
@@ -1764,19 +1764,19 @@ export interface components {
              * Scope
              * @enum {string}
              */
-            scope: "platform" | "project" | "identity" | "credential";
+            scope: "platform" | "project" | "identity" | "credential" | "account";
             /** Tailnet */
             tailnet: string | null;
             /**
              * Target
-             * @description Where the credential is sent: the endpoint of a model deployment, or for a binding of an integration, the integration's slug and transport and the binding's configuration and access.
+             * @description Where the credential is sent or what the account is used for: the endpoint of a model deployment, or for a binding of an integration, the integration's slug and transport, the binding's configuration and access, and the `account` with its id, slug, provider, kind, area and the login it represents. For a credential itself, the `account` it belongs to, if any. For a project with several areas, the slugs of all its `areas` after the import.
              */
             target: {
                 [key: string]: components["schemas"]["JsonValue"];
             } | null;
             /**
              * Used By
-             * @description The row that sends the credential somewhere, as `<table>:<key>`; null for the credential itself.
+             * @description The row that sends the credential somewhere or uses the account, as `<table>:<key>`; null for the credential itself and for a project with several areas.
              */
             used_by: string | null;
             /**

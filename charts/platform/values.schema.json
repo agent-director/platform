@@ -549,7 +549,8 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 46,
-          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+          "not": { "enum": ["temporal-system", "sandbox", "workspace"] }
         },
         "taskQueue": { "type": "string", "minLength": 1 },
         "health": {
@@ -628,6 +629,8 @@
         "enabled",
         "fullnameOverride",
         "nameOverride",
+        "tls",
+        "access",
         "server",
         "admintools",
         "schema"
@@ -636,6 +639,22 @@
         "enabled": { "type": "boolean" },
         "fullnameOverride": { "type": "string" },
         "nameOverride": { "type": "string" },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["revision"],
+          "properties": {
+            "revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+          }
+        },
+        "access": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["generation"],
+          "properties": {
+            "generation": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+          }
+        },
         "server": {
           "type": "object",
           "additionalProperties": false,
@@ -757,7 +776,10 @@
       "additionalProperties": false,
       "required": ["enabled", "channel", "checkNodeEligibility"],
       "properties": {
-        "enabled": { "type": "boolean" },
+        "enabled": {
+          "type": "boolean",
+          "description": "Install OpenShift Sandboxed Containers (Kata). Off by default: switching it on or off reboots a single-node server, and no sandbox uses it."
+        },
         "channel": { "type": "string", "minLength": 1 },
         "checkNodeEligibility": { "type": "boolean" }
       }

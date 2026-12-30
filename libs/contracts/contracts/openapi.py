@@ -381,6 +381,10 @@ def resolve_examples(
     uses the shared `_errors/<status>.json`, or `_errors/403.csrf_failed.json`
     for the 403 of an unsafe route.
 
+    The primary 422 of a route with a path parameter shows an invalid path. When such a
+    route also has a query or a body, the shared 422 is its variant `body`,
+    unless the route has a file of its own for that variant.
+
     Raises `ContractError` naming every status with a JSON body that has no
     example, and every file that no route uses.
     """
@@ -407,6 +411,13 @@ def resolve_examples(
                 found[str(status)] = primary
             else:
                 problems.append(f"missing example: {route.operation_id} {status}")
+            has_input = route.query is not None or route.request is not None
+            if status == 422 and route.path_params is not None and has_input:
+                shared = _shared_error(route, status)
+                if shared in available:
+                    found["422.body"] = shared
+                elif "body" not in variants.get(stem, {}):
+                    problems.append(f"missing example: {route.operation_id} 422.body")
             for variant, name in variants.get(stem, {}).items():
                 found[f"{status}.{variant}"] = name
         used.update(found.values())

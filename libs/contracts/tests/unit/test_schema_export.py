@@ -138,6 +138,15 @@ def test_one_of_sits_on_the_node_and_transport_definitions() -> None:
     assert transport[1]["properties"]["image"] == {"type": "null"}
 
 
+def test_integration_schema_allows_a_provider_only_on_the_platform() -> None:
+    integration = _load("integration.json")
+    assert integration["if"] == {
+        "properties": {"provider": {"not": {"type": "null"}}},
+        "required": ["provider"],
+    }
+    assert integration["then"] == {"properties": {"kind": {"const": "platform_mcp"}}}
+
+
 def test_deployment_schema_requires_api_base_with_query_params() -> None:
     deployment = _load("logical-model.json")["$defs"]["ModelDeployment"]
     assert deployment["if"] == {

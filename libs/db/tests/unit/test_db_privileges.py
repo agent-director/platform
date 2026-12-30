@@ -187,10 +187,11 @@ def privilege_violations(connection: "psycopg.Connection[Any]") -> list[str]:
     # The worker role holds the privileges its listing names on the tables the
     # listing names, and nothing on any other table, view or sequence. A
     # privilege on some columns only is no table privilege.
+    worker_tables = helpers.merged_tables(helpers.WORKER_TABLES)
     for privilege in TABLE_PRIVILEGES:
         listed = {
             table
-            for table, privileges in helpers.WORKER_TABLES.items()
+            for table, privileges in worker_tables.items()
             if privilege in privileges
         }
         if privilege == "SELECT":
@@ -226,7 +227,7 @@ def privilege_violations(connection: "psycopg.Connection[Any]") -> list[str]:
     for index, privilege in enumerate(COLUMN_PRIVILEGES, start=2):
         held_columns = {(row[0], row[1]) for row in columns if row[index]}
         listed_columns: set[tuple[str, str]] = set()
-        for table, entries in helpers.WORKER_TABLES.items():
+        for table, entries in worker_tables.items():
             for entry in entries:
                 if isinstance(entry, helpers.ColumnPrivilege):
                     if entry.privilege == privilege:
@@ -987,9 +988,9 @@ EXPECTED_WORKER_RELATION_PRIVILEGES = {
 }
 
 # Every column privilege the worker role holds at head, written out: it reads
-# every column of a project's integration binding but ``credential_id``, inserts
-# its runs and events without the import fields and updates five columns of a
-# run.
+# every column of a project's integration binding but ``account_id`` and
+# ``credential_id``, inserts its runs and events without the import fields and
+# updates five columns of a run.
 EXPECTED_WORKER_COLUMN_PRIVILEGES = {
     *(
         ("project_integration_bindings", column, "SELECT")
@@ -1000,6 +1001,7 @@ EXPECTED_WORKER_COLUMN_PRIVILEGES = {
             "integration_id",
             "name",
             "access",
+            "credential_set",
             "auto_created",
             "config",
             "version",
@@ -1305,6 +1307,10 @@ _EVENT_VALUES = (
     "statement",
     [
         "SELECT credential_id FROM project_integration_bindings",
+        "SELECT account_id FROM project_integration_bindings",
+        "SELECT id FROM outside_accounts",
+        "SELECT id FROM data_areas",
+        "SELECT project_id FROM project_areas",
         "SELECT * FROM project_integration_bindings",
         "SELECT id FROM project_integration_bindings WHERE credential_id IS NULL",
         "UPDATE project_integration_bindings SET config = '{}'",

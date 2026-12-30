@@ -21,7 +21,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -33,8 +33,8 @@ export const EXAMPLES: Readonly<
       "code": "conflict"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -55,7 +55,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -63,8 +63,8 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -83,7 +83,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -95,8 +95,8 @@ export const EXAMPLES: Readonly<
       "code": "conflict"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -126,7 +126,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -138,8 +138,8 @@ export const EXAMPLES: Readonly<
       "code": "conflict"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "job_id: String should match pattern '^job-[a-z][a-z0-9]{23}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -173,7 +173,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "409": {
@@ -224,7 +224,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -304,7 +304,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "409": {
@@ -338,7 +338,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "409": {
@@ -381,7 +381,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "403.forbidden": {
@@ -411,7 +411,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -419,8 +419,8 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -433,7 +433,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -445,8 +445,8 @@ export const EXAMPLES: Readonly<
       "code": "conflict"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -459,7 +459,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -471,8 +471,8 @@ export const EXAMPLES: Readonly<
       "code": "conflict"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "slug: String should match pattern '^[a-z0-9][a-z0-9-]{0,62}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -485,7 +485,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -497,8 +497,8 @@ export const EXAMPLES: Readonly<
       "code": "conflict"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "user_id: String should match pattern '^user-[a-z][a-z0-9]{23}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -527,8 +527,8 @@ export const EXAMPLES: Readonly<
       "code": "gone"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "job_id: String should match pattern '^job-[a-z][a-z0-9]{23}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -665,6 +665,10 @@ export const EXAMPLES: Readonly<
             "count": 2
           },
           {
+            "kind": "data_areas",
+            "count": 0
+          },
+          {
             "kind": "instruction_profiles",
             "count": 0
           },
@@ -685,7 +689,15 @@ export const EXAMPLES: Readonly<
             "count": 0
           },
           {
+            "kind": "outside_accounts",
+            "count": 0
+          },
+          {
             "kind": "project_agent_bindings",
+            "count": 0
+          },
+          {
+            "kind": "project_areas",
             "count": 0
           },
           {
@@ -817,6 +829,10 @@ export const EXAMPLES: Readonly<
             "count": 1
           },
           {
+            "kind": "data_areas",
+            "count": 0
+          },
+          {
             "kind": "instruction_profiles",
             "count": 0
           },
@@ -837,7 +853,15 @@ export const EXAMPLES: Readonly<
             "count": 0
           },
           {
+            "kind": "outside_accounts",
+            "count": 0
+          },
+          {
             "kind": "project_agent_bindings",
+            "count": 0
+          },
+          {
+            "kind": "project_areas",
             "count": 0
           },
           {
@@ -850,7 +874,7 @@ export const EXAMPLES: Readonly<
           },
           {
             "kind": "project_integration_bindings",
-            "count": 0
+            "count": 1
           },
           {
             "kind": "project_logical_model_bindings",
@@ -991,6 +1015,42 @@ export const EXAMPLES: Readonly<
             "target": null
           },
           {
+            "scope": "account",
+            "login": "bob@example.com",
+            "role": null,
+            "project_owner": null,
+            "project_slug": null,
+            "identity": null,
+            "tailnet": null,
+            "verified": null,
+            "memberships": null,
+            "break_glass": false,
+            "credential_ref": null,
+            "credential_id": null,
+            "used_by": "project_integration_bindings:alice@example.com/payments/tracker",
+            "target": {
+              "integration": "tracker",
+              "transport": {
+                "kind": "http",
+                "command": null,
+                "url": "https://mcp.example.com/tracker",
+                "query_params": {}
+              },
+              "config": {
+                "settings": {}
+              },
+              "access": "read",
+              "account": {
+                "id": "acct-aexample0000000000000001",
+                "slug": "bob-tracker",
+                "provider": "tracker",
+                "kind": "person",
+                "represents": "bob@example.com",
+                "area": "work"
+              }
+            }
+          },
+          {
             "scope": "project",
             "login": "dave@example.com",
             "role": "admin",
@@ -1023,7 +1083,7 @@ export const EXAMPLES: Readonly<
             "target": null
           }
         ],
-        "role_grants_sha256": "a99c049c51f632e6da494df4725ed33073b0ed3b05ffdf2dcf6f5e054b78eab4"
+        "role_grants_sha256": "22d25703fb19ece58496d293825150593c32689656e1f3cef9f2149a3da2f83a"
       }
     },
     "401": {
@@ -1039,8 +1099,8 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "job_id: String should match pattern '^job-[a-z][a-z0-9]{23}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -1363,8 +1423,8 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "slug: String should match pattern '^[a-z0-9][a-z0-9-]{0,62}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -1504,8 +1564,8 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "slug: String should match pattern '^[a-z0-9][a-z0-9-]{0,62}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -1548,8 +1608,8 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "slug: String should match pattern '^[a-z0-9][a-z0-9-]{0,62}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -1597,8 +1657,8 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "slug: String should match pattern '^[a-z0-9][a-z0-9-]{0,62}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -1627,8 +1687,8 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -1943,6 +2003,10 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
       "detail": "<unknown field>: Extra inputs are not permitted",
       "code": "validation_failed"
     },
@@ -2557,7 +2621,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -2569,6 +2633,10 @@ export const EXAMPLES: Readonly<
       "code": "conflict"
     },
     "422": {
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
       "detail": "<unknown field>: Extra inputs are not permitted",
       "code": "validation_failed"
     },
@@ -2594,7 +2662,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -2606,6 +2674,10 @@ export const EXAMPLES: Readonly<
       "code": "conflict"
     },
     "422": {
+      "code": "validation_failed",
+      "detail": "user_id: String should match pattern '^user-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
       "detail": "<unknown field>: Extra inputs are not permitted",
       "code": "validation_failed"
     },
@@ -2827,6 +2899,10 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
       "detail": "<unknown field>: Extra inputs are not permitted",
       "code": "validation_failed"
     },
@@ -3045,6 +3121,10 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
       "detail": "<unknown field>: Extra inputs are not permitted",
       "code": "validation_failed"
     },
@@ -3153,8 +3233,8 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "user_id: String should match pattern '^user-[a-z][a-z0-9]{23}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -3283,7 +3363,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3295,6 +3375,10 @@ export const EXAMPLES: Readonly<
       "code": "conflict"
     },
     "422": {
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
       "detail": "<unknown field>: Extra inputs are not permitted",
       "code": "validation_failed"
     },
@@ -3313,7 +3397,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "429": {
@@ -3327,7 +3411,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3335,8 +3419,8 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -3400,7 +3484,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3412,6 +3496,10 @@ export const EXAMPLES: Readonly<
       "code": "conflict"
     },
     "422": {
+      "code": "validation_failed",
+      "detail": "slug: String should match pattern '^[a-z0-9][a-z0-9-]{0,62}$'"
+    },
+    "422.body": {
       "detail": "<unknown field>: Extra inputs are not permitted",
       "code": "validation_failed"
     },
@@ -3442,7 +3530,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3454,6 +3542,10 @@ export const EXAMPLES: Readonly<
       "code": "conflict"
     },
     "422": {
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
       "detail": "<unknown field>: Extra inputs are not permitted",
       "code": "validation_failed"
     },
@@ -3489,7 +3581,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3501,6 +3593,10 @@ export const EXAMPLES: Readonly<
       "code": "conflict"
     },
     "422": {
+      "code": "validation_failed",
+      "detail": "user_id: String should match pattern '^user-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
       "detail": "<unknown field>: Extra inputs are not permitted",
       "code": "validation_failed"
     },
@@ -3525,7 +3621,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "409": {
@@ -3562,7 +3658,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3574,8 +3670,8 @@ export const EXAMPLES: Readonly<
       "code": "conflict"
     },
     "422": {
-      "detail": "<unknown field>: Extra inputs are not permitted",
-      "code": "validation_failed"
+      "code": "validation_failed",
+      "detail": "user_id: String should match pattern '^user-[a-z][a-z0-9]{23}$'"
     },
     "429": {
       "detail": "too many requests",
@@ -3592,7 +3688,7 @@ export const EXAMPLES: Readonly<
       "code": "unauthenticated"
     },
     "403": {
-      "detail": "the X-Platform-CSRF header is missing or wrong",
+      "detail": "CSRF verification failed",
       "code": "csrf_failed"
     },
     "404": {
@@ -3600,6 +3696,10 @@ export const EXAMPLES: Readonly<
       "code": "not_found"
     },
     "422": {
+      "code": "validation_failed",
+      "detail": "project_id: String should match pattern '^project-[a-z][a-z0-9]{23}$'"
+    },
+    "422.body": {
       "detail": "<unknown field>: Extra inputs are not permitted",
       "code": "validation_failed"
     },

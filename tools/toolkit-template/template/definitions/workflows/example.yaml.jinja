@@ -37,13 +37,33 @@ nodes:
 #      text: Summarize this sentence.
 
 # Optional. Edges join nodes by key. `from` and `to` must each name a node of this
-# workflow, so the example below adds a second node first. `condition` is optional
-# text of at most 4096 characters; the platform defines what it means, so a value
-# that passes validation can still be refused when the workflow is used. Edges
-# that leave one node keep the order written.
+# workflow, so the example below adds a second node first. Edges that leave one
+# node keep the order written.
+#
+# `condition` is optional, at most 4096 characters. Without it, an edge is followed
+# when the step it comes from succeeded. A condition compares the step's `status`
+# with 'succeeded' or 'failed', for example `status == 'failed'`, or a field of its
+# output with text in quotes, a number, `true`, `false` or `null`, for example
+# `output.verdict == 'approve'`. The operators are `==` and `!=`, and for fields
+# with numbers or text also `<`, `<=`, `>` and `>=`. A field that holds true or false
+# can stand on its own: `output.ok`. A name with a hyphen goes in brackets:
+# `output['run-tests'].ok`. Combine comparisons with `&&` (and) and `||` (or), group
+# them with `( )`, and negate one with `!( )` (not). Functions, arithmetic and
+# comparing two fields are refused.
+#
+# A missing field equals `null` and nothing else, and nobody checks that the name is
+# right. So `!=` with any value but `null` holds for a missing field; the example below
+# checks for `null` first. On its own or with `<`, `<=`, `>` or `>=`, a missing field is
+# an error during the run, unless another part of `&&` or `||` decides.
+#
+# A condition that does not name `status` is followed only after success. Each edge is
+# decided on its own, so several edges can be followed. Put a condition in double quotes
+# when it starts with `!` or holds ` #` or `: `, because YAML gives them a meaning, and
+# use single quotes inside it.
 #  - key: review
 #    kind: block
 #    block: {{ project_slug }}-block
 #edges:
 #  - from: summarize
 #    to: review
+#    condition: output.summary != null && output.summary != ''

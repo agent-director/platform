@@ -9,9 +9,8 @@
 {{- $roles := include "platform.temporalRoles" . | fromJsonArray -}}
 {{- $frontend := first $roles -}}
 {{- $metricsPort := include "platform.temporalMetricsPort" . | int -}}
-{{- /* The servers read config_template.yaml only at start. The checksum comes first in the merge, so podAnnotations cannot replace it. */ -}}
-{{- $configChecksum := include (print $.Template.BasePath "/temporal-config.yaml") . | sha256sum -}}
-{{- $serverAnnotations := merge (dict "checksum/config" $configChecksum) (deepCopy .Values.temporal.server.podAnnotations) -}}
+{{- /* The servers read their certificates only at start, and the Secret can change under the same name. The checksum comes first in the merge, so podAnnotations cannot replace it. */ -}}
+{{- $serverAnnotations := merge (dict "checksum/temporal-tls" (include "platform.temporalInternodeTLSChecksum" .)) (deepCopy .Values.temporal.server.podAnnotations) -}}
 {{- $schemaStores := list
   (dict "name" "setup-default-store" "database" "temporal" "dir" "temporal")
   (dict "name" "setup-visibility-store" "database" "temporal_visibility" "dir" "visibility")
@@ -76,6 +75,13 @@ metadata:
     {{- include "platform.temporalLabels" (dict "root" $ "component" $role.name) | nindent 4 }}
 spec:
   replicas: {{ $.Values.temporal.server.replicaCount }}
+  # Servers with different certificates cannot form one cluster, so the old pod is told to stop first. Kubernetes refuses
+  # `Recreate` on a Deployment that was installed with the default strategy.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       {{- include "platform.temporalLabels" (dict "root" $ "component" $role.name) | nindent 6 }}
@@ -159,6 +165,9 @@ spec:
             - name: dynamic-config
               mountPath: /etc/temporal/dynamic_config
               readOnly: true
+            - name: internode-tls
+              mountPath: {{ include "platform.temporalInternodeTLSPath" $ }}
+              readOnly: true
             - name: db-trust
               mountPath: /etc/db-trust
               readOnly: true
@@ -170,10 +179,14 @@ spec:
             sizeLimit: 128Mi
         - name: config
           configMap:
-            name: {{ $temporalFullname }}-config
+            name: {{ include "platform.temporalConfigName" $ }}
         - name: dynamic-config
           configMap:
-            name: {{ $temporalFullname }}-dynamic-config
+            name: {{ include "platform.temporalDynamicConfigName" $ }}
+        - name: internode-tls
+          secret:
+            secretName: {{ include "platform.temporalInternodeTLSSecret" $ }}
+            defaultMode: 0440
         {{- include "platform.temporalDbTrustVolumes" $ | nindent 8 }}
 {{ end -}}
 ---

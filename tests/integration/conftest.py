@@ -856,6 +856,50 @@ def wait_pod_phase(
             process.wait()
 
 
+def long_tool(
+    *arguments: str, timeout: int, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    """``run_tool`` for a long command. A failure shows what the command printed."""
+    result = subprocess.run(
+        ["mise", "exec", "--", *arguments],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if check and result.returncode != 0:
+        raise AssertionError(
+            f"exit {result.returncode}\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+        )
+    return result
+
+
+def helm_upgrade(
+    contract: ClusterContract, chart_dir: str, *settings: str, timeout: int = 900
+) -> None:
+    """Upgrade the platform release with its own values and these settings, and wait until it is ready."""
+    long_tool(
+        "helm",
+        "upgrade",
+        contract.release,
+        chart_dir,
+        "--namespace",
+        contract.namespace,
+        "--kube-context",
+        contract.context,
+        "--kubeconfig",
+        contract.kubeconfig,
+        "--reset-then-reuse-values",
+        *settings,
+        "--wait",
+        "--wait-for-jobs",
+        "--timeout",
+        f"{timeout}s",
+        timeout=timeout + 60,
+    )
+
+
 def migrator_pod_spec(
     integration_env: IntegrationEnvironment,
     deployment: str,

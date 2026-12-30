@@ -22,6 +22,7 @@ import pytest
 import yaml
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
+from cryptography.x509.oid import ExtendedKeyUsageOID
 
 Manifest = dict[str, Any]
 Setting = str | int | bool | None
@@ -257,7 +258,7 @@ def test_temporal_config_uses_sql_datastores_with_password_command(
             "temporal.server.frontend.service.port": 7338,
         },
     )
-    config = resource(documents, "ConfigMap", "control-plane-temporal-config")
+    config = temporal_config_map(documents, "config")
     rendered_config = config["data"]["config_template.yaml"]
     for expected in (
         "defaultStore: default",
@@ -383,12 +384,36 @@ TEMPORAL_CREDENTIAL = f"temporal.{RELEASE}-db.credentials.postgresql.acid.zalan.
 TEMPORAL_SECRET_REF = {"secretKeyRef": {"name": TEMPORAL_CREDENTIAL, "key": "password"}}
 
 
+def names_mentioning(documents: list[Manifest], text: str) -> list[str]:
+    """Names only: an assertion on the documents themselves would print their Secrets when it fails."""
+    return [
+        f"{document['kind']} {document['metadata']['name']}"
+        for document in documents
+        if text in json.dumps(document)
+    ]
+
+
 def names_of(documents: list[Manifest], kind: str) -> set[str]:
     return {
         document["metadata"]["name"]
         for document in documents
         if document["kind"] == kind
     }
+
+
+def hashed(documents: list[Manifest], kind: str, stem: str) -> Manifest:
+    """The one object of this kind that is named <temporal>-<stem>-<hash>."""
+    name = re.compile(rf"\S*temporal-{stem}-[0-9a-f]{{10}}")
+    (found,) = (
+        document
+        for document in documents
+        if document["kind"] == kind and name.fullmatch(document["metadata"]["name"])
+    )
+    return found
+
+
+def temporal_config_map(documents: list[Manifest], stem: str) -> Manifest:
+    return hashed(documents, "ConfigMap", stem)
 
 
 def temporal_deployments(documents: list[Manifest]) -> dict[str, Manifest]:
@@ -429,9 +454,7 @@ def frontend_services(documents: list[Manifest]) -> tuple[Manifest, Manifest]:
 
 def test_temporal_server_deployments_contract(chart_dir: str) -> None:
     documents = render(Path(chart_dir))
-    config = resource(documents, "ConfigMap", f"{RELEASE}-temporal-config")["data"][
-        "config_template.yaml"
-    ]
+    config = temporal_config_map(documents, "config")["data"]["config_template.yaml"]
     deployments = temporal_deployments(documents)
     assert set(deployments) == set(TEMPORAL_ROLES)
     assert 'env "POD_IP"' in config
@@ -626,43 +649,256 @@ def test_temporal_scheduling_values_reach_their_own_pods(chart_dir: str) -> None
         assert template["spec"]["tolerations"] == values["tolerations"], name
         assert template["spec"]["affinity"] == values["affinity"], name
         annotations = dict(template["metadata"]["annotations"])
-        assert ("checksum/config" in annotations) is (group == "server"), name
-        annotations.pop("checksum/config", None)
+        assert ("checksum/temporal-tls" in annotations) is (group == "server"), name
+        annotations.pop("checksum/temporal-tls", None)
         assert annotations == values["podAnnotations"], name
 
 
-def temporal_config_checksums(documents: list[Manifest]) -> dict[str, str]:
-    return {
-        role: deployment["spec"]["template"]["metadata"]["annotations"][
-            "checksum/config"
-        ]
-        for role, deployment in temporal_deployments(documents).items()
+INTERNODE_NAME = "temporal-internode"
+PRIVATE_KEY_PEM = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL
+)
+
+
+def internode_data(documents: list[Manifest]) -> dict[str, bytes]:
+    data = hashed(documents, "Secret", "internode-tls")["data"]
+    return {key: base64.b64decode(value) for key, value in data.items()}
+
+
+def texts(value: object) -> Iterator[str]:
+    """Every string in a manifest, and its decoded form when it is base64."""
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from texts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from texts(item)
+    elif isinstance(value, str):
+        yield value
+        try:
+            yield base64.b64decode(value, validate=True).decode()
+        except ValueError:
+            pass
+
+
+def public_bytes(key: Any) -> bytes:
+    return key.public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+
+
+@pytest.mark.parametrize("ocp_serving_cert", [False, True])
+def test_temporal_internode_certificate_belongs_to_a_private_ca(
+    chart_dir: str, ocp_serving_cert: bool
+) -> None:
+    documents = render(
+        Path(chart_dir), {"global.tls.useOcpServingCert": ocp_serving_cert}
+    )
+    secret = hashed(documents, "Secret", "internode-tls")
+    assert secret["type"] == "kubernetes.io/tls"
+    # A changed server name must replace the certificate just as a raised revision does.
+    inputs = hashlib.sha256(f"1 {INTERNODE_NAME}".encode()).hexdigest()
+    assert secret["metadata"]["name"].endswith(f"-{inputs[:10]}")
+    data = internode_data(documents)
+    assert set(data) == {"ca.crt", "tls.crt", "tls.key"}
+    (ca,) = x509.load_pem_x509_certificates(data["ca.crt"])
+    (certificate,) = x509.load_pem_x509_certificates(data["tls.crt"])
+    certificate.verify_directly_issued_by(ca)
+    assert ca.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+    assert not certificate.extensions.get_extension_for_class(
+        x509.BasicConstraints
+    ).value.ca
+    names = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    assert list(names.value) == [x509.DNSName(INTERNODE_NAME)]
+    usages = certificate.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
+    assert set(usages.value) == {
+        ExtendedKeyUsageOID.SERVER_AUTH,
+        ExtendedKeyUsageOID.CLIENT_AUTH,
+    }
+    for item in (ca, certificate):
+        assert (item.not_valid_after_utc - item.not_valid_before_utc).days == 3650
+
+    # The Secret holds the certificate's own key. The CA's key is nowhere, and no other object repeats the first one.
+    key = serialization.load_pem_private_key(data["tls.key"], password=None)
+    assert public_bytes(key.public_key()) == public_bytes(certificate.public_key())
+    holders: list[tuple[str, str]] = []
+    for document in documents:
+        for text in texts(document):
+            for pem in PRIVATE_KEY_PEM.findall(text):
+                found = serialization.load_pem_private_key(pem.encode(), password=None)
+                public = public_bytes(found.public_key())
+                name = (document["kind"], document["metadata"]["name"])
+                assert public != public_bytes(ca.public_key()), name
+                if public == public_bytes(certificate.public_key()):
+                    holders.append(name)
+    assert holders == [("Secret", secret["metadata"]["name"])]
+
+
+def temporal_server_config(documents: list[Manifest]) -> Manifest:
+    data = temporal_config_map(documents, "config")["data"]
+    # The server fills in the pod's address before it reads the file as YAML.
+    return yaml.safe_load(
+        data["config_template.yaml"].replace('{{ env "POD_IP" | quote }}', "192.0.2.1")
+    )
+
+
+def test_temporal_servers_require_the_internode_certificate(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    config = temporal_server_config(documents)
+    tls = config["global"]["tls"]
+    server, client = tls["internode"]["server"], tls["internode"]["client"]
+    assert server["requireClientAuth"] is True
+    assert client["serverName"] == INTERNODE_NAME
+    assert "disableHostVerification" not in client
+    # The frontend's own port stays as it is, and a changed Secret must not reach running servers.
+    assert set(tls) == {"internode", "expirationChecks"}
+    # The only notice before the certificates expire: a warning from 90 days, an error from 30.
+    assert tls["expirationChecks"] == {
+        "warningWindow": "2160h",
+        "errorWindow": "720h",
+        "checkInterval": "24h",
+    }
+    dynamic = temporal_config_map(documents, "dynamic-config")
+    assert yaml.safe_load(dynamic["data"]["dynamic_config.yaml"]) == {
+        "system.enableRingpopTLS": [{"value": True}]
     }
 
 
-def test_temporal_servers_restart_when_their_configuration_changes(
-    chart_dir: str,
+def test_temporal_servers_stop_before_their_successors_start(chart_dir: str) -> None:
+    deployments = temporal_deployments(render(Path(chart_dir)))
+    assert set(deployments) == set(TEMPORAL_ROLES)
+    for role, deployment in deployments.items():
+        # The type is written out: Kubernetes refuses Recreate on an installed Deployment.
+        assert deployment["spec"]["strategy"] == {
+            "type": "RollingUpdate",
+            "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1},
+        }, role
+
+
+def test_only_temporal_servers_mount_the_internode_certificate(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    config = temporal_server_config(documents)
+    internode = config["global"]["tls"]["internode"]
+    server, client = internode["server"], internode["client"]
+    dynamic = temporal_config_map(documents, "dynamic-config")
+    # Without a configured file Temporal uses its defaults, which leave membership traffic unencrypted. It does not
+    # start when the configured file is missing.
+    dynamic_file = Path(config["dynamicConfigClient"]["filepath"])
+    assert dynamic_file.name in dynamic["data"]
+
+    secret_name = hashed(documents, "Secret", "internode-tls")["metadata"]["name"]
+    for role, deployment in temporal_deployments(documents).items():
+        pod = deployment["spec"]["template"]["spec"]
+        (volume,) = (
+            item
+            for item in pod["volumes"]
+            if item.get("secret", {}).get("secretName") == secret_name
+        )
+        assert volume["secret"]["defaultMode"] == 0o440
+        assert pod["securityContext"]["fsGroup"] == 10001
+        (container,) = pod["containers"]
+        mounts = {item["name"]: item for item in container["volumeMounts"]}
+        mount = mounts[volume["name"]]
+        assert mount["readOnly"] is True
+        (dynamic_volume,) = (
+            item["name"]
+            for item in pod["volumes"]
+            if item.get("configMap", {}).get("name") == dynamic["metadata"]["name"]
+        )
+        assert mounts[dynamic_volume]["mountPath"] == str(dynamic_file.parent), role
+        files = {f"{mount['mountPath']}/{key}" for key in internode_data(documents)}
+        assert {
+            server["certFile"],
+            server["keyFile"],
+            *server["clientCaFiles"],
+            *client["rootCaFiles"],
+        } == files, role
+    users = {
+        name
+        for name, template in pod_templates(documents).items()
+        if secret_name in json.dumps(template)
+    }
+    assert users == {f"{RELEASE}-temporal-{role}" for role in TEMPORAL_ROLES}
+
+
+def temporal_startup_inputs(documents: list[Manifest]) -> set[str]:
+    """The hashed names that every server mounts; each must exist in the same render."""
+    names = {kind: names_of(documents, kind) for kind in ("ConfigMap", "Secret")}
+    mounted: list[set[str]] = []
+    for deployment in temporal_deployments(documents).values():
+        found: set[str] = set()
+        for volume in deployment["spec"]["template"]["spec"]["volumes"]:
+            for kind, name in (
+                ("ConfigMap", volume.get("configMap", {}).get("name")),
+                ("Secret", volume.get("secret", {}).get("secretName")),
+            ):
+                if name and re.search(r"-[0-9a-f]{10}$", name):
+                    assert name in names[kind], name
+                    found.add(name)
+        mounted.append(found)
+    assert len(mounted) == len(TEMPORAL_ROLES)
+    assert all(found == mounted[0] for found in mounted)
+    assert len(mounted[0]) == 3
+    return mounted[0]
+
+
+def test_changed_temporal_startup_inputs_get_new_names(
+    chart_dir: str, tmp_path: Path
 ) -> None:
+    """A node may hand a new pod an outdated copy of an object whose name an older pod still uses."""
     chart = Path(chart_dir)
     documents = render(chart)
-    checksums = temporal_config_checksums(documents)
-    assert set(checksums) == set(TEMPORAL_ROLES)
-    (checksum,) = set(checksums.values())
-    assert re.fullmatch(r"[0-9a-f]{64}", checksum)
-    assert temporal_config_checksums(render(chart)) == checksums
-    changed = temporal_config_checksums(
-        render(chart, {"temporal.server.config.persistence.numHistoryShards": 8})
+    names = temporal_startup_inputs(documents)
+    assert temporal_startup_inputs(render(chart)) == names
+    shards = "temporal.server.config.persistence.numHistoryShards"
+    (changed,) = temporal_startup_inputs(render(chart, {shards: 8})) - names
+    assert "-temporal-config-" in changed
+    revision = "temporal.tls.revision"
+    (changed,) = temporal_startup_inputs(render(chart, {revision: 2})) - names
+    assert "-temporal-internode-tls-" in changed
+    # No value reaches the file that turns on membership encryption, so a copy of the chart changes it.
+    copy = shutil.copytree(chart, tmp_path / "platform")
+    template = copy / "templates" / "temporal-config.yaml"
+    source = template.read_text()
+    assert source.count("- value: true") == 1
+    template.write_text(source.replace("- value: true", "- value: false"))
+    (changed,) = temporal_startup_inputs(render(copy)) - names
+    assert "-temporal-dynamic-config-" in changed
+    for stem in ("config", "dynamic-config"):
+        config = temporal_config_map(documents, stem)
+        assert config["immutable"] is True
+        (text,) = config["data"].values()
+        assert text.strip()
+
+
+def test_the_kind_profile_has_no_internode_certificate(chart_dir: str) -> None:
+    documents = render_profile(chart_dir, "kind")
+    assert names_mentioning(documents, "internode") == []
+
+
+def internode_checksum(documents: list[Manifest]) -> str:
+    """The certificate checksum, which must be the same on all four servers."""
+    (checksum,) = {
+        deployment["spec"]["template"]["metadata"]["annotations"][
+            "checksum/temporal-tls"
+        ]
+        for deployment in temporal_deployments(documents).values()
+    }
+    return checksum
+
+
+def test_temporal_certificate_checksum_covers_public_certificates_only(
+    chart_dir: str,
+) -> None:
+    documents = render(
+        Path(chart_dir),
+        json_settings={
+            "temporal.server.podAnnotations": {"checksum/temporal-tls": "forged"}
+        },
     )
-    assert set(changed) == set(TEMPORAL_ROLES)
-    assert checksum not in changed.values()
-    forged = render(
-        chart,
-        json_settings={"temporal.server.podAnnotations": {"checksum/config": "forged"}},
-    )
-    assert temporal_config_checksums(forged) == checksums
-    for name, job in temporal_jobs(documents).items():
-        annotations = job["spec"]["template"]["metadata"].get("annotations", {})
-        assert "checksum/config" not in annotations, name
+    data = internode_data(documents)
+    public = hashlib.sha256(data["ca.crt"] + data["tls.crt"]).hexdigest()
+    assert internode_checksum(documents) == public
 
 
 def test_temporal_policies_cover_the_pods_an_upgrade_has_yet_to_replace(
@@ -718,7 +954,10 @@ def test_long_names_stay_within_limits_and_unique(
         for document in documents
     ]
     assert [item for item, count in Counter(identities).items() if count > 1] == []
-    assert [item for item in identities if len(item[2]) > 63] == []
+    # A ConfigMap or Secret name is neither a label nor a DNS label, so Kubernetes allows it 253 characters.
+    limits = {"ConfigMap": 253, "Secret": 253}
+    too_long = [item for item in identities if len(item[2]) > limits.get(item[0], 63)]
+    assert too_long == []
     ui_frontend, temporal_frontend = frontend_services(documents)
     assert ui_frontend["metadata"]["name"] != temporal_frontend["metadata"]["name"]
     address = (
@@ -827,28 +1066,22 @@ def test_temporal_name_overrides_flow_through_names_labels_and_selectors(
 
 
 @pytest.mark.parametrize(
-    "release,settings",
+    "settings",
     [
-        ("raven", {"nameOverride": "temporal"}),
-        ("raven", {"temporal.nameOverride": "platform"}),
-        ("raven", {"temporal.fullnameOverride": "raven-platform"}),
-        ("platform", {"temporal.nameOverride": "litellm"}),
-        ("platform", {"temporal.nameOverride": "caddy"}),
-        ("platform", {"temporal.fullnameOverride": "platform-caddy"}),
+        {"nameOverride": "temporal"},
+        {"temporal.nameOverride": "platform"},
+        {"temporal.fullnameOverride": "raven-platform"},
     ],
     ids=[
         "chart-name-override-equals-temporal",
         "temporal-name-equals-chart-name",
         "temporal-fullname-equals-ui-fullname",
-        "temporal-name-equals-component",
-        "temporal-name-prefix-of-component-config",
-        "temporal-fullname-prefix-of-component-config",
     ],
 )
 def test_temporal_names_that_collide_with_platform_names_are_rejected(
-    chart_dir: str, release: str, settings: dict[str, Setting]
+    chart_dir: str, settings: dict[str, Setting]
 ) -> None:
-    stderr = render_error(Path(chart_dir), settings, release=release)
+    stderr = render_error(Path(chart_dir), settings)
     assert "would collide with platform resources" in stderr
 
 
@@ -862,8 +1095,6 @@ def platform_components(chart: Path) -> set[str]:
 
 
 TEMPORAL_SUFFIXES = (
-    "config",
-    "dynamic-config",
     "frontend",
     "history",
     "matching",
@@ -872,6 +1103,9 @@ TEMPORAL_SUFFIXES = (
     "history-headless",
     "matching-headless",
     "worker-headless",
+    "namespace",
+    "operator",
+    "token-generation",
 )
 
 
@@ -896,8 +1130,11 @@ def test_no_temporal_override_collides_with_any_platform_component(
     chart = Path(chart_dir)
     components = platform_components(chart)
     assert {"caddy-config", "litellm-config", "unified-api"} <= components
+    assert collision_prone_temporal_names({"x-frontend"}) == {"x"}
     candidates = collision_prone_temporal_names(components)
-    assert {"", "caddy", "litellm"} <= candidates
+    assert "" in candidates
+    # `<ui>-caddy-config` and `<ui>-litellm-config` differ from Temporal's ConfigMaps only by the hash.
+    candidates |= {"caddy", "litellm"}
     for candidate in sorted(candidates):
         if form == "name-override":
             if not candidate:
@@ -1582,7 +1819,7 @@ def frontend_listeners(documents: list[Manifest]) -> list[int]:
     """Every port the Temporal frontend pod listens on, the configured pprof port included."""
     deployment = resource(documents, "Deployment", TEMPORAL_FRONTEND)
     (container,) = deployment["spec"]["template"]["spec"]["containers"]
-    config = resource(documents, "ConfigMap", f"{RELEASE}-temporal-config")["data"]
+    config = temporal_config_map(documents, "config")["data"]
     (pprof,) = re.findall(r"pprof:\n\s+port: (\d+)\n", config["config_template.yaml"])
     return [*(port["containerPort"] for port in container["ports"]), int(pprof)]
 
@@ -1647,7 +1884,7 @@ def test_litellm_is_off_unless_enabled(chart_dir: str, profile: str) -> None:
     documents = render_profile(chart_dir, profile)
     for kind in ("Deployment", "Service"):
         assert workload("litellm") not in names_of(documents, kind)
-    assert "berriai/litellm" not in json.dumps(documents)
+    assert names_mentioning(documents, "berriai/litellm") == []
     # The API still serves the model configuration from this file.
     assert workload("litellm-config") in names_of(documents, "ConfigMap")
 
@@ -1701,6 +1938,7 @@ PLATFORM_PORTS = (
 SUBSTRATE_PORTS = ("ateapi.service.port", "database.port", "rustfs.port")
 BAD_PORTS = (0, 65536)
 BAD_DNS_LABELS = ("Bad_Name", "-leading", "trailing-", "")
+REFUSED_TEMPORAL_NAMESPACES = ("temporal-system", "sandbox", "workspace", "a/b")
 
 
 def rejected(chart: str, key: str, *values: Setting) -> list[tuple[str, str, Setting]]:
@@ -1732,6 +1970,10 @@ INVALID_VALUE_CASES: list[tuple[str, str, Setting]] = [
     *(c for port in SUBSTRATE_PORTS for c in rejected(SUBSTRATE, port, *BAD_PORTS)),
     *rejected(PLATFORM, "database.port", 5544),
     *rejected(PLATFORM, "workers.temporalNamespace", *BAD_DNS_LABELS, "a" * 47),
+    # Temporal's own namespace, the two whose audiences the token rule lets through, and a slash, which ends the generation.
+    *rejected(PLATFORM, "workers.temporalNamespace", *REFUSED_TEMPORAL_NAMESPACES),
+    *rejected(PLATFORM, "temporal.tls.revision", 0, -1, "1.5", "one", 2**53),
+    *rejected(PLATFORM, "temporal.access.generation", 0, -1, "1.5", "one", 2**53),
     *rejected(PLATFORM, "workers.substrateNamespace", *BAD_DNS_LABELS, "a" * 64),
     *rejected(PLATFORM, "rustfs.substrateNamespace", *BAD_DNS_LABELS, "a" * 64),
     *rejected(PLATFORM, "rustfs.snapshotBucket", "Invalid_Bucket", "ab", "a" * 64),
@@ -1986,6 +2228,8 @@ def test_cross_field_validation_rejects_invalid_profiles(
         (PLATFORM, "unknownKey"),
         (PLATFORM, "unifiedApi.unknownKey"),
         (PLATFORM, "temporal.unknownKey"),
+        (PLATFORM, "temporal.tls.unknownKey"),
+        (PLATFORM, "temporal.access.unknownKey"),
         (SUBSTRATE, "unknownKey"),
         (SUBSTRATE, "ateapi.unknownKey"),
     ],
@@ -4341,15 +4585,13 @@ def test_backup_bucket_policy_lifecycle_and_mc_steps(chart_dir: str) -> None:
     }
     assert "put-bucket-lifecycle-configuration" in aws["args"][0]
 
+    values = yaml.safe_load((Path(chart_dir) / "values.yaml").read_text())
+    admin_image = values["rustfs"]["bucketInit"]["adminImage"]
+    assert admin_image.startswith("cgr.dev/chainguard/minio-client:latest@sha256:")
     steps = {step["name"]: step for step in pod["initContainers"]}
     assert list(steps) == ["mc-user-add", "mc-policy-create", "mc-policy-attach"]
     for step in steps.values():
-        assert step["image"].startswith(
-            "cgr.dev/chainguard/minio-client:latest@sha256:"
-        )
-        assert step["image"].endswith(
-            "42e12600bb3c827e81f6d65edd19d1f627f781963c614061b8b00d4453b02a86"
-        )
+        assert step["image"] == admin_image
         assert step["securityContext"]["readOnlyRootFilesystem"] is True
         step_env = environment(step)
         assert step_env["HOME"] == "/tmp" and step_env["MC_CONFIG_DIR"] == "/tmp/.mc"
@@ -4518,17 +4760,42 @@ def test_substrate_reaches_rustfs_over_https_with_the_platform_ca(
     assert custom_volume["configMap"]["items"][0]["key"] == "service-ca.crt"
 
 
+CLUSTER_SCOPED_KINDS = {
+    "ClusterRole",
+    "ClusterRoleBinding",
+    "CustomResourceDefinition",
+    "KataConfig",
+    "Namespace",
+    "ValidatingAdmissionPolicy",
+    "ValidatingAdmissionPolicyBinding",
+}
+STORED_KINDS = {
+    "Secret",
+    "ConfigMap",
+    "Namespace",
+    "OperatorGroup",
+    "Subscription",
+    "KataConfig",
+}
+CRD_GROUPS = {
+    "kataconfiguration.openshift.io",
+    "operators.coreos.com",
+}
+
+
 class FakeCluster:
-    """A loopback API server that holds Secrets and ConfigMaps for the templates' lookup calls."""
+    """A loopback API server that answers the templates' lookup calls."""
 
     def __init__(self, directory: Path) -> None:
         self.objects: dict[tuple[str, str], Manifest] = {}
+        self.rendered: dict[Path, set[tuple[str, str]]] = {}
         # What lookup asks for; upgrade adds every kind that the chart renders.
         self.kinds = {
             ("v1", "Secret"),
             ("v1", "ConfigMap"),
             ("v1", "Service"),
             ("v1", "Endpoints"),
+            ("v1", "Namespace"),
             ("apiextensions.k8s.io/v1", "CustomResourceDefinition"),
         }
         cluster = self
@@ -4603,7 +4870,7 @@ class FakeCluster:
                         "name": f"{kind.lower()}s",
                         "singularName": kind.lower(),
                         "kind": kind,
-                        "namespaced": True,
+                        "namespaced": kind not in CLUSTER_SCOPED_KINDS,
                         "verbs": ["get"],
                     }
                     for group_version, kind in sorted(self.kinds)
@@ -4612,9 +4879,18 @@ class FakeCluster:
             }
         if path in discovery:
             return 200, discovery[path]
-        kinds = {"secrets": "Secret", "configmaps": "ConfigMap"}
-        *_, plural, name = path.split("/")
-        found = self.objects.get((kinds.get(plural, plural), name))
+        plurals = {f"{kind.lower()}s": kind for _, kind in self.kinds}
+        parts = path.split("/")
+        plural, name = parts[-2], parts[-1]
+        kind_name = plurals.get(plural)
+        found = self.objects.get((kind_name, name)) if kind_name else None
+        if found is not None:
+            stored_ns = found.get("metadata", {}).get("namespace")
+            if stored_ns is not None and (
+                "namespaces" not in parts[:-2]
+                or parts[parts.index("namespaces") + 1] != stored_ns
+            ):
+                found = None
         if found is not None:
             return 200, found
         return 404, {
@@ -4627,7 +4903,7 @@ class FakeCluster:
 
     def store(self, documents: list[Manifest]) -> None:
         for document in documents:
-            if document["kind"] not in {"Secret", "ConfigMap"}:
+            if document["kind"] not in STORED_KINDS:
                 continue
             stored = json.loads(json.dumps(document))
             # Helm refuses to install over an object that it does not own.
@@ -4648,13 +4924,34 @@ class FakeCluster:
             self.objects[document["kind"], document["metadata"]["name"]] = stored
 
     def upgrade(self, chart: Path, settings: Mapping[str, Setting]) -> list[Manifest]:
-        self.kinds |= {
+        new_kinds = {
             (document["apiVersion"], document["kind"])
             for document in render(chart, settings)
         }
+        self.kinds |= new_kinds
+        for api_version, kind in new_kinds:
+            group = api_version.partition("/")[0]
+            if "/" in api_version and group in CRD_GROUPS:
+                crd_name = f"{kind.lower()}s.{group}"
+                self.objects.setdefault(
+                    ("CustomResourceDefinition", crd_name),
+                    {
+                        "apiVersion": "apiextensions.k8s.io/v1",
+                        "kind": "CustomResourceDefinition",
+                        "metadata": {"name": crd_name},
+                    },
+                )
         result = helm_template(chart, settings, kubeconfig=self.kubeconfig)
         assert result.returncode == 0, result.stderr
         documents = [item for item in yaml.safe_load_all(result.stdout) if item]
+        # Helm deletes what the chart no longer renders, unless the live object has resource-policy=keep.
+        rendered = {(item["kind"], item["metadata"]["name"]) for item in documents}
+        for identity in self.rendered.get(chart, set()) - rendered:
+            live = self.objects.get(identity)
+            annotations = (live or {}).get("metadata", {}).get("annotations", {})
+            if annotations.get("helm.sh/resource-policy") != "keep":
+                self.objects.pop(identity, None)
+        self.rendered[chart] = rendered
         self.store(documents)
         return documents
 
@@ -4749,6 +5046,62 @@ def test_ateapi_restarts_only_when_the_copied_rustfs_key_or_ca_changes(
     assert pod_template(changed, api) != pod_template(installed, api)
     controller = "raven-agent-substrate-atecontroller"
     assert pod_template(changed, controller) == pod_template(installed, controller)
+
+
+def test_temporal_certificate_is_kept_until_its_revision_is_raised(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    chart = Path(chart_dir)
+    revision = "temporal.tls.revision"
+    installed = cluster.upgrade(chart, {})
+    unchanged = cluster.upgrade(chart, {})
+    # Compared as booleans, so that a failure cannot print a key.
+    kept = internode_data(unchanged) == internode_data(installed)
+    assert kept
+    for role in TEMPORAL_ROLES:
+        name = f"{RELEASE}-temporal-{role}"
+        assert pod_template(unchanged, name) == pod_template(installed, name)
+
+    renewed = cluster.upgrade(chart, {revision: 2})
+    old, new = internode_data(installed), internode_data(renewed)
+    assert {key for key in new if new[key] != old[key]} == {
+        "ca.crt",
+        "tls.crt",
+        "tls.key",
+    }
+    assert internode_checksum(renewed) != internode_checksum(installed)
+    settled = cluster.upgrade(chart, {revision: 2})
+    kept = internode_data(settled) == new
+    assert kept
+    # Helm has deleted the Secret of the earlier revision, so going back to its number makes a new certificate.
+    lowered = internode_data(cluster.upgrade(chart, {revision: 1}))
+    assert all(lowered[key] not in {old[key], new[key]} for key in new)
+
+
+@pytest.mark.parametrize("missing", ["Secret", "data", "ca.crt", "tls.crt", "tls.key"])
+def test_an_incomplete_temporal_certificate_is_replaced_as_a_whole(
+    chart_dir: str, cluster: FakeCluster, missing: str
+) -> None:
+    chart = Path(chart_dir)
+    installed = cluster.upgrade(chart, {})
+    old = internode_data(installed)
+    identity = (
+        "Secret",
+        hashed(installed, "Secret", "internode-tls")["metadata"]["name"],
+    )
+    stored = cluster.objects[identity]
+    if missing == "Secret":
+        del cluster.objects[identity]
+    elif missing == "data":
+        del stored["data"]
+    else:
+        del stored["data"][missing]
+    new = internode_data(cluster.upgrade(chart, {}))
+    assert {key for key in new if new[key] != old[key]} == {
+        "ca.crt",
+        "tls.crt",
+        "tls.key",
+    }
 
 
 def test_a_rollout_checksum_is_not_a_fast_hash_of_the_rustfs_key(
@@ -4914,6 +5267,435 @@ def test_i16_env_passthrough_values_are_rejected_by_the_schema(
     stderr = render_error(Path(chart_dir), {key: "dev"})
     assert SCHEMA_ERROR in stderr
     assert f"additional properties '{rejected}' not allowed" in stderr
+
+
+# --- Who can get a token for Temporal ----------------------------------------------------
+
+TOKEN_POLICY = "ValidatingAdmissionPolicy"
+TOKEN_BINDING = "ValidatingAdmissionPolicyBinding"
+TOKEN_ADDRESS = f"{TEMPORAL_FRONTEND}.{NAMESPACE}.svc"
+TOKEN_PATTERN = "agent-director.io/temporal-permissions-pattern"
+TOKEN_PREFIX = "agent-director.io/temporal-audience-prefix"
+TOKEN_GENERATION = re.compile(r"g[1-9][0-9]*-[0-9a-f]{32}")
+TOKEN_SECRET = f"{RELEASE}-temporal-token-generation"
+TOKEN_NUMBER = "temporal.access.generation"
+WORKERS_OFF: dict[str, Setting] = {"workers.enabled": False}
+NAMESPACE_JOB_OFF: dict[str, Setting] = {
+    "temporal.server.config.namespaces.create": False
+}
+WORKERS_ACCOUNT = workload("workers")
+NAMESPACE_ACCOUNT = f"{RELEASE}-temporal-namespace"
+OPERATOR_ACCOUNT = f"{RELEASE}-temporal-operator"
+
+
+def one_of_kind(documents: list[Manifest], kind: str) -> Manifest:
+    (found,) = (document for document in documents if document["kind"] == kind)
+    return found
+
+
+def token_prefix(documents: list[Manifest]) -> str:
+    """<address>/<generation>, which every audience of this render starts with."""
+    return one_of_kind(documents, TOKEN_POLICY)["metadata"]["annotations"][TOKEN_PREFIX]
+
+
+def token_list(documents: list[Manifest], variable: str) -> list[str]:
+    """The entries of one of the rule's lists. No entry holds a quote, so CEL and JSON differ only in the quotes."""
+    variables = one_of_kind(documents, TOKEN_POLICY)["spec"]["variables"]
+    (expression,) = (
+        item["expression"] for item in variables if item["name"] == variable
+    )
+    return json.loads(expression.replace("'", '"'))
+
+
+def token_generation(documents: list[Manifest]) -> dict[str, str]:
+    data = resource(documents, "Secret", TOKEN_SECRET)["data"]
+    return {key: base64.b64decode(value).decode() for key, value in data.items()}
+
+
+def test_token_rule_is_exactly_the_one_that_was_tried_on_a_cluster(
+    chart_dir: str,
+) -> None:
+    """No unit test can evaluate CEL, so the whole rule is compared as text."""
+    documents = render(Path(chart_dir))
+    policy = one_of_kind(documents, TOKEN_POLICY)
+    prefix = token_prefix(documents)
+    spec = deepcopy(policy["spec"])
+    messages = [item.pop("message") for item in spec["validations"]]
+    assert spec == {
+        "failurePolicy": "Fail",
+        "matchConstraints": {
+            "resourceRules": [
+                {
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["serviceaccounts/token"],
+                }
+            ]
+        },
+        "matchConditions": [
+            {
+                "name": "concerns-temporal",
+                "expression": (
+                    f"object.spec.audiences.exists(a, a.startsWith('{TOKEN_ADDRESS}/') || "
+                    r"(a.matches(r'(?i)^[^:/]*:(read|wr[i\x{130}]te|adm[i\x{130}]n|worker)$') && "
+                    "!(a in ['sandbox:read', 'sandbox:write', 'workspace:read', 'workspace:write'])))"
+                ),
+            }
+        ],
+        "variables": [
+            {
+                "name": "wanted",
+                "expression": "request.namespace + '|' + request.name + '|' + object.spec.audiences[0]",
+            },
+            {
+                "name": "forPods",
+                "expression": (
+                    f"['{NAMESPACE}|{WORKERS_ACCOUNT}|{prefix}/default:write', "
+                    f"'{NAMESPACE}|{NAMESPACE_ACCOUNT}|{prefix}/default:admin']"
+                ),
+            },
+            {
+                "name": "forPeople",
+                "expression": f"['{NAMESPACE}|{OPERATOR_ACCOUNT}|{prefix}/default:admin']",
+            },
+            {
+                "name": "node",
+                "expression": (
+                    "'system:nodes' in request.userInfo.groups && "
+                    "request.userInfo.username.startsWith('system:node:') && "
+                    "has(object.spec.boundObjectRef) && object.spec.boundObjectRef.kind == 'Pod'"
+                ),
+            },
+            {
+                "name": "person",
+                "expression": (
+                    "!('system:nodes' in request.userInfo.groups) && "
+                    "!('system:serviceaccounts' in request.userInfo.groups) && "
+                    "!request.userInfo.username.startsWith('system:serviceaccount:')"
+                ),
+            },
+        ],
+        "validations": [
+            {
+                "expression": "object.spec.audiences.size() == 1",
+                "reason": "Forbidden",
+            },
+            {
+                "expression": "object.spec.expirationSeconds <= 3600",
+                "reason": "Forbidden",
+            },
+            {
+                "expression": (
+                    "(variables.node && variables.wanted in variables.forPods) || "
+                    "(variables.person && variables.wanted in variables.forPeople)"
+                ),
+                "reason": "Forbidden",
+            },
+        ],
+    }
+    # Each message names a section that the README has.
+    readme = (Path(chart_dir) / "README.md").read_text(encoding="utf-8")
+    assert "\n## Tokens for Temporal\n" in readme
+    assert messages == [
+        f'{reason}; see charts/platform/README.md, "Tokens for Temporal"'
+        for reason in (
+            "a token for Temporal must have exactly one audience",
+            "a token for Temporal may live at most one hour",
+            "this account may not have this permission in Temporal, or not for this requester",
+        )
+    ]
+
+
+def test_token_rule_is_bound_in_every_namespace_and_refuses(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    name = one_of_kind(documents, TOKEN_POLICY)["metadata"]["name"]
+    binding = one_of_kind(documents, TOKEN_BINDING)
+    assert binding["metadata"]["name"] == name
+    # Without matchResources the binding covers every request that the policy matches.
+    assert binding["spec"] == {
+        "policyName": name,
+        "validationActions": ["Deny", "Audit"],
+    }
+    # The README finds both objects with these labels.
+    for kind in (TOKEN_POLICY, TOKEN_BINDING):
+        labels = one_of_kind(documents, kind)["metadata"]["labels"]
+        assert labels == {
+            **TEMPORAL_LABELS,
+            "app.kubernetes.io/component": "token-rule",
+        }
+
+
+@pytest.mark.parametrize(
+    ("settings", "for_pods"),
+    [
+        ({}, [(WORKERS_ACCOUNT, "write"), (NAMESPACE_ACCOUNT, "admin")]),
+        (WORKERS_OFF, [(NAMESPACE_ACCOUNT, "admin")]),
+        (NAMESPACE_JOB_OFF, [(WORKERS_ACCOUNT, "write")]),
+        ({**WORKERS_OFF, **NAMESPACE_JOB_OFF}, []),
+    ],
+    ids=["default", "workers-off", "namespace-job-off", "both-off"],
+)
+def test_token_rule_lists_exactly_the_accounts_of_this_render(
+    chart_dir: str, settings: dict[str, Setting], for_pods: list[tuple[str, str]]
+) -> None:
+    documents = render(
+        Path(chart_dir), {**settings, "workers.temporalNamespace": "tenant-one"}
+    )
+    prefix = token_prefix(documents)
+    assert token_list(documents, "forPods") == [
+        f"{NAMESPACE}|{account}|{prefix}/tenant-one:{role}"
+        for account, role in for_pods
+    ]
+    assert token_list(documents, "forPeople") == [
+        f"{NAMESPACE}|{OPERATOR_ACCOUNT}|{prefix}/tenant-one:admin"
+    ]
+    accounts = [item for item in documents if item["kind"] == "ServiceAccount"]
+    assert {item["metadata"]["name"] for item in accounts} == {
+        workload("temporal-schema"),
+        OPERATOR_ACCOUNT,
+        *(account for account, _ in for_pods),
+    }
+    for account in accounts:
+        assert account["metadata"]["namespace"] == NAMESPACE
+        assert account["automountServiceAccountToken"] is False
+
+
+def test_token_rule_pattern_reads_exactly_the_granted_audiences(chart_dir: str) -> None:
+    documents = render(Path(chart_dir), {"workers.temporalNamespace": "tenant-one"})
+    annotations = one_of_kind(documents, TOKEN_POLICY)["metadata"]["annotations"]
+    pattern, prefix = re.compile(annotations[TOKEN_PATTERN]), token_prefix(documents)
+    granted = [
+        entry.split("|")[2]
+        for variable in ("forPods", "forPeople")
+        for entry in token_list(documents, variable)
+    ]
+    read = [found.groupdict() for found in map(pattern.search, granted) if found]
+    assert read == [
+        {"namespace": "tenant-one", "role": "write"},
+        {"namespace": "tenant-one", "role": "admin"},
+        {"namespace": "tenant-one", "role": "admin"},
+    ]
+    # No account has this role by default, but Temporal knows it.
+    assert pattern.search(f"{prefix}/tenant-one:read")
+    address, generation = prefix.split("/")
+    refused = [
+        f"{address}/rule-check",
+        f"{address}/g1-{'0' * 32}/tenant-one:write",
+        f"{address.replace('.', 'x', 1)}/{generation}/tenant-one:write",
+        f"other.{address}/{generation}/tenant-one:write",
+        f"{prefix}/default:write",
+        f"{prefix}/tenant-one:worker",
+        f"{prefix}/tenant-one:write.",
+        f"{prefix}/tenant-one:WRITE",
+        "tenant-one:write",
+    ]
+    assert [text for text in refused if pattern.search(text)] == []
+
+
+def test_token_rule_uses_one_generation_in_the_whole_render(chart_dir: str) -> None:
+    chart = Path(chart_dir)
+    first, second = render(chart), render(chart)
+    generations: list[str] = []
+    for documents in (first, second):
+        address, generation = token_prefix(documents).split("/")
+        assert address == TOKEN_ADDRESS
+        assert TOKEN_GENERATION.fullmatch(generation)
+        policy = one_of_kind(documents, TOKEN_POLICY)
+        assert set(TOKEN_GENERATION.findall(json.dumps(policy))) == {generation}
+        stored = token_generation(documents)
+        assert stored == {
+            "number": "1",
+            "epoch": "0",
+            "digits": generation.removeprefix("g1-"),
+        }
+        generations.append(generation)
+    # Without a cluster no earlier value is known, and nobody can predict the new one.
+    assert generations[0] != generations[1]
+
+
+def test_token_rule_changes_with_the_number_and_nothing_else_does(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    chart = Path(chart_dir)
+    before = cluster.upgrade(chart, {})
+    after = cluster.upgrade(chart, {TOKEN_NUMBER: 2})
+    old, new = (token_generation(documents)["digits"] for documents in (before, after))
+
+    def by_name(
+        documents: list[Manifest], digits: str
+    ) -> dict[tuple[str, str], Manifest]:
+        """With the digits of every render made equal, in clear and as a Secret stores them."""
+        text = json.dumps(documents).replace(digits, "D")
+        text = text.replace(base64.b64encode(digits.encode()).decode(), "D")
+        return {
+            (item["kind"], item["metadata"]["name"]): item for item in json.loads(text)
+        }
+
+    first, second = by_name(before, old), by_name(after, new)
+    assert first.keys() == second.keys()
+    policy = one_of_kind(before, TOKEN_POLICY)["metadata"]["name"]
+    changed = {identity for identity in first if first[identity] != second[identity]}
+    assert changed == {("Secret", TOKEN_SECRET), (TOKEN_POLICY, policy)}
+    # Names only: a failing comparison of the documents would print Secrets.
+    secrets_differ = {
+        key
+        for key, value in first["Secret", TOKEN_SECRET]["data"].items()
+        if second["Secret", TOKEN_SECRET]["data"][key] != value
+    }
+    assert secrets_differ == {"number"}
+    lowered = json.dumps(second[TOKEN_POLICY, policy]).replace("/g2-D", "/g1-D")
+    assert json.loads(lowered) == first[TOKEN_POLICY, policy]
+    assert "/g1-" not in json.dumps(second[TOKEN_POLICY, policy])
+
+
+@pytest.mark.parametrize(
+    ("steps", "values"),
+    [
+        # Each step is (number, epoch); the letters say which of the steps share their digits.
+        ([(1, 0), (1, 0), (1, 0)], "AAA"),
+        ([(1, 0), (2, 0), (2, 0)], "ABB"),
+        ([(2, 0), (1, 0)], "AB"),
+        ([(1, 0), (1, 1), (1, 1)], "ABB"),
+        # A sum of the two would not change here.
+        ([(2, 0), (1, 1)], "AB"),
+        ([(1, 0), (2, 0), (1, 0)], "ABC"),
+    ],
+    ids=["equal", "raised", "lowered", "epoch", "cancelling-out", "back-again"],
+)
+def test_token_rule_generation_is_new_whenever_a_number_changes(
+    chart_dir: str,
+    tmp_path: Path,
+    cluster: FakeCluster,
+    steps: list[tuple[int, int]],
+    values: str,
+) -> None:
+    chart = Path(chart_dir)
+    # No value sets the epoch, so a copy of the chart raises it.
+    raised = shutil.copytree(chart, tmp_path / "raised")
+    helpers = raised / "templates" / "_helpers.tpl"
+    source = helpers.read_text(encoding="utf-8")
+    epoch = '{{- define "platform.temporalTokenEpoch" -}}0{{- end -}}'
+    assert source.count(epoch) == 1
+    helpers.write_text(source.replace(epoch, epoch.replace("}0{", "}1{")))
+    seen: list[str] = []
+    for number, step_epoch in steps:
+        documents = cluster.upgrade(
+            raised if step_epoch else chart, {TOKEN_NUMBER: number}
+        )
+        stored = token_generation(documents)
+        assert (stored["number"], stored["epoch"]) == (str(number), str(step_epoch))
+        generation = f"g{number}-{stored['digits']}"
+        assert token_prefix(documents) == f"{TOKEN_ADDRESS}/{generation}"
+        seen.append(stored["digits"])
+    assert [seen.index(digits) for digits in seen] == [
+        values.index(letter) for letter in values
+    ]
+
+
+def test_token_rule_generation_cannot_be_guessed(chart_dir: str) -> None:
+    """Two renders differ even with four random digits, so only the source shows how many there are."""
+    source = (Path(chart_dir) / "templates/_helpers.tpl").read_text(encoding="utf-8")
+    assert source.count("$digits = ") == 1
+    assert source.count("{{- $digits = randAlphaNum 64 | sha256sum | trunc 32 -}}") == 1
+
+
+def test_token_rule_keeps_the_digits_of_a_restored_secret_with_the_same_number(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    """The reason why the README asks for a number that was never used."""
+    chart = Path(chart_dir)
+    old = token_generation(cluster.upgrade(chart, {}))
+    restored = cluster.objects["Secret", TOKEN_SECRET]
+    assert token_generation(cluster.upgrade(chart, {TOKEN_NUMBER: 2})) != old
+    cluster.objects["Secret", TOKEN_SECRET] = restored
+    assert token_generation(cluster.upgrade(chart, {TOKEN_NUMBER: 1})) == old
+
+
+def test_token_rule_takes_only_whole_numbers(chart_dir: str, tmp_path: Path) -> None:
+    chart = Path(chart_dir)
+    for wrong in (1.5, None):
+        stderr = render_error(chart, json_settings={TOKEN_NUMBER: wrong})
+        assert SCHEMA_ERROR in stderr and "/temporal/access" in stderr
+    # Helm reads a number in a values file as a float.
+    values = tmp_path / "values.yaml"
+    for number in (1000000, 2**53 - 1):
+        values.write_text(json.dumps({"temporal": {"access": {"generation": number}}}))
+        prefix = token_prefix(render(chart, values_files=[values]))
+        assert f"/g{number}-" in prefix
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [None, "", "0" * 31, "0" * 33, "A" * 32, "g" * 32, "0" * 32 + "\n"],
+    ids=["missing", "empty", "short", "long", "upper-case", "not-hex", "newline"],
+)
+def test_token_rule_replaces_digits_that_it_did_not_make(
+    chart_dir: str, cluster: FakeCluster, stored: str | None
+) -> None:
+    chart = Path(chart_dir)
+    cluster.upgrade(chart, {})
+    data = cluster.objects["Secret", TOKEN_SECRET]["data"]
+    if stored is None:
+        del data["digits"]
+    else:
+        data["digits"] = base64.b64encode(stored.encode()).decode()
+    digits = token_generation(cluster.upgrade(chart, {}))["digits"]
+    assert digits != stored
+    assert re.fullmatch(r"[0-9a-f]{32}", digits)
+    # The control: digits of the right form are kept.
+    assert token_generation(cluster.upgrade(chart, {}))["digits"] == digits
+
+
+def test_token_rule_names_and_addresses_differ_between_installations(
+    chart_dir: str,
+) -> None:
+    chart = Path(chart_dir)
+    long_release = "r" * 53
+    installations = [
+        render(chart),
+        render(chart, namespace="lab-three"),
+        render(chart, release="heron"),
+        render(chart, {"temporal.nameOverride": "clock"}),
+        render(chart, release=long_release),
+        # The names of these two are equal once they are cut.
+        render(chart, release=long_release[:-1] + "s"),
+    ]
+    names = [
+        one_of_kind(documents, TOKEN_POLICY)["metadata"]["name"]
+        for documents in installations
+    ]
+    assert len(set(names)) == len(names)
+    assert max(map(len, names)) == 63
+    assert names[-1][:-10] == names[-2][:-10]
+    addresses = [token_prefix(documents).split("/")[0] for documents in installations]
+    # The last two are cut to one address, so they cannot share a namespace; Kubernetes refuses their Services.
+    assert len(set(addresses[:-1])) == len(addresses) - 1
+    # One Service has one address: a caller compares it with the name that it dials.
+    for documents, address in zip(installations, addresses, strict=True):
+        _, frontend = frontend_services(documents)
+        metadata = frontend["metadata"]
+        assert address == f"{metadata['name']}.{metadata['namespace']}.svc"
+
+
+@pytest.mark.parametrize("name", ["it's", "back\\slash", "two\nlines", "two\rlines"])
+@pytest.mark.parametrize("setting", ["temporal.fullnameOverride", "fullnameOverride"])
+def test_token_rule_refuses_a_name_that_would_end_its_text(
+    chart_dir: str, setting: str, name: str
+) -> None:
+    # The second setting reaches only the workers' account when Temporal has a name of its own.
+    names = {"temporal.fullnameOverride": "clock", setting: name}
+    stderr = render_error(Path(chart_dir), json_settings=names)
+    assert "cannot be written into the rule for Temporal's tokens" in stderr
+
+
+def test_token_rule_is_absent_from_the_kind_profile(chart_dir: str) -> None:
+    documents = render_profile(chart_dir, "kind")
+    kinds = {document["kind"] for document in documents}
+    assert not kinds & {TOKEN_POLICY, TOKEN_BINDING}
+    assert names_mentioning(documents, "token-generation") == []
+    # The workers' account is no part of the rule, so every profile with workers has it.
+    assert names_of(documents, "ServiceAccount") == {WORKERS_ACCOUNT}
 
 
 # --- Task tracker (Vikunja) ----------------------------------------------------------------------
@@ -5800,3 +6582,22 @@ def test_vikunja_trusts_the_service_ca_on_openshift(chart_dir: str) -> None:
     assert environment(containers["vikunja-prepare"])["AWS_CA_BUNDLE"] == (
         "/etc/rustfs-ca/ca.crt"
     )
+
+
+KATA_RESOURCES = (
+    ("Namespace", "openshift-sandboxed-containers-operator"),
+    ("OperatorGroup", "openshift-sandboxed-containers-operator"),
+    ("Subscription", "sandboxed-containers-operator"),
+    ("KataConfig", "cluster-kataconfig"),
+)
+
+
+def test_sandboxed_containers_is_off_by_default_and_opt_in(chart_dir: str) -> None:
+    default_docs = render(Path(chart_dir))
+    default_ids = {(doc["kind"], doc["metadata"]["name"]) for doc in default_docs}
+    assert not (set(KATA_RESOURCES) & default_ids)
+
+    enabled_docs = render(Path(chart_dir), {"sandboxedContainers.enabled": True})
+    for kind, name in KATA_RESOURCES:
+        obj = resource(enabled_docs, kind, name)
+        assert obj["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"

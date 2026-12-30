@@ -1,0 +1,94 @@
+{{- if .Values.temporal.enabled }}
+{{- $labels := include "platform.temporalLabels" (dict "root" . "component" "token-rule") }}
+{{- $name := include "platform.temporalTokenRuleName" . }}
+{{- $generation := include "platform.temporalTokenGenerationData" . | fromJson }}
+{{- $lists := dict "pod" list "person" list }}
+{{- range $grant := include "platform.temporalGrants" . | fromJsonArray }}
+{{- $audience := include "platform.temporalAudience" (dict "root" $ "temporalNamespace" $grant.temporalNamespace "role" $grant.role) }}
+{{- $entry := printf "%s|%s|%s" $grant.namespace $grant.serviceAccount $audience | include "platform.celString" }}
+{{- $_ := set $lists $grant.issuedTo (append (get $lists $grant.issuedTo) $entry) }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  namespace: {{ .Release.Namespace }}
+  name: {{ include "platform.temporalTokenGenerationSecret" . }}
+  labels:
+    {{- $labels | nindent 4 }}
+type: Opaque
+data:
+  number: {{ $generation.number | b64enc | quote }}
+  epoch: {{ $generation.epoch | b64enc | quote }}
+  digits: {{ $generation.digits | b64enc | quote }}
+---
+# Kubernetes signs a token for any audience that the requester names. An audience that starts with the address of this
+# Temporal stands for a permission there (docs/adr/016-service-tokens.md), so this rule refuses every request for one that
+# is not on its lists. It sees the token requests of the whole cluster, the kubelet's for pods included. An error in it
+# would stop new pods everywhere, so matchConditions reads nothing but the audiences.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name | quote }}
+  labels:
+    {{- $labels | nindent 4 }}
+  annotations:
+    agent-director.io/temporal-permissions-pattern: {{ include "platform.temporalPermissionsPattern" . | quote }}
+    agent-director.io/temporal-audience-prefix: {{ include "platform.temporalAudiencePrefix" . | quote }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["serviceaccounts/token"]
+  matchConditions:
+    # Without a valid pattern in its settings, Temporal reads <namespace>:<role> from the bare audience, so nobody may get
+    # one of that form either, for any namespace without a / in its name. Temporal lowercases the role, which also turns
+    # U+0130 into an i; (?i) does not cover that letter. The four exceptions are scopes of OpenShell's logins. In return no
+    # Temporal namespace may be called sandbox or workspace.
+    - name: concerns-temporal
+      expression: >-
+        object.spec.audiences.exists(a, a.startsWith({{ printf "%s/" (include "platform.temporalTokenAddress" .) | include "platform.celString" }}) ||
+        (a.matches(r'(?i)^[^:/]*:(read|wr[i\x{130}]te|adm[i\x{130}]n|worker)$') &&
+        !(a in ['sandbox:read', 'sandbox:write', 'workspace:read', 'workspace:write'])))
+  variables:
+    - name: wanted
+      expression: "request.namespace + '|' + request.name + '|' + object.spec.audiences[0]"
+    - name: forPods
+      expression: {{ printf "[%s]" (join ", " $lists.pod) | quote }}
+    - name: forPeople
+      expression: {{ printf "[%s]" (join ", " $lists.person) | quote }}
+    - name: node
+      expression: >-
+        'system:nodes' in request.userInfo.groups && request.userInfo.username.startsWith('system:node:') &&
+        has(object.spec.boundObjectRef) && object.spec.boundObjectRef.kind == 'Pod'
+    - name: person
+      expression: >-
+        !('system:nodes' in request.userInfo.groups) && !('system:serviceaccounts' in request.userInfo.groups) &&
+        !request.userInfo.username.startsWith('system:serviceaccount:')
+  validations:
+    # Without a reason Kubernetes answers 422 instead of 403.
+    - expression: "object.spec.audiences.size() == 1"
+      reason: Forbidden
+      message: 'a token for Temporal must have exactly one audience; see charts/platform/README.md, "Tokens for Temporal"'
+    - expression: "object.spec.expirationSeconds <= 3600"
+      reason: Forbidden
+      message: 'a token for Temporal may live at most one hour; see charts/platform/README.md, "Tokens for Temporal"'
+    - expression: >-
+        (variables.node && variables.wanted in variables.forPods) ||
+        (variables.person && variables.wanted in variables.forPeople)
+      reason: Forbidden
+      message: 'this account may not have this permission in Temporal, or not for this requester; see charts/platform/README.md, "Tokens for Temporal"'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name | quote }}
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  policyName: {{ $name | quote }}
+  # No matchResources: the rule holds in every namespace.
+  validationActions: [Deny, Audit]
+{{- end }}

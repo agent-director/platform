@@ -1,0 +1,37 @@
+{
+  "consumer": {
+    "name": "platform-ui"
+  },
+  "interactions": [
+    {
+      "description": "GET /health -> 200",
+      "providerStates": [
+        {
+          "name": "getHealth:200"
+        }
+      ],
+      "request": {
+        "headers": {},
+        "method": "GET",
+        "path": "/health"
+      },
+      "response": {
+        "body": {
+          "status": "ok"
+        },
+        "headers": {
+          "content-type": "application/json"
+        },
+        "status": 200
+      }
+    }
+  ],
+  "metadata": {
+    "pactSpecification": {
+      "version": "3.0.0"
+    }
+  },
+  "provider": {
+    "name": "unified-api"
+  }
+}

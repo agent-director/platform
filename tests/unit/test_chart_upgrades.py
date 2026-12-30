@@ -9,13 +9,16 @@ import pytest
 
 from tests.unit.test_chart_contracts import (
     FULLNAME,
+    KATA_RESOURCES,
     SUBSTRATE,
     FakeCluster,
     Setting,
     chart_path,
     cluster,
+    helm_template,
     pod_template,
     render,
+    render_error,
     resource,
     workload,
 )
@@ -165,3 +168,198 @@ def test_the_new_checksums_are_not_fast_hashes(
         }
         assert len(annotations[annotation]) == 64
         assert annotations[annotation] not in fast
+
+
+KATA_ANNOTATE_TARGETS = (
+    "namespace/openshift-sandboxed-containers-operator",
+    "kataconfig.kataconfiguration.openshift.io/cluster-kataconfig",
+    "operatorgroup.operators.coreos.com/openshift-sandboxed-containers-operator",
+    "subscription.operators.coreos.com/sandboxed-containers-operator",
+    f"{KEEP}=keep",
+)
+
+
+def test_fake_cluster_fails_lookup_on_unserved_kind(
+    tmp_path: Path, cluster: FakeCluster
+) -> None:
+    probe_chart = tmp_path / "probe-chart"
+    (probe_chart / "templates").mkdir(parents=True)
+    (probe_chart / "Chart.yaml").write_text(
+        "apiVersion: v2\nname: probe\nversion: 0.1.0\n", encoding="utf-8"
+    )
+    (probe_chart / "templates" / "lookup.yaml").write_text(
+        '{{- $_ := lookup "kataconfiguration.openshift.io/v1" "KataConfig" "" "cluster-kataconfig" -}}\n',
+        encoding="utf-8",
+    )
+    result = helm_template(
+        probe_chart, without_recipients=True, kubeconfig=cluster.kubeconfig
+    )
+    assert result.returncode != 0
+
+
+def test_default_render_succeeds_against_cluster_without_kata_apis(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    documents = cluster.upgrade(Path(chart_dir), {})
+    rendered_ids = {(doc["kind"], doc["metadata"]["name"]) for doc in documents}
+    assert not (set(KATA_RESOURCES) & rendered_ids)
+    assert ("kataconfiguration.openshift.io/v1", "KataConfig") not in cluster.kinds
+    assert ("operators.coreos.com/v1", "OperatorGroup") not in cluster.kinds
+    assert ("operators.coreos.com/v1alpha1", "Subscription") not in cluster.kinds
+
+
+def test_upgrade_with_kata_off_refuses_unannotated_live_kata_objects(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    chart = Path(chart_dir)
+    cluster.upgrade(chart, {"sandboxedContainers.enabled": True})
+    for identity in KATA_RESOURCES:
+        cluster.objects[identity]["metadata"].get("annotations", {}).pop(KEEP, None)
+
+    error = render_error(chart, kubeconfig=cluster.kubeconfig)
+    assert "kubectl annotate" in error
+    for token in KATA_ANNOTATE_TARGETS:
+        assert token in error, token
+    for kind, name in KATA_RESOURCES:
+        assert f"{kind}/{name}" in error
+    assert "stays in place" in error
+
+    # Keeping Kata enabled still upgrades cleanly when live objects lack the keep annotation.
+    enabled = render(
+        chart, {"sandboxedContainers.enabled": True}, kubeconfig=cluster.kubeconfig
+    )
+    for kind, name in KATA_RESOURCES:
+        assert resource(enabled, kind, name)["metadata"]["annotations"][KEEP] == "keep"
+
+
+@pytest.mark.parametrize("missing", KATA_RESOURCES)
+def test_upgrade_with_kata_off_refuses_when_only_one_object_lacks_keep(
+    chart_dir: str, cluster: FakeCluster, missing: tuple[str, str]
+) -> None:
+    chart = Path(chart_dir)
+    cluster.upgrade(chart, {"sandboxedContainers.enabled": True})
+    for identity in KATA_RESOURCES:
+        cluster.objects[identity]["metadata"].setdefault("annotations", {})[KEEP] = (
+            "keep"
+        )
+    cluster.objects[missing]["metadata"]["annotations"].pop(KEEP)
+
+    error = render_error(chart, kubeconfig=cluster.kubeconfig)
+    assert "kubectl annotate" in error
+    assert f"{missing[0]}/{missing[1]}" in error
+
+    # A resource-policy value other than exact "keep" is also refused.
+    cluster.objects[missing]["metadata"]["annotations"][KEEP] = "delete"
+    error_wrong = render_error(chart, kubeconfig=cluster.kubeconfig)
+    assert f"{missing[0]}/{missing[1]}" in error_wrong
+
+
+def test_upgrade_with_kata_off_succeeds_when_all_four_objects_are_kept(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    chart = Path(chart_dir)
+    cluster.upgrade(chart, {"sandboxedContainers.enabled": True})
+    for identity in KATA_RESOURCES:
+        assert cluster.objects[identity]["metadata"]["annotations"][KEEP] == "keep"
+
+    upgraded = cluster.upgrade(chart, {})
+    rendered_ids = {(doc["kind"], doc["metadata"]["name"]) for doc in upgraded}
+    assert not (set(KATA_RESOURCES) & rendered_ids)
+    for identity in KATA_RESOURCES:
+        assert identity in cluster.objects
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["other-release", "other-namespace", "unmanaged", "other-manager"],
+)
+def test_upgrade_with_kata_off_ignores_kata_objects_of_another_release(
+    chart_dir: str, cluster: FakeCluster, change: str
+) -> None:
+    chart = Path(chart_dir)
+    cluster.upgrade(chart, {"sandboxedContainers.enabled": True})
+    for identity in KATA_RESOURCES:
+        meta = cluster.objects[identity]["metadata"]
+        meta.get("annotations", {}).pop(KEEP, None)
+        if change == "other-release":
+            meta["annotations"]["meta.helm.sh/release-name"] = "other-release"
+        elif change == "other-namespace":
+            meta["annotations"]["meta.helm.sh/release-namespace"] = "other-ns"
+        elif change == "other-manager":
+            meta.setdefault("labels", {})["app.kubernetes.io/managed-by"] = "kustomize"
+        else:
+            meta.get("labels", {}).pop("app.kubernetes.io/managed-by", None)
+
+    documents = render(chart, kubeconfig=cluster.kubeconfig)
+    rendered_ids = {(doc["kind"], doc["metadata"]["name"]) for doc in documents}
+    assert not (set(KATA_RESOURCES) & rendered_ids)
+
+
+def test_upgrade_with_kata_off_checks_partial_crds_without_failing_discovery(
+    chart_dir: str, cluster: FakeCluster
+) -> None:
+    chart = Path(chart_dir)
+    # Seed the non-Kata platform kinds, then plant only an unannotated Kata Namespace.
+    cluster.upgrade(chart, {})
+    cluster.store(
+        [
+            {
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {"name": "openshift-sandboxed-containers-operator"},
+            }
+        ]
+    )
+    error = render_error(chart, kubeconfig=cluster.kubeconfig)
+    assert "Namespace/openshift-sandboxed-containers-operator" in error
+
+    # Once annotated keep, render succeeds even with no OLM/Kata CRDs served.
+    cluster.objects["Namespace", "openshift-sandboxed-containers-operator"]["metadata"][
+        "annotations"
+    ][KEEP] = "keep"
+    documents = render(chart, kubeconfig=cluster.kubeconfig)
+    rendered_ids = {(doc["kind"], doc["metadata"]["name"]) for doc in documents}
+    assert not (set(KATA_RESOURCES) & rendered_ids)
+
+    # Serving OLM CRDs without KataConfig CRD (standard OpenShift without Kata) works too.
+    cluster.kinds.add(("operators.coreos.com/v1", "OperatorGroup"))
+    cluster.kinds.add(("operators.coreos.com/v1alpha1", "Subscription"))
+    for crd in (
+        "operatorgroups.operators.coreos.com",
+        "subscriptions.operators.coreos.com",
+    ):
+        cluster.objects["CustomResourceDefinition", crd] = {
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": crd},
+        }
+    documents = render(chart, kubeconfig=cluster.kubeconfig)
+    rendered_ids = {(doc["kind"], doc["metadata"]["name"]) for doc in documents}
+    assert not (set(KATA_RESOURCES) & rendered_ids)
+
+    # Serving KataConfig CRD as well checks KataConfig without failing discovery.
+    cluster.kinds.add(("kataconfiguration.openshift.io/v1", "KataConfig"))
+    cluster.objects[
+        "CustomResourceDefinition", "kataconfigs.kataconfiguration.openshift.io"
+    ] = {
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "kataconfigs.kataconfiguration.openshift.io"},
+    }
+    cluster.store(
+        [
+            {
+                "apiVersion": "kataconfiguration.openshift.io/v1",
+                "kind": "KataConfig",
+                "metadata": {"name": "cluster-kataconfig"},
+            }
+        ]
+    )
+    error_kata = render_error(chart, kubeconfig=cluster.kubeconfig)
+    assert "KataConfig/cluster-kataconfig" in error_kata
+    cluster.objects["KataConfig", "cluster-kataconfig"]["metadata"]["annotations"][
+        KEEP
+    ] = "keep"
+    documents = render(chart, kubeconfig=cluster.kubeconfig)
+    rendered_ids = {(doc["kind"], doc["metadata"]["name"]) for doc in documents}
+    assert not (set(KATA_RESOURCES) & rendered_ids)

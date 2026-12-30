@@ -1,0 +1,15 @@
+{{- if .Values.temporal.enabled }}
+{{- $tls := include "platform.temporalInternodeTLS" . | fromJson }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "platform.temporalInternodeTLSSecret" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "platform.temporalLabels" (dict "root" . "component" "server") | nindent 4 }}
+type: kubernetes.io/tls
+data:
+  ca.crt: {{ $tls.caCert | b64enc | quote }}
+  tls.crt: {{ $tls.tlsCert | b64enc | quote }}
+  tls.key: {{ $tls.tlsKey | b64enc | quote }}
+{{- end }}

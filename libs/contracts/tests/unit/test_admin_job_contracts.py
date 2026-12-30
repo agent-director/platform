@@ -45,6 +45,7 @@ from contracts.conventions import (
 JOB = "job-aexample0000000000000001"
 BUNDLE = "bundle-aexample0000000000000001"
 CREDENTIAL = "cred-aexample0000000000000001"
+ACCOUNT = "acct-aexample0000000000000001"
 TIME = "2026-01-20T10:00:00Z"
 SHA = "a" * 64
 EMPTY_GRANTS_SHA = hashlib.sha256(b"[]").hexdigest()
@@ -310,7 +311,14 @@ def test_the_texts_say_what_counts_as_a_grant() -> None:
     flag = ImportRequestCreate.model_fields["allow_role_grants"].description
     assert grants is not None
     assert flag is not None
-    for kind in ("break-glass", "project admin", "identity", "credential"):
+    for kind in (
+        "break-glass",
+        "project admin",
+        "identity",
+        "credential",
+        "outside account",
+        "area",
+    ):
         assert kind in grants
     for text in (grants, flag):
         assert "New viewers and project members who are not admins" in text
@@ -447,7 +455,7 @@ GRANTS = [
     ),
     grant(
         "credential",
-        credential_ref=f"{OWNER}/payments/gateway",
+        credential_ref=f"{OWNER}/spare",
         credential_id=CREDENTIAL,
     ),
     grant(
@@ -462,6 +470,31 @@ GRANTS = [
             "query_params": {"region": "Z\N{LATIN SMALL LETTER U WITH DIAERESIS}rich"},
             "extra_body": {"temperature": 0.1, "top_k": 1, "limits": {"n": [1.0, 2]}},
         },
+    ),
+    grant(
+        "account",
+        login="bob@example.com",
+        used_by=f"project_integration_bindings:{OWNER}/payments/tracker",
+        target={
+            "integration": "tracker",
+            "transport": {"kind": "http", "url": "https://mcp.example.com/t"},
+            "config": {"settings": {}},
+            "access": "read",
+            "account": {
+                "id": ACCOUNT,
+                "slug": "bob-tracker",
+                "provider": "tracker",
+                "kind": "person",
+                "represents": "bob@example.com",
+                "area": "work",
+            },
+        },
+    ),
+    grant(
+        "account",
+        project_owner=OWNER,
+        project_slug="payments",
+        target={"areas": ["personal", "work"]},
     ),
 ]
 
@@ -482,6 +515,7 @@ def test_a_grant_list_keeps_its_hash() -> None:
         "project",
         "identity",
         "credential",
+        "account",
     }
     read = [RoleGrant.model_validate(entry).model_dump() for entry in GRANTS]
     assert dumps(read) == dumps(GRANTS)
