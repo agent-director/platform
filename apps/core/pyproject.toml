@@ -6,6 +6,9 @@ requires-python = ">=3.11"
 dependencies = [
     "agent-director-contracts",
     "agent-director-db",
+    "boto3==1.45.1",
+    "botocore==1.45.1",
+    "cryptography==51.0.1",
     "pydantic==2.14.4",
     "temporalio",
     "fastapi",
@@ -28,7 +31,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["director", "git_remote", "repo_scan", "unified_api", "orchestrator", "temporal_access"]
+packages = ["director", "git_remote", "repo_scan", "run_state", "unified_api", "orchestrator", "temporal_access"]
 
 [tool.ruff]
 extend = "../../pyproject.toml"

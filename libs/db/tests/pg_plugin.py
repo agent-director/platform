@@ -37,7 +37,8 @@ _DB_TEST_DIRS = (("libs", "db", "tests"), ("apps", "core", "tests"))
 _STALE_AGE_SECONDS = 600
 _START_ATTEMPTS = 5
 _READY_TIMEOUT_SECONDS = 60.0
-_CONNECT_TIMEOUT_SECONDS = 10
+_PROBE_TIMEOUT_SECONDS = 10
+_CONNECT_TIMEOUT_SECONDS = 60
 _BIND_FAILURE_MARKERS = (
     "Address already in use",
     "address already in use",
@@ -305,7 +306,7 @@ def _launch(run: _Run) -> int:
         while (remaining := deadline - time.monotonic()) > 0:
             if run.process.poll() is not None:
                 break
-            if _is_ready(run.name, port, min(remaining, _CONNECT_TIMEOUT_SECONDS)):
+            if _is_ready(run.name, port, min(remaining, _PROBE_TIMEOUT_SECONDS)):
                 return port
             time.sleep(0.1)
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
@@ -581,6 +582,7 @@ def pg_env(server: PgServer, database: str, user: str) -> dict[str, str]:
         "PGDATABASE": database,
         "PGUSER": user,
         "PGSSLMODE": "disable",
+        "PGCONNECT_TIMEOUT": str(_CONNECT_TIMEOUT_SECONDS),
     }
 
 
@@ -752,7 +754,7 @@ def _clone_migrated(server: PgServer, template: str, database: str) -> None:
         dbname=database,
         sslmode="disable",
         autocommit=True,
-        connect_timeout=10,
+        connect_timeout=_CONNECT_TIMEOUT_SECONDS,
     ) as owner:
         for statement in statements:
             owner.execute(cast("LiteralString", statement))

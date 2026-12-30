@@ -1,6 +1,7 @@
 """The records scope: numbered files, the byte-identical restore and the empty-target rule."""
 
 import dataclasses
+import gc
 import gzip
 import io
 import re
@@ -197,12 +198,16 @@ def test_the_record_kinds_are_in_the_order_pack_writes_them() -> None:
         "run_events",
         "phase_transitions",
         "decisions",
+        "permission_grants",
+        "permission_grant_uses",
+        "permission_requests",
         "pr_risk_evaluations",
         "module_review_checkpoints",
         "dormant_symbol_registry",
         "pr_operator_grades",
         "pr_grade_outcomes",
         "stratum_calibration_state",
+        "outside_actions",
         "audit_events",
     ]
 
@@ -382,6 +387,9 @@ def test_an_imported_attestation_never_counts_as_fresh(
         )
         > 0
     )
+    # An imported permission grant never appears in active_permission_grants.
+    assert scalar(source.owner, "SELECT count(*) FROM active_permission_grants") > 0
+    assert scalar(target.owner, "SELECT count(*) FROM active_permission_grants") == 0
     # An imported risk override never applies; the source's native one does.
     assert (
         scalar(
@@ -1124,6 +1132,18 @@ FUTURE_TIMES = {
     "pr_grade_outcomes": (
         "UPDATE pr_grade_outcomes SET observed_at = now() + interval '2 days'"
     ),
+    "permission_grants": (
+        "UPDATE permission_grants SET created_at = now() + interval '2 days', "
+        "expires_at = CASE WHEN expires_at IS NOT NULL THEN now() + interval '30 days' END, "
+        "revoked_at = CASE WHEN revoked_at IS NOT NULL THEN now() + interval '3 days' END"
+    ),
+    "permission_grant_uses": (
+        "UPDATE permission_grant_uses SET used_at = now() + interval '2 days'"
+    ),
+    "outside_actions": (
+        "UPDATE outside_actions SET started_at = now() + interval '2 days', "
+        "finished_at = CASE WHEN finished_at IS NOT NULL THEN now() + interval '3 days' END"
+    ),
     "audit_events": "UPDATE audit_events SET occurred_at = now() + interval '2 days'",
 }
 
@@ -1669,33 +1689,50 @@ def _add_events(env: Any, run_id: str, owner: str, project: str, count: int) -> 
     # A record file is limited in bytes, but the YAML reader steps one character at a
     # time, which tracemalloc makes slow. A long text of characters that take four
     # bytes in UTF-8 fills a file with few steps: 4,700 bytes, about 19 rows to 96 KiB.
+    # Uses audit_events because its free-form details column accepts arbitrary text.
     payload = "\N{GRINNING FACE}" * 1175
     rows = [
         {
-            "id": make_id("event"),
+            "id": make_id("audit"),
             "owner_id": owner,
             "project_id": project,
             "run_id": run_id,
-            "seq": 100 + number,
             "event_type": "bulk",
-            "payload": {"text": payload, "n": number},
+            "actor_kind": "system",
+            "surface": "api",
+            "details": {"text": payload, "n": number},
         }
         for number in range(count)
     ]
     with owner_engine(env).begin() as connection:
-        connection.execute(insert(Base.metadata.tables["run_events"]), rows)
+        connection.execute(insert(Base.metadata.tables["audit_events"]), rows)
 
 
 def _peak(target: DbEnv, bundle: Path, signer: Signer, *, apply: bool = False) -> int:
+    gc.collect()
+    engine = app_engine(target)
     tracemalloc.start()
     try:
         if apply:
-            _apply(target, bundle, signer)
+            import_bundle(
+                engine,
+                bundle,
+                apply=True,
+                actor=ACTOR,
+                trusted_keys=signer.trusted,
+                allow_role_grants=True,
+            )
         else:
-            _dry(target, bundle, signer)
+            import_bundle(
+                engine,
+                bundle,
+                actor=ACTOR,
+                trusted_keys=signer.trusted,
+            )
         return tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
+        engine.dispose()
 
 
 def test_peak_memory_does_not_grow_with_the_number_of_files(
@@ -1726,12 +1763,12 @@ def test_peak_memory_does_not_grow_with_the_number_of_files(
             bundle = export_signed(
                 app_engine(env), signer, tmp_path / name, include_records=True
             )
-            files = len(_record_files(bundle, "run_events"))
-            sizes[files] = len(_record_files(bundle, "run_events")[0].read_bytes())
+            files = len(_record_files(bundle, "audit_events"))
+            sizes[files] = len(_record_files(bundle, "audit_events")[0].read_bytes())
             peaks[files] = _peak(empty, bundle, signer)
             # Both passes and the inserts, into a database of its own.
             applied[files] = _peak(into, bundle, signer, apply=True)
-            assert scalar(into.owner, "SELECT count(*) FROM run_events") > count
+            assert scalar(into.owner, "SELECT count(*) FROM audit_events") > count
     few, many = sorted(peaks)
     assert few <= 4 and many >= 20, (few, many)
     # Twenty files cost no more than three more files' worth over three files.
@@ -1776,7 +1813,7 @@ def test_the_purge_leaves_nothing_of_a_project_but_its_audit_trail(
             (alpha, "regression", make_id("audit")),
         )
     for name in project_tables:
-        if name == "audit_events":
+        if name in ("audit_events", "outside_actions"):
             continue
         assert (
             scalar(
@@ -1788,13 +1825,14 @@ def test_the_purge_leaves_nothing_of_a_project_but_its_audit_trail(
     assert (
         scalar(source.owner, f"SELECT count(*) FROM projects WHERE id = '{alpha}'") == 0
     )
-    assert (
-        scalar(
-            source.owner,
-            f"SELECT count(*) FROM audit_events WHERE project_id = '{alpha}'",
-        )
-        > 0
-    )
+    for kept in ("audit_events", "outside_actions"):
+        assert (
+            scalar(
+                source.owner,
+                f"SELECT count(*) FROM {kept} WHERE project_id = '{alpha}'",
+            )
+            > 0
+        ), kept
     for name in project_tables:
         assert (
             scalar(

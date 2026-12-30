@@ -23,7 +23,7 @@ type(scope): description
 | `build` | Build system, CI |
 | `ci` | CI/CD config only |
 
-Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route endpoint`
+Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route endpoint`. Such a pull request also needs an entry under `upgrades/`; see [Declaring a breaking change](#declaring-a-breaking-change).
 
 ### Scopes
 - `workspace`: Python `uv` workspaces, `pnpm` workspace configuration, lockfiles
@@ -77,7 +77,7 @@ The repository is structured as a **SOTA Hybrid Nx Modular Monorepo**:
 - `apps/sandbox-exec/`: Isolated Robyn in-sandbox execution daemon (`agent-director-sandbox-exec`) and unit tests (`apps/sandbox-exec/tests/unit/`).
 - `libs/contracts/`: Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`).
 - `libs/db/`: Canonical PostgreSQL data model (`agent-director-db`): models, forward-only Alembic revisions, the migration runner, the pre-migration backup, backup sets, the YAML export and import, and the `director-db` CLI. Unit tests (`libs/db/tests/unit/`) run against a PostgreSQL 18 server that `mise` installs, or on macOS against one in a Docker container. See [Database Migrations](#database-migrations) and [`libs/db/README.md`](libs/db/README.md).
-- `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `check-token-rule.sh`, `images.py`, `release.py`, `update-crds.py`, `mock_tailnet.py`).
+- `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `check-token-rule.sh`, `images.py`, `release.py`, `upgrade_entries.py`, `update-crds.py`, `mock_tailnet.py`).
 - `tools/contracts-codegen/`: The TypeScript type generator with its own TypeScript 5, run by `make contracts-export`.
 - `tools/toolkit-template/`: Copier template for toolkit repositories, with the questions in the root `copier.yml`. Check a change with `mise exec -- pnpm exec nx run toolkit-template:e2e`, which `make nx-ci` does not run.
 - `charts/`, `images/`, `tests/`: Helm charts (`charts/platform`, `charts/agent-substrate`), multi-stage container `Dockerfile`s and the ingress plugin's Go suite (`images/caddy-tailscale/identitytest/`), cross-cutting unit contract tests (`tests/unit/`), and live kind integration tests (`tests/integration/`).
@@ -92,10 +92,10 @@ Use `mise exec --` (or `make` targets) so commands have the same selected tools,
 - Validate: `make typecheck`, `make lint`, `make test`, `make pytest-unit`, `make nx-affected`, `make scan-iac`, `make scan-secrets`
 - CI parity: `make ci` (`make nx-ci` then `make lint-residual`)
 - Format only: `make format` (pinned Prek formatting hook); `ruff format --check` runs as the Nx `format-check` target
-- Nx owns `lint`, `format-check`, `typecheck`, `test`, `build` and `pact-check` as exact-input cached tasks. `make typecheck`, `make test`, `make pytest-unit` (without `PYTEST_ARGS`), `make build-frontend`, `make nx-ci` and `make nx-affected` run through Nx; pass `--skip-nx-cache` to `nx` to force a fresh run. Prek still owns the fixers and the gates Nx does not cover; CI runs `make lint-residual`, which skips the hooks (`NX_OWNED_HOOKS` in the `Makefile`) that Nx already runs.
+- Nx owns `lint`, `format-check`, `typecheck`, `test`, `build` and `pact-check` as exact-input cached tasks. `make typecheck`, `make test`, `make pytest-unit` (without `PYTEST_ARGS`), `make build-frontend`, `make nx-ci` and `make nx-affected` run through Nx; pass `--skip-nx-cache` to `nx` to force a fresh run. Local worktrees share Nx's native per-user cache and database under `~/.nx/`, while CI (`CI=true`) keeps the cache in `.cache/nx`. Prek still owns the fixers and the gates Nx does not cover; CI runs `make lint-residual`, which skips the hooks (`NX_OWNED_HOOKS` in the `Makefile`) that Nx already runs.
 - Code intelligence: `make map`, `make quality-delta`, `make quality-panel`, `make test-gate`
 
-`prek.toml` configures 8 `pre-commit-hooks` (`trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-json`, `check-toml`, `check-added-large-files`, `check-merge-conflict`, `detect-private-key`) and 15 `local` hooks (`actions-lock`, `ruff`, `ruff-format`, `biome`, `betterleaks`, `actionlint`, `hadolint`, `checkov`, `kube-linter`, `typecheck`, `helm-lint`, `kubeconform`, `trivy-fs`, `trivy-ci-parity`, `pytest`) — 23 configured hooks total (21 on the default `pre-commit` stage and 2, `trivy-fs` and `trivy-ci-parity`, on the `pre-push`/`manual` stage) across parallel priority tiers (`0`: `trailing-whitespace`, `end-of-file-fixer`, `actions-lock`, `ruff`; `1`: `ruff-format`, `biome`, `check-yaml`, `check-json`, `check-toml`, `check-added-large-files`, `check-merge-conflict`, `detect-private-key`, `actionlint`, `hadolint`, `typecheck`, `betterleaks`, `checkov`, `kube-linter`, `helm-lint`, `kubeconform`, `trivy-fs`, `trivy-ci-parity`, `pytest`).
+`prek.toml` configures 8 `pre-commit-hooks` (`trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-json`, `check-toml`, `check-added-large-files`, `check-merge-conflict`, `detect-private-key`) and 15 `local` hooks (`actions-lock`, `ruff`, `ruff-format`, `biome`, `betterleaks`, `actionlint`, `hadolint`, `checkov`, `kube-linter`, `typecheck`, `helm-lint`, `kubeconform`, `trivy-fs`, `trivy-ci-parity`, `pytest`) — 23 configured hooks total (20 on the default `pre-commit` stage, including every security check except the Trivy scans and Python-scoped `typecheck`, and 3 — `trivy-fs`, `trivy-ci-parity`, and `pytest` — on the `pre-push`/`manual` stage) across parallel priority tiers (`0`: `trailing-whitespace`, `end-of-file-fixer`, `actions-lock`, `ruff`; `1`: `ruff-format`, `biome`, `check-yaml`, `check-json`, `check-toml`, `check-added-large-files`, `check-merge-conflict`, `detect-private-key`, `actionlint`, `hadolint`, `typecheck`, `betterleaks`, `checkov`, `kube-linter`, `helm-lint`, `kubeconform`, `trivy-fs`, `trivy-ci-parity`, `pytest`).
 
 Use `pnpm` from the repository root (`package.json`, `pnpm-workspace.yaml`, and `pnpm-lock.yaml`) for Nx orchestration and the dependencies of the frontend and the type generator.
 
@@ -164,6 +164,7 @@ Some mechanics cannot run before the workflows are on `main`. Check these, in th
 3. `Image Security Scan` uploads its SARIF reports. Dispatch it only after the build of the head of `main` has succeeded. Otherwise it finds no images, skips the scan, and still ends green. Code scanning then shows a category `image/<name>/main` for each image, and the `issue` job is skipped.
 
 4. Add every revision in `libs/db/agent_director_db/migrations/versions/` to `RELEASED_REVISIONS` in `libs/db/tests/unit/test_revision_fingerprints.py`, and merge that change before the release. From then on the fingerprint line of each listed revision is fixed and the regeneration option leaves it alone. Every later release adds the revisions it ships the same way.
+5. Delete every entry under `upgrades/`, so that only `README.md` stays, and merge that change before you dispatch Release Prepare. See [Declaring a breaking change](#declaring-a-breaking-change).
 
 The first release itself is the first use of App federation, of the App-signed commit, and of tag creation through the ruleset. Each of these mechanics fails closed. The `release` environment is not one of them, because GitHub creates it unprotected when it is missing. `resolve` checks it first, as described in item 4 of the repository settings.
 
@@ -206,7 +207,7 @@ mise exec -- uv run --no-project tools/scripts/release.py suggest
    ```
 
    It has three jobs.
-   - `resolve` first checks the `release` environment (see item 4 of the repository settings). It then finds the release commit: the first-parent commit on `main` that set every version file to `X.Y.Z` while its parent did not. `main` may have moved on since. The commit must be exactly what `release.py bump` makes of its parent, with the same file modes. `resolve` also refuses a version that already has a Release, or whose tag points at another commit. For each image it reads the digest at `:<sha>` and checks that the revision label names the release commit. It then verifies all three signed statements (build provenance, SBOM, and scan result) for that digest and image name. Each must come from the signer workflow `_build-scan-push.yml` on `main` for a `push` event, with a source commit that is the release commit or a later first-parent commit of `main`, the SBOM predicate must be a non-empty SPDX 2.3 document for that image and digest, and the scan predicate must record a passing Trivy scan for that image, digest, and release commit, each on the same attestation entry.
+   - `resolve` first checks the `release` environment (see item 4 of the repository settings). It then finds the release commit: the first-parent commit on `main` that set every version file to `X.Y.Z` while its parent did not. `main` may have moved on since. The commit must be exactly what `release.py bump` makes of its parent, with the same file modes. `resolve` also refuses a version that already has a Release, or whose tag points at another commit, and any version while the newest earlier tag has no GitHub Release. For each image it reads the digest at `:<sha>` and checks that the revision label names the release commit. It then verifies all three signed statements (build provenance, SBOM, and scan result) for that digest and image name. Each must come from the signer workflow `_build-scan-push.yml` on `main` for a `push` event, with a source commit that is the release commit or a later first-parent commit of `main`, the SBOM predicate must be a non-empty SPDX 2.3 document for that image and digest, and the scan predicate must record a passing Trivy scan for that image, digest, and release commit, each on the same attestation entry.
    - `verify` checks the image plan against the registry again. It then rescans every digest with a freshly downloaded vulnerability database at the full thresholds, using the policy of the workflow ref, and records the scan time. Only after the last scan does it check out the release commit. It starts a kind cluster, pulls the images by digest, loads them with `kind load`, and runs the integration suite with `PROFILE=full`. It rebuilds nothing. The release commit's own scripts and charts run here, because they are part of what is released.
    - `promote` waits for approval of the `release` environment. Approve it within 24 hours of the scan, or the run refuses. It then reads the digests and all three signed statements again, tags each digest `X.Y.Z` (the substrate images also get `<upstream>-platform.X.Y.Z`, for example `1.0.1-platform.0.0.1`), writes the release notes, and creates the tag `vX.Y.Z` and the GitHub Release on the release commit with the release App's token. It checks that the tag points at the release commit. A Release is marked Latest only when its version is the highest `v*` tag.
 
@@ -229,11 +230,18 @@ Dispatch the workflow again. Never use "Re-run" on Release Prepare, Release Prom
 | The scan is older than 24 hours at approval | Dispatch promote again. It scans again. |
 | A run waiting for approval | It holds the `release` concurrency group and blocks other releases. Reject or cancel it before releasing another version. Only one more run can wait behind it: a third dispatch replaces the second. |
 | Release Prepare says that `main` moved | Dispatch it again. |
-| Promote says that the tag conflicts | The tag `vX.Y.Z` points at another commit. Do not move it. Find out who created it, and prepare the next version. |
+| Promote says that the tag conflicts | The tag `vX.Y.Z` points at another commit. Do not move it. Find out who created it. Then have the tag removed, as described after this table, and prepare the next version. |
+| Promote says that an earlier version has a tag but no GitHub Release | Promote that version first, because the notes of the next one start from its tag. If it cannot be published any more, have its tag removed, as described after this table. |
 | Some image tags were written | Dispatch promote again. It creates the missing tags, accepts tags that already point at the right digest, and refuses before writing anything if a tag points at a different digest. |
 | The tag exists but the Release does not | Dispatch promote again. It creates the Release on the existing tag. The Release is marked Latest only if the version is the highest `v*` tag. |
 | The Release is already published | Promote refuses. Prepare the next version. |
 | Release Prepare ran before for this version | A failed run deletes its own branch, but a cancelled run can leave `release-prep/X.Y.Z` behind. Delete that branch, and close its pull request, before you dispatch again. |
+
+A tag that will never get its Release has to be removed, or no later version can be promoted. The tag ruleset refuses that, also to administrators:
+
+1. An administrator lifts the deletion rule of `release-tags`, deletes the tag, and turns the rule on again.
+2. Restore every entry under `upgrades/` that was deleted because that tag contained it.
+3. If you restored one, prepare a new version, and do not promote a version that was prepared before. The notes come from the release commit, so they would leave the entry out.
 
 ### Verifying images
 
@@ -340,11 +348,12 @@ If the commit check fails on a version that built before, upstream moved the tag
 - `exercised`: list the images that ran in the integration cluster. `--exemptions FILE` lists the images allowed not to run and makes any other image that did not run, or an exempt image that did, exit 1; `--ignore-namespace NS` (repeatable) leaves the pods of a namespace out.
 - `resolve`: print the first-parent commit of `refs/remotes/origin/main` that released a version.
 - `images`: print the image digests of a commit as JSON, after checking each image's revision and upstream-version labels.
+- `upgrade-base`: find the published version that an upgrade to a change starts from. `--base` is the commit the change is on and `--head` the commit with the change. When the change touches `charts/` or `libs/db/agent_director_db/` and `--base` contains a release, that is the newest such release. Otherwise it is `--base`, or the nearest earlier first-parent commit whose images are all published, at most 20 commits back. It writes `digests.tsv` (the format of `IMAGE_DIGESTS_FILE`) and `base.json` to the directory `--out`. It needs the full history and the `v*` tags. A release that has its tag but not yet its GitHub Release counts too. It reads the registry with the login that `crane` finds, if any, and says so when a package cannot be read without one.
 - `verify-attestations`: require provenance, SBOM, and scan attestations for every image of a plan.
 - `retag`: tag every image digest with the version, and never move an existing tag.
-- `notes`: write the GitHub Release notes.
+- `notes`: write the GitHub Release notes. Entries under `upgrades/` that are new since the previous release become the section "Breaking changes and upgrade steps".
 - `commit-payload`: print the GraphQL request that commits the version bump of the working tree.
-- `tag-state`: print `absent`, `resumable`, `released` or `conflict` for the tag of a version. The last two exit 1.
+- `tag-state`: print `absent`, `resumable`, `released` or `conflict` for the tag of a version. The last two exit 1. So do the others while the newest earlier tag has no GitHub Release.
 - `images-equal`: exit 1 unless two image plans are identical.
 - `build-status`: print one line about the push build of a commit. It is a hint, not a gate.
 - `scan-targets`: print the images that the daily scan covers.
@@ -529,6 +538,19 @@ Accept only 0. Any other code, such as 2 for a wrong argument, is a refusal too.
 
 A private repository on the GitHub Free plan cannot create attestations, so its images need an `exception`.
 
+### Checking a toolkit release
+`tools/scripts/toolkit_import.py` checks a tagged toolkit release on a workstation and writes a `ToolkitLock` JSON file with mode `0600`. It verifies that the tag points to a commit on the repository's default branch, validates `definitions/` (accepting stdio integrations with `transport.image` only), resolves each image digest, verifies the publisher attestation against that commit and runs the Trivy single-platform scan gate, pulls and inspects the image for `linux/amd64` (refusing images that declare `VOLUME`), lists its tools in an isolated container without network, checks tool version conformance against other releases when `tools.json` is present, and writes the lock file together with its SHA-256.
+
+```sh
+mise exec -- uv run --locked tools/scripts/toolkit_import.py \
+    agent-director/toolkit-core v0.1.0 --out toolkit-core.lock.json
+```
+
+- **Approved public publishers** live in [`tools/scripts/toolkit-publishers.yaml`](tools/scripts/toolkit-publishers.yaml) using the same `publishers:` format as `verify-publisher`. To add a public toolkit, add an entry naming its exact image repository and `verified` trust block.
+- **Private toolkits** do not belong in `tools/scripts/toolkit-publishers.yaml`. Keep their publishers file outside this repository and pass it with `--publishers FILE`.
+- **Unsigned images (`--approve-image DIGEST`):** when a publisher entry uses `exception`, `toolkit_import.py` prints the repository, commit, image, digest, reason, and a warning that nothing proves the image was built from that commit, then stops. Re-run with `--approve-image sha256:<digest>` only after you have verified that exact digest yourself.
+- **Recommended tag ruleset:** for a tag push, GitHub Actions runs the workflow file of the tagged commit, so someone who can push a tag without merging could tag an unreviewed commit and still obtain a valid attestation. `toolkit_import.py` therefore checks that the commit is on the repository's default branch; as a second layer, configure a GitHub tag ruleset on toolkit repositories restricting who can create or move `v*` tags.
+
 ### Reviewing image exceptions
 `Image Exceptions` runs every week and keeps one open issue with the label `image-exceptions`. It closes the issue when nothing is left. An expired `review_by` date never fails a pull request; only this issue shows it. The issue also gives the number of fixable CRITICAL and HIGH vulnerabilities of each pinned image, for information. To print the same report, run `mise exec -- uv run --locked tools/scripts/image_inventory.py review-exceptions`. Each line means:
 
@@ -552,6 +574,22 @@ Everything that a chart deploys by default, and every image under `images/`, mus
 2. Add an integration test that checks its behavior. The guard proves only that the workload runs.
 3. If the workload is off by default, the guard cannot see it. Give it its own integration coverage.
 4. If kind cannot run it, or an image has no workload yet, add an entry with a reason and an owner to `tests/integration/coverage-exemptions.toml`. See [Exemptions](tests/README.md#exemptions).
+
+### Declaring a breaking change
+A change is breaking when an existing installation needs more than a normal deploy to keep working, or when it loses something on the way. Examples are a renamed chart value, a Secret that the operator must create, a workflow type that no longer runs, data that cannot be carried over, and a definition or an export that is refused from then on. Until the first release, an in-place edit of `0001_baseline` is breaking only when the import refuses the data that the old version exported.
+
+1. Mark the pull request title with `!`. A footer `BREAKING CHANGE: <text>` in the description has the same effect. It starts a paragraph or follows other footers.
+2. Add a directory `upgrades/<YYYY-MM-DD>-<slug>/`. [`upgrades/README.md`](upgrades/README.md) describes its files.
+
+`scan-and-lint` fails when the pull request is marked as breaking and adds no entry. `release.py suggest` recognises the same marks. A `!` in the wrong place, as in `Feat!:`, fails too. A footer inside `<details>`, a code block or a quote does not count, because dependency bots copy upstream changelogs into the description. A mark on a commit of the branch does not count either, because the squash commit takes only the title and the description. If the mark is wrong, remove it and re-run the job; it reads the current title and description. An edit alone starts no run, but the merge queue checks the squash commit of each pull request in the same way.
+
+The maintainer approves the entry by merging the pull request. The release notes of the next version copy its text. The first release has no such section, because nobody upgrades to it from an earlier release.
+
+Entries are not kept forever:
+- Before the first release commit, delete all of them. Only `upgrades/README.md` stays.
+- After that, an entry may be deleted once the newest `v*` tag contains it. `scan-and-lint` refuses to delete it earlier, also while the first version is prepared but not tagged. The notes of the first release leave such entries out. If the change was reverted before a release commit contains the entry, rewrite the entry to say so. After that, add a new entry that says so.
+- The content of a release is fixed from its release commit on, hours before its tag exists. From then on `scan-and-lint` refuses to change the entries it contains. To correct one, write a new entry.
+- An entry that repeats a released one word for word is refused, and a copy of any existing entry does not count as the entry of a breaking change. The reviewer has to notice a copy with small edits.
 
 ### Database Migrations
 Schema changes are forward-only Alembic revisions in `libs/db/agent_director_db/migrations/versions/`.
@@ -589,7 +627,7 @@ Schema changes are forward-only Alembic revisions in `libs/db/agent_director_db/
 - Adding an id prefix. Add the prefix to `contracts.uids` and, for a table, to `ids.TABLE_ENTITY`. The prefix is also a schema change: the not-an-id CHECKs (`*_not_an_id`) and `subject_id_format` embed the registry as a frozen literal. One revision rewrites them (before the first release, edit `0001_baseline`):
   1. Before any `ALTER`, count the rows that already match `<prefix>-<id body>` in every not-an-id column and raise, naming each table and column, so the failure comes before the migration changes anything.
   2. Rewrite each CHECK in the revision (`DROP CONSTRAINT`, `ADD CONSTRAINT ... NOT VALID`, `VALIDATE CONSTRAINT`), using the predicate that `ids.not_an_id_sql` and `ids.first_party_id_sql` build from the new registry, frozen as a literal in the revision. The drop holds the table lock until the revision commits, so schedule it for a quiet window.
-  3. Say in the release notes that a definition whose slug (or an integration's `provider`) matches `<prefix>-<id body>` no longer validates, because `contracts.Slug` is built from the same registry.
+  3. Mark the pull request as breaking, and say in its entry under `upgrades/` (see [Declaring a breaking change](#declaring-a-breaking-change)) that a definition whose slug (or an integration's `provider`) matches `<prefix>-<id body>` no longer validates, because `contracts.Slug` is built from the same registry.
 - Register a table's export fate in the same change. Add an `ExportKind` (or a record kind) to `libs/db/agent_director_db/yamlio/registry.py` with its natural key, column allowlist and a reason for every column left out, or list the table in `NOT_EXPORTED` with a reason. `test_export_import_definitions.py` fails for a table or column that is neither, and the round-trip tests must stay byte-identical. Never export by reflection: the allowlist is also the leakage control.
 - Give every new column and every new allowed value a row in the seed (`seed_definitions.py` or `seed_records.py` in `libs/db/tests/unit/fixtures/`). The round-trip and restore tests see only what the seed holds. `test_seed_coverage.py` fails for a column that is NULL or has its default in every row, and for an allowed value that no row has, `true` and `false` included. List a value in `unseeded.toml` there, with the reason, only when no valid row can hold it. Build the CHECK of a value list with `TextEnum.check` or `enum_check`, because the test cannot read one written as plain SQL.
 - `libs/db/tests/unit/test_migrations.py` runs `alembic check` at head and compares constraint definitions, index predicates and generated columns against a database built from the models (autogenerate cannot see them); `test_db_privileges.py` enforces the privilege model. Both run in the `db:test` Nx target.

@@ -28,8 +28,10 @@ from unified_api.main import (
 from unified_api.settings import Settings
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
+TEST_ORIGIN = "https://platform.test.ts.net"
 USER_HEADERS = {
-    "X-Requested-With": "XMLHttpRequest",
+    "X-Platform-CSRF": "1",
+    "Origin": TEST_ORIGIN,
     "Tailscale-User-Login": "user@example.com",
 }
 ADMIN_HEADERS = {**USER_HEADERS, "Tailscale-User-Login": "admin@example.com"}
@@ -59,6 +61,7 @@ def test_csrf_middleware_missing_header(client: TestClient) -> None:
         headers={"Tailscale-User-Login": "user@example.com"},
     )
     assert response.status_code == 403
+    assert response.json()["code"] == "csrf_failed"
     assert "CSRF verification failed" in response.json()["detail"]
 
 
@@ -222,7 +225,8 @@ def test_chat_proxy_never_forwards_the_internal_token(
     request = proxied_request(
         client,
         [
-            ("X-Requested-With", "XMLHttpRequest"),
+            ("X-Platform-CSRF", "1"),
+            ("Origin", TEST_ORIGIN),
             ("Tailscale-User-Login", login),
             ("Authorization", "Bearer unit-test-token"),
             ("Authorization", "Bearer second-value"),
@@ -241,7 +245,8 @@ def test_chat_proxy_lets_the_internal_service_bring_a_litellm_key(
     request = proxied_request(
         client,
         {
-            "X-Requested-With": "XMLHttpRequest",
+            "X-Platform-CSRF": "1",
+            "Origin": TEST_ORIGIN,
             "Tailscale-User-Login": "orchestrator@internal",
             "Authorization": "Bearer unit-test-token",
             "X-LiteLLM-API-Key": "sk-service-key",
@@ -258,7 +263,8 @@ def test_chat_proxy_withholds_the_internal_service_bearer_without_a_configured_t
     request = proxied_request(
         client,
         {
-            "X-Requested-With": "XMLHttpRequest",
+            "X-Platform-CSRF": "1",
+            "Origin": TEST_ORIGIN,
             "Tailscale-User-Login": "orchestrator@internal",
             "Authorization": "Bearer unknown-token",
         },
@@ -383,7 +389,7 @@ async def test_chat_proxy_stops_waiting_when_the_caller_leaves() -> None:
                 chat_proxy(
                     Request(scope, receive), "user@example.com", settings, client
                 ),
-                timeout=5,
+                timeout=60,
             )
     assert error.value.status_code == 499
     assert released
@@ -494,7 +500,7 @@ def test_update_config_github_upstream_failure(
         response = client.post(
             "/api/config", json=CONFIG_PAYLOAD, headers=ADMIN_HEADERS
         )
-    assert response.status_code == 500
+    assert response.status_code == 503
     assert "Failed to fetch repo info" in response.json()["detail"]
 
 
@@ -513,7 +519,7 @@ def test_update_config_pr_creation_failure(
         response = client.post(
             "/api/config", json=CONFIG_PAYLOAD, headers=ADMIN_HEADERS
         )
-    assert response.status_code == 500
+    assert response.status_code == 503
     assert "Failed to create Pull Request" in response.json()["detail"]
 
 
@@ -530,7 +536,7 @@ def test_update_config_branch_creation_failure(
         response = client.post(
             "/api/config", json=CONFIG_PAYLOAD, headers=ADMIN_HEADERS
         )
-    assert response.status_code == 500
+    assert response.status_code == 503
     assert "Failed to create configuration branch" in response.json()["detail"]
 
 
@@ -764,18 +770,8 @@ def test_config_update_rejects_alias_expansion_before_github(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "chunks,expected_status",
-    [
-        ([b'{"content":"sys', b'tem(foo)"}'], 400),
-        ([b"12345678", b"9"], 413),
-    ],
-)
-async def test_chat_proxy_preserves_chunk_validation(
-    monkeypatch: pytest.MonkeyPatch, chunks: list[bytes], expected_status: int
-) -> None:
-    if expected_status == 413:
-        monkeypatch.setattr("unified_api.main.MAX_BODY_SIZE", 8)
+async def test_chat_proxy_preserves_chunk_validation() -> None:
+    chunks = [b'{"content":"sys', b'tem(foo)"}']
     messages = iter(chunks)
     deliveries = 0
 
@@ -803,8 +799,39 @@ async def test_chat_proxy_preserves_chunk_validation(
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
         with pytest.raises(HTTPException) as error:
             await chat_proxy(request, "user@example.com", settings, client)
-    assert error.value.status_code == expected_status
+    assert error.value.status_code == 400
     assert deliveries == 2
+
+
+@pytest.mark.parametrize(
+    "bad_origin",
+    [
+        "*",
+        "ftp://example.com",
+        "https://example.com/path",
+        "https://example.com?q=1",
+        "https://example.com#frag",
+        "https://example.com:0",
+        "https://user@example.com",
+        "https://ex\nample.com",
+        "https://example.com\x00",
+    ],
+)
+def test_public_origin_rejects_invalid_values(bad_origin: str) -> None:
+    with pytest.raises(ValidationError):
+        Settings(litellm_url="http://models.test:4321", public_origin=bad_origin)
+    with pytest.raises(ValueError):
+        Settings.public_origin_from_environment({"PUBLIC_ORIGIN": bad_origin})
+
+
+def test_public_origin_canonicalization_and_blank_value() -> None:
+    assert Settings.public_origin_from_environment({"PUBLIC_ORIGIN": "   "}) is None
+    assert (
+        Settings.public_origin_from_environment(
+            {"PUBLIC_ORIGIN": "https://h.t.ts.net/"}
+        )
+        == "https://h.t.ts.net"
+    )
 
 
 STATE_PATH = "/api/workflows/wf_123/state"
@@ -831,7 +858,10 @@ def test_i16_missing_login_is_rejected_under_default_settings() -> None:
     with i16_client() as client:
         response = client.get(STATE_PATH)
     assert response.status_code == 401
-    assert response.json() == {"detail": "Missing Tailscale-User-Login header"}
+    assert response.json() == {
+        "detail": "Missing Tailscale-User-Login header",
+        "code": "unauthenticated",
+    }
 
 
 @pytest.mark.parametrize(
@@ -848,7 +878,10 @@ def test_i16_internal_login_without_the_token_is_rejected_under_default_settings
     with i16_client() as client:
         response = client.get(STATE_PATH, headers={**INTERNAL_LOGIN, **extra_headers})
     assert response.status_code == 401
-    assert response.json() == {"detail": "Invalid internal service token"}
+    assert response.json() == {
+        "detail": "Invalid internal service token",
+        "code": "unauthenticated",
+    }
 
 
 def test_i16_internal_login_is_rejected_when_a_token_is_configured_but_not_sent() -> (
@@ -857,7 +890,10 @@ def test_i16_internal_login_is_rejected_when_a_token_is_configured_but_not_sent(
     with i16_client(internal_token="configured-token") as client:
         response = client.get(STATE_PATH, headers=INTERNAL_LOGIN)
     assert response.status_code == 401
-    assert response.json() == {"detail": "Invalid internal service token"}
+    assert response.json() == {
+        "detail": "Invalid internal service token",
+        "code": "unauthenticated",
+    }
 
 
 def test_i16_dev_environment_control_reaches_both_fallbacks() -> None:

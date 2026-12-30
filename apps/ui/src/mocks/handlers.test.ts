@@ -115,29 +115,46 @@ test("GET /api/config/models is rejected as unhandled", async () => {
 	);
 });
 
-test("POST /api/config enforces X-Requested-With CSRF header and creates PR", async () => {
+test("POST /api/config enforces X-Platform-CSRF header and creates PR", async () => {
 	const csrfFail = await fetch("http://localhost/api/config", {
 		method: "POST",
-		headers: { "Content-Type": "application/json" },
+		headers: {
+			"Content-Type": "application/json",
+			Origin: "http://localhost",
+			"X-Requested-With": "XMLHttpRequest",
+		},
 		body: JSON.stringify({ config_yaml: "model_list: []" }),
 	});
 	assert.equal(csrfFail.status, 403);
+	assert.deepEqual(await csrfFail.json(), {
+		detail: "CSRF verification failed",
+		code: "csrf_failed",
+	});
 
 	const badBody = await fetch("http://localhost/api/config", {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
-			"X-Requested-With": "XMLHttpRequest",
+			Origin: "http://localhost",
+			"X-Platform-CSRF": "1",
 		},
 		body: JSON.stringify({ config_yaml: "invalid: true" }),
 	});
 	assert.equal(badBody.status, 400);
+	const badBodyJson = (await badBody.json()) as {
+		detail: string;
+		code: string;
+	};
+	assert.deepEqual(Object.keys(badBodyJson).sort(), ["code", "detail"]);
+	assert.equal(badBodyJson.code, "bad_request");
+	assert.ok(badBodyJson.detail.length > 0);
 
 	const okRes = await fetch("http://localhost/api/config", {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
-			"X-Requested-With": "XMLHttpRequest",
+			Origin: "http://localhost",
+			"X-Platform-CSRF": "1",
 		},
 		body: JSON.stringify({ config_yaml: "model_list: []" }),
 	});
@@ -157,35 +174,36 @@ const postConfig = (body: string) =>
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
-			"X-Requested-With": "XMLHttpRequest",
+			Origin: "http://localhost",
+			"X-Platform-CSRF": "1",
 		},
 		body,
 	});
 
 test("POST /api/config rejects bodies outside ConfigUpdateRequest with 422", async () => {
-	for (const [body, type, loc] of [
+	for (const [body, expectedDetail] of [
 		[
 			JSON.stringify({ config_yaml: "model_list: []", extra: 1 }),
-			"extra_forbidden",
-			["body", "extra"],
+			"<unknown field>: Extra inputs are not permitted",
 		],
-		["{}", "missing", ["body", "config_yaml"]],
+		["{}", "config_yaml: Field required"],
 		[
 			JSON.stringify({ config_yaml: ["model_list"] }),
-			"string_type",
-			["body", "config_yaml"],
+			"config_yaml: Input should be a valid string",
 		],
 	] as const) {
 		const res = await postConfig(body);
 		assert.equal(res.status, 422, body);
-		const { detail } = (await res.json()) as {
-			detail: Array<{ type: string; loc: string[] }>;
-		};
-		assert.equal(detail[0]?.type, type);
-		assert.deepEqual(detail[0]?.loc, loc);
+		assert.deepEqual(await res.json(), {
+			detail: expectedDetail,
+			code: "validation_failed",
+		});
 	}
 	for (const body of ["not json", "null", "[]"]) {
-		assert.equal((await postConfig(body)).status, 422, body);
+		const res = await postConfig(body);
+		assert.equal(res.status, 422, body);
+		const json = (await res.json()) as { detail: string; code: string };
+		assert.equal(json.code, "validation_failed");
 	}
 });
 
@@ -227,18 +245,24 @@ test("POST /api/config does not validate YAML syntax", async () => {
 	assert.equal(res.status, 200);
 });
 
-test("POST /v1/chat/completions requires X-Requested-With header", async () => {
+test("POST /v1/chat/completions requires X-Platform-CSRF header", async () => {
 	const res = await fetch("http://localhost/v1/chat/completions", {
 		method: "POST",
-		headers: { "Content-Type": "application/json" },
+		headers: {
+			"Content-Type": "application/json",
+			Origin: "http://localhost",
+			"X-Requested-With": "XMLHttpRequest",
+		},
 		body: JSON.stringify({
 			messages: [{ role: "user", content: "hello" }],
 			stream: false,
 		}),
 	});
 	assert.equal(res.status, 403);
-	const body = (await res.json()) as { detail: string };
-	assert.match(body.detail, /CSRF/);
+	assert.deepEqual(await res.json(), {
+		detail: "CSRF verification failed",
+		code: "csrf_failed",
+	});
 });
 
 test("POST /v1/chat/completions supports SSE stream and JSON completion", async () => {
@@ -246,7 +270,8 @@ test("POST /v1/chat/completions supports SSE stream and JSON completion", async 
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
-			"X-Requested-With": "XMLHttpRequest",
+			Origin: "http://localhost",
+			"X-Platform-CSRF": "1",
 		},
 		body: JSON.stringify({
 			messages: [{ role: "user", content: "hello" }],
@@ -273,7 +298,8 @@ test("POST /v1/chat/completions supports SSE stream and JSON completion", async 
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
-			"X-Requested-With": "XMLHttpRequest",
+			Origin: "http://localhost",
+			"X-Platform-CSRF": "1",
 		},
 		body: JSON.stringify({
 			messages: [{ role: "user", content: "hello" }],

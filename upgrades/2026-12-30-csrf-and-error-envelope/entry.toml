@@ -1,0 +1,10 @@
+title = "Require X-Platform-CSRF header, Origin checks, and unified error responses"
+breaks = "Helm fails when caddyTailscale.enabled is true without caddyTailscale.tailnet; unsafe API calls using X-Requested-With or missing Origin/Referer fail with 403 csrf_failed; non-2xx responses use {detail, code} with 405 mapped to 422 and 500 to 503."
+steps = [
+  "When caddyTailscale.enabled is true, set caddyTailscale.tailnet in your Helm values to your full MagicDNS suffix (for example example.ts.net) so the chart sets PUBLIC_ORIGIN on unified-api.",
+  "If you run unified-api without caddyTailscale.tailnet, set PUBLIC_ORIGIN (and ALLOWED_ORIGINS only for cross-origin dev clients, as it now defaults to empty); otherwise unsafe HTTP methods fail closed with 403 and WebSocket upgrades close with code 1008.",
+  "Update any scripts or API clients calling POST, PUT, PATCH, or DELETE to replace X-Requested-With with a single X-Platform-CSRF: 1 header and a single matching Origin header (or Referer without userinfo), and send Origin on WebSocket upgrades.",
+  "Update any clients parsing API errors to read the JSON {detail, code} envelope and handle normalized statuses (405 becomes 422 validation_failed without Allow, 500 becomes 503 unavailable, and bodies over 10 MiB return 413 payload_too_large).",
+  "Deploy the new version.",
+]
+data = "kept"

@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up mise
-        uses: jdx/mise-action@v5.6.1
+        uses: jdx/mise-action@v5.6.2
 
       - name: Cache project dependencies and tool caches
         uses: actions/cache@v6.1.0
@@ -90,6 +90,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: mise exec -- uv run --locked tools/scripts/image_inventory.py check --changed-since 'HEAD^1'
 
+      # Title and description come from the API, because a re-run keeps those of the first
+      # run. The merge queue has none, so there each squash commit is checked by its message.
+      - name: Check breaking-change entries
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          entries=(mise exec -- uv run --no-project tools/scripts/upgrade_entries.py)
+          # The commit is fetched along with the release tags, because a shallow repository
+          # cannot be completed by a fetch that matches nothing, as before the first release.
+          git fetch --no-tags --unshallow origin "$GITHUB_SHA" 'refs/tags/v*:refs/tags/v*'
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            # Checks every commit against its parent, so a refusal names the pull request.
+            "${entries[@]}" require --base "$QUEUE_BASE"
+            "${entries[@]}" check
+          else
+            base=$(git rev-parse 'HEAD^1')
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pull-request.json"
+            "${entries[@]}" check --base "$base"
+            "${entries[@]}" require --base "$base" --pull-request "$RUNNER_TEMP/pull-request.json"
+          fi
+
       - name: Run remaining commit gates
         env:
           GH_TOKEN: ${{ github.token }}
@@ -116,7 +141,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up mise
-        uses: jdx/mise-action@v5.6.1
+        uses: jdx/mise-action@v5.6.2
 
       - name: Cache project dependencies and tool caches
         uses: actions/cache@v6.1.0

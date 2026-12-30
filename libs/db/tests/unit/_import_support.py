@@ -29,6 +29,7 @@ def _env(server: PgServer, database: str, user: str) -> dict[str, str]:
         "PGDATABASE": database,
         "PGUSER": user,
         "PGSSLMODE": "disable",
+        "PGCONNECT_TIMEOUT": "60",
     }
 
 

@@ -7,9 +7,6 @@ allowBuilds:
   nx: false
   msw: false
 minimumReleaseAge: 2880
-minimumReleaseAgeExclude:
-  # Renovate security update: next@16.4.5
-  - next@16.4.5
 overrides:
   # An optional peer that nothing here needs. Without this, pnpm gives Nx the TypeScript 5 of
   # tools/contracts-codegen, and the frontend image build installs it too.

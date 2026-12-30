@@ -54,6 +54,9 @@
 {{- end }}
 {{- end }}
 {{- if .Values.caddyTailscale.enabled }}
+{{- if not .Values.caddyTailscale.tailnet }}
+{{- fail "caddyTailscale.tailnet is required when caddyTailscale.enabled is true" }}
+{{- end }}
 {{- /* caddyConfig is itself a value, so an override would otherwise ignore these settings without an error. Comment lines are dropped first, so a commented-out directive does not count, and continued lines are joined. Each directive is judged by counting: every mention must be the one exact line (an inline comment, trailing blanks and a CR are tolerated), so a quoted name, a one-line block or a continued line cannot carry another value. */}}
 {{- $caddyfile := regexReplaceAll `(?m)^[ \t]*#.*$` (tpl .Values.caddyTailscale.caddyConfig .) "" }}
 {{- $caddyfile = regexReplaceAll `\\\r?\n` $caddyfile " " }}

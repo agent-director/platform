@@ -207,7 +207,7 @@ def test_a_number_a_bundle_can_hold_keeps_its_value(
 ) -> None:
     source, target = pair
     seed_records(owner_engine(source.owner), 0)
-    _set_payload_number(source, "run_events", "payload", number)
+    _set_payload_number(source, "audit_events", "details", number)
     signer = Signer(tmp_path)
     _apply(
         target,
@@ -217,8 +217,8 @@ def test_a_number_a_bundle_can_hold_keeps_its_value(
     with connect(target.owner) as connection:
         found = run_sql(
             connection,
-            "SELECT payload #> '{deep,0}' = %s::jsonb FROM run_events "
-            "WHERE payload ? 'deep'",
+            "SELECT details #> '{deep,0}' = %s::jsonb FROM audit_events "
+            "WHERE details ? 'deep'",
             (number,),
         ).fetchall()
     assert found == [(True,)]
