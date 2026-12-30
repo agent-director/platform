@@ -164,7 +164,7 @@ spec:
       ports:
         - protocol: TCP
           port: {{ include "platform.temporalPort" . }}
-    {{- range $component := list "unifiedApi" "litellm" "langfuse" }}
+    {{- range $component := list "unifiedApi" "litellm" }}
     {{- if (index $.Values $component).enabled }}
     - to:
         - podSelector:

@@ -46,7 +46,7 @@ A backup counts only if it can be restored without the machine that made it, and
 | Task results | Restored from a backup of their own. The feature that stores them is not finished without it |
 | Key of the run-state bucket | Kept outside the cluster by the operator, because a restored cluster cannot read the details of a run without it. The bucket itself is disposable and needs no backup |
 | Temporal's workflows | Lost on purpose: a restored workflow could repeat an outside action |
-| Sandbox snapshots, the Agent Substrate database, Langfuse traces | Lost on purpose. The services start empty |
+| Sandbox snapshots, the Agent Substrate database | Lost on purpose. The services start empty |
 | The Tailscale volume, generated passwords and certificates | Lost on purpose, and created again |
 
 ### Rules for every other kind of backup

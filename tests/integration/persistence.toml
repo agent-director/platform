@@ -44,11 +44,12 @@ fate = "lost"
 reason = "the search index of the workflows in the database temporal"
 owner = "1.7"
 
+# No chart declares it any more, but a cluster that was upgraded has it until someone drops it.
 [[store]]
-kind = "database"
+kind = "runtime-database"
 name = "langfuse"
 fate = "lost"
-reason = "traces help to debug recent runs and are no record of the platform"
+reason = "old traces that nothing reads any more; the upgrade leaves them for the operator to drop"
 owner = "1.5b"
 
 [[store]]
@@ -184,14 +185,6 @@ namespace = "platform"
 fate = "lost"
 reason = "the chart generates the token, and each start writes its hash to the database"
 owner = "0.12"
-
-[[store]]
-kind = "secret"
-name = "platform-langfuse-secret"
-namespace = "platform"
-fate = "lost"
-reason = "protects sessions and keys of the Langfuse database, which is lost too"
-owner = "1.5b"
 
 [[store]]
 kind = "secret"

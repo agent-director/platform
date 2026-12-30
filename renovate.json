@@ -254,15 +254,6 @@
     },
     {
       "description": [
-        "The shared configuration offers only the newest version of a package, which for Langfuse is a later major. Separate updates keep the pinned major current."
-      ],
-      "matchPackageNames": [
-        "docker.io/langfuse/langfuse"
-      ],
-      "separateMajorMinor": true
-    },
-    {
-      "description": [
         "Vikunja releases can carry database migrations. The Dockerfile pins the release commit and the migration head and count, so a bump needs a manual update of those ARGs and a read of the new migrations: the upgrade gets its own PR and is never merged automatically."
       ],
       "matchPackageNames": [
@@ -279,7 +270,6 @@
         "docker.io/rustfs/rc",
         "docker.io/rustfs/rustfs",
         "docker.io/amazon/aws-cli",
-        "docker.io/langfuse/langfuse",
         "docker.io/temporalio/*",
         "ghcr.io/berriai/litellm"
       ],

@@ -57,29 +57,21 @@ def test_the_workload_namespace_is_kept(chart_dir: str) -> None:
     assert namespace["metadata"]["annotations"][KEEP] == "keep"
 
 
-@pytest.mark.parametrize(
-    ("setting", "restarted"),
-    [
-        ("secrets.litellmMasterKey", "litellm"),
-        ("secrets.langfuseNextauthSecret", "langfuse"),
-        ("secrets.langfuseSalt", "langfuse"),
-    ],
-)
-def test_only_the_readers_of_a_changed_secret_restart(
-    chart_dir: str, cluster: FakeCluster, setting: str, restarted: str
+def test_only_the_reader_of_a_changed_secret_restarts(
+    chart_dir: str, cluster: FakeCluster
 ) -> None:
     chart = Path(chart_dir)
     enabled: dict[str, Setting] = {"litellm.enabled": True}
     offline = render(chart, enabled)
     installed = cluster.upgrade(chart, enabled)
     unchanged = cluster.upgrade(chart, enabled)
-    changed = cluster.upgrade(chart, {**enabled, setting: "rotated"})
-    for name in ("litellm", "langfuse"):
+    changed = cluster.upgrade(chart, {**enabled, "secrets.litellmMasterKey": "rotated"})
+    for name in ("litellm", "frontend"):
         template = pod_template(installed, workload(name))
         assert pod_template(offline, workload(name)) == template
         assert pod_template(unchanged, workload(name)) == template
         differs = pod_template(changed, workload(name)) != template
-        assert differs == (name == restarted), name
+        assert differs == (name == "litellm"), name
 
 
 def test_a_provider_key_in_the_live_secret_does_not_split_the_litellm_checksum(
@@ -129,12 +121,6 @@ def test_ateapi_restarts_only_when_the_database_password_changes(
     assert pod_template(changed, controller) == pod_template(installed, controller)
 
 
-def data_order(plain: dict[str, str]) -> list[str]:
-    """The Langfuse values in the order in which its template lists them."""
-    keys = ("nextauth-secret", "salt")
-    return [plain[key] for key in keys if key in plain]
-
-
 def test_the_new_checksums_are_not_fast_hashes(
     chart_dir: str, cluster: FakeCluster
 ) -> None:
@@ -144,22 +130,15 @@ def test_the_new_checksums_are_not_fast_hashes(
     substrate = cluster.upgrade(chart_path(chart_dir, SUBSTRATE), {})
     platform = cluster.upgrade(Path(chart_dir), {"litellm.enabled": True})
     stored = cluster.objects
-    assert data_order({"salt": "s", "nextauth-secret": "n"}) == ["n", "s"]
     for documents, deployment, annotation, secret in (
         (substrate, ATEAPI, "checksum/database", DATABASE_SECRET),
         (platform, workload("litellm"), "checksum/secrets", f"{FULLNAME}-secrets"),
-        (
-            platform,
-            workload("langfuse"),
-            "checksum/secrets",
-            f"{FULLNAME}-langfuse-secret",
-        ),
     ):
         annotations = pod_template(documents, deployment)["metadata"]["annotations"]
         data = stored["Secret", secret]["data"]
         plain = {key: base64.b64decode(value).decode() for key, value in data.items()}
-        # Also the exact inputs of the platform templates: one string, and a list.
-        inputs = (data, plain, *plain.values(), list(data_order(plain)))
+        # Also the exact input of the platform template: one string.
+        inputs = (data, plain, *plain.values())
         fast = {
             hashlib.sha256(
                 json.dumps(value, separators=(",", ":"), sort_keys=True).encode()

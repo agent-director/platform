@@ -125,8 +125,6 @@ dbMigrator:
     roleGrantsSha256: ""
 
 secrets:
-  langfuseNextauthSecret: "secret"
-  langfuseSalt: "salt"
   litellmMasterKey: "sk-local-dummy-key"
 
 caddyTailscale:
@@ -287,13 +285,6 @@ litellm:
     tag: "main-v1.79.0-stable@sha256:169a2446b37d5a02ebc12f1c94692ba1ed4c3525475ced3f31a462960c0a90a7"
   service:
     port: 4000
-langfuse:
-  enabled: true
-  image:
-    repository: docker.io/langfuse/langfuse
-    tag: "2.95.11@sha256:85c278dcab96c15db94191a5c1664f85aba2d7fb6771a00e99681c902c4b7015"
-  service:
-    port: 3000
 
 # Opt-in in-kind CLI profile; not a production server or durable store.
 temporalDev:

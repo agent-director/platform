@@ -22,16 +22,6 @@ images:
         upstream: null
         probe_tag: latest
         review_by: 2027-06-23
-  - repository: docker.io/langfuse/langfuse
-    version: "2.95.11"
-    digest: sha256:85c278dcab96c15db94191a5c1664f85aba2d7fb6771a00e99681c902c4b7015
-    scope: platform
-    trust:
-      exception:
-        reason: The publisher does not sign this image.
-        upstream: null
-        probe_tag: latest
-        review_by: 2027-06-23
   - repository: docker.io/rustfs/rc
     version: "v0.1.40"
     digest: sha256:2efea3a709947d58b6d501aa62272dad09970de8225664875e7b3f733d558f43
