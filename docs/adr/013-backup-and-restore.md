@@ -1,7 +1,7 @@
 # ADR 013: Backup and Restore
 
 ## Status
-Accepted. `director-db backup dump` and `backup seal` implement the backup set described here, and `director-db upgrade` marks a database as open and refuses one that a restore has not finished loading, or whose comment it cannot read. Everything else here is decided, not yet implemented: the schedule, the off-site upload, the restore check, the test of the off-site copy, the restore command, everything that sets the other two states of the mark, and what happens to runs, outside writes and outside accounts after a restore.
+Accepted. `director-db backup dump` and `backup seal` implement the backup set described here, `director-db backup check` restores a fresh dump into a scratch database and compares every table and sequence, and `director-db upgrade` marks a database as open and refuses one that a restore has not finished loading, or whose comment it cannot read. Everything else here is decided, not yet implemented: the schedule, the off-site upload, the test of the off-site copy, the restore command, everything that sets the other two states of the mark, and what happens to runs, outside writes and outside accounts after a restore.
 
 ## Context
 The platform's records are in one PostgreSQL server on one machine. Before a migration, the migrator dumps the database into RustFS on the same machine. That covers a bad upgrade, not the loss of the machine.

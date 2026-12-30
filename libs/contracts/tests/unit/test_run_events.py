@@ -1259,6 +1259,50 @@ _SCRUB_CASES: dict[str, tuple[str, str]] = {
         f'https://h/x?{_PASSWORD}="a {_PW}"',
         "https://h/x?[removed]",
     ),
+    "quoted-value-in-query-after-space": (
+        f'https://h/x?a=" {_PW}"',
+        "https://h/x?[removed]",
+    ),
+    "single-quoted-value-in-path-query-after-space": (
+        f"/path?a=' {_PW}'",
+        "/path?[removed]",
+    ),
+    "single-quoted-url-with-quoted-value-after-space": (
+        f"see 'https://h/x?a=' {_PW}'",
+        "see 'https://h/x?[removed]",
+    ),
+    "bare-quoted-query-after-space": (
+        f'https://h/x?" {_PW}"',
+        "https://h/x?[removed]",
+    ),
+    "escaped-quote-in-double-quoted-url-query-after-space": (
+        f'"https://h/x?a=1\\" {_PW}\\"',
+        '"https://h/x?[removed]',
+    ),
+    "double-backslash-before-closing-quote-preserves-trailing-text": (
+        '"https://h/x?a=1\\\\" ok',
+        '"https://h/x?[removed]\\\\" ok',
+    ),
+    "closed-double-quoted-url-query-preserves-trailing-text": (
+        'see "https://h/x?a=1" ok',
+        'see "https://h/x?[removed]" ok',
+    ),
+    "closed-single-quoted-url-query-preserves-trailing-text": (
+        "see 'https://h/x?a=1' ok",
+        "see 'https://h/x?[removed]' ok",
+    ),
+    "paired-quotes-before-url-query-still-truncates-opening-quote": (
+        f'""https://h/x?a=1" {_PW}"',
+        '""https://h/x?[removed]',
+    ),
+    "json-paired-quotes-before-url-query-still-truncates-opening-quote": (
+        f'{{"k":"v","u":https://h/x?a=1" {_PW}"}}',
+        '{"k":"v","u":https://h/x?[removed]',
+    ),
+    "escaped-quote-in-prefix-before-url-query-still-truncates-opening-quote": (
+        f'\\"https://h/x?a=1" {_PW}"',
+        '\\"https://h/x?[removed]',
+    ),
     "aws-session-key": (f"id {_aws('AS' + 'IA')}", "id [removed]"),
     "google-key": (f"key {_google()}", "key [removed]"),
     "jwt-start-with-an-early-escaped-slash": (
@@ -2754,6 +2798,11 @@ def test_run_event_record_accepts_every_event_type_and_rejects_model_construct(
     )
     assert record.event_type is event_type
     assert record.seq == 1
+    assert run_events.RunEventRecord.model_validate(record.model_dump()) == record
+    assert (
+        run_events.RunEventRecord.model_validate_json(record.model_dump_json())
+        == record
+    )
 
     # Also accepts raw dict payload (e.g. JSON deserialization).
     from_dict = run_events.RunEventRecord.model_validate(

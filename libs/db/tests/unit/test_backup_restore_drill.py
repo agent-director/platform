@@ -8,7 +8,6 @@ the database.
 """
 
 import hashlib
-import re
 import subprocess
 import uuid
 from collections.abc import Iterator, Mapping
@@ -37,14 +36,10 @@ from fixtures.seed_records import seed_records
 from psycopg import sql
 from test_db_privileges import privilege_violations
 
-from agent_director_db import backup, database_mark, migrate
+from agent_director_db import backup, database_mark, migrate, restore_load
 from agent_director_db.engine import create_sync
 
 _EXTENSIONS = ("pg_stat_statements", "citext", "hstore")
-_ARCHIVE_ENTRIES_TO_SKIP = re.compile(
-    r" SCHEMA - public| COMMENT - SCHEMA public| ACL - SCHEMA public"
-    r"| EXTENSION - | COMMENT - EXTENSION "
-)
 _NEXT_REVISION = "9002_after_the_dump"
 
 
@@ -221,44 +216,21 @@ def test_restore_into_a_recreated_database_rolls_back_one_revision(
     _drop(superuser, source)
     _create(superuser, source, template)
 
-    # 4. Filter the archive so the extension and schema entries do not collide.
+    # 4 & 5. Filter and restore as the owner through restore_load.load (with privileges).
     tools = pg_server.bin_dir
-    listing = subprocess.run(
-        [str(tools / "pg_restore"), "-l", str(restore)],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    kept = [
-        line
-        for line in listing.splitlines()
-        if not _ARCHIVE_ENTRIES_TO_SKIP.search(line)
-    ]
-    assert any("TABLE public alembic_version" in line for line in kept)
-    restore_list = tmp_path / "restore.list"
-    restore_list.write_text("\n".join(kept) + "\n", encoding="utf-8")
-
-    # 5. Restore as the owner: PGUSER=platform and no --role.
-    restore_env = backup.child_environment({**owner, "PATH": str(tools)})
+    restore_env = {**owner, "PATH": str(tools)}
     assert restore_env["PGUSER"] == "platform"
-    argv = [
-        str(tools / "pg_restore"),
-        "-L",
-        str(restore_list),
-        "--no-owner",
-        "--exit-on-error",
-        "-d",
-        source,
-        str(restore),
-    ]
-    assert not any(arg.startswith("--role") for arg in argv)
-    assert "--clean" not in argv
-    assert "--no-privileges" not in argv
-    assert "--create" not in argv
-    done = subprocess.run(
-        argv, env=restore_env, capture_output=True, text=True, check=False
-    )
-    assert done.returncode == 0, done.stderr
+    restore_engine = create_sync(restore_env)
+    try:
+        with restore_engine.connect() as connection:
+            restore_load.load(
+                restore,
+                connection.execution_options(isolation_level="AUTOCOMMIT"),
+                environ=restore_env,
+                privileges=True,
+            )
+    finally:
+        restore_engine.dispose()
 
     assert _contents(owner) == rows_at_dump
     assert "after_dump" not in _tables(owner)

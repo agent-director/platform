@@ -110,6 +110,13 @@ def _run(
     )
 
 
+def run_sql(
+    connection: Connection, statement: sql.Composable
+) -> CursorResult[*tuple[Any, ...]]:
+    """Run a driver-quoted SQL statement with parameter parsing disabled."""
+    return _run(connection, statement)
+
+
 def _relations(connection: Connection, kind: str) -> list[str]:
     rows = _run(connection, _RELATIONS.format(kind=sql.Literal(kind))).all()
     return [row[0] for row in rows]

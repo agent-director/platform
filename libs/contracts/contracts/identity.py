@@ -32,7 +32,7 @@ from pydantic.config import JsonDict
 
 from contracts.conventions import PageQuery
 from contracts.definitions import Slug
-from contracts.text import is_visible
+from contracts.text import has_visible_text, is_visible
 from contracts.uids import ProjectId, UserId, UserIdentityId
 
 # Roles and permissions
@@ -360,7 +360,7 @@ def _require_readable(value: str) -> str:
             "must not contain a line separator or a character that changes the text "
             "direction"
         )
-    if not any(is_visible(char) and not char.isspace() for char in value):
+    if not has_visible_text(value):
         raise ValueError("must contain a visible character")
     return value
 
