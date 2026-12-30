@@ -41,7 +41,9 @@ check_scan_log() {
     }
     trouble="$(grep -aE "$tab(WARN|ERROR)$tab|${tab}DEBUG$tab(\[[^]]*\] )?(Walk error|Analysis error)" "$1" |
         grep -avF -e "${tab}Using severities from other vendors" \
-            -e "${tab}[secret] The size of the scanned file is too large." || true)"
+            -e "${tab}[secret] The size of the scanned file is too large." \
+            -e "${tab}Third-party SBOM may lead to inaccurate vulnerability detection" \
+            -e "${tab}Recommend using Trivy to generate SBOMs" || true)"
     [[ -z "$trouble" ]] || {
         printf '%s\n' "$trouble" >&2
         printf 'scan-local: Trivy could not read everything in the image, see the lines above\n' >&2

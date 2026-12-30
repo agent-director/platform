@@ -198,6 +198,8 @@ def test_a_scan_refuses_override_files(
         ("DEBUG\t[dpkg] Unable to parse the available file\terr=x", True),
         ("WARN\tUsing severities from other vendors for some vulnerabilities.", True),
         ("WARN\t[secret] The size of the scanned file is too large. Use x", True),
+        ("WARN\tThird-party SBOM may lead to inaccurate vulnerability detection", True),
+        ("WARN\tRecommend using Trivy to generate SBOMs", True),
         ("WARN\tUnsupported os\tfamily=none", False),
         ("ERROR\t[secret] Failed to read content during streaming\terr=x", False),
         ("DEBUG\tWalk error\tfile_path=x", False),
