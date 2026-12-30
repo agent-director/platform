@@ -24,6 +24,10 @@ from sqlalchemy import Engine, insert, select, text, update
 from agent_director_db import enums
 from agent_director_db.base import Base
 from agent_director_db.ids import make_id
+from agent_director_db.models.config_schemas import validate_row
+from agent_director_db.models.tools import IntegrationRevision, approval_hash
+from contracts.tools import DiscoveredTool
+from contracts.tools import fingerprint as tool_fingerprint
 from fixtures.seed_definitions import SeedInfo, seed_definitions
 
 PURGE_REASON = "seed: project retired"
@@ -114,6 +118,7 @@ def seed_records(engine: Engine, order_seed: int = 0) -> RecordsInfo:
             now,
         )
         _seed_permissions(connection, order, projects["alpha"], alice, bob, now)
+        _seed_tool_registry(connection, order, definitions, alice, carol, now)
         global_decision = make_id("decision")
         _insert(
             connection,
@@ -1395,3 +1400,591 @@ def _seed_permissions(
                 }
             ],
         )
+
+
+def _seed_tool_registry(
+    connection: Any,
+    order: random.Random,
+    definitions: SeedInfo,
+    alice: str,
+    carol: str,
+    now: datetime,
+) -> None:
+    """Seed tool registry rows covering every column, enum value, and sequence edge case.
+
+    ``local-stdio`` (bound to ``alpha``) receives two revisions whose IDs sort against
+    their revision numbers, a carried approval -> revoke -> new approval chain, and three
+    activations (forward, forward, rollback). ``shared-tool`` (unbound to any project)
+    receives additional revisions/activations so every ``ACTOR_KIND`` and ``CLIENT_SURFACE``
+    value is seeded while keeping ``alpha``'s user closure limited to alice, bob, and carol.
+    """
+    owner = alice
+    local_id = definitions.definitions["local-stdio"]
+    shared_id = definitions.definitions["shared-tool"]
+
+    local_def = validate_row(
+        IntegrationRevision,
+        {
+            "definition": {
+                "slug": "local-stdio",
+                "name": "Local tool",
+                "kind": "sandbox_mcp",
+                "transport": {
+                    "kind": "stdio",
+                    "command": ["python", "-m", "tool", "on"],
+                    "image": "ghcr.io/example/local-tool",
+                },
+            }
+        },
+    )["definition"]
+    assert isinstance(local_def, dict)
+    shared_def = validate_row(
+        IntegrationRevision,
+        {
+            "definition": {
+                "slug": "shared-tool",
+                "name": "Shared tool",
+                "kind": "platform_mcp",
+                "transport": {
+                    "kind": "http",
+                    "url": "https://mcp.example.com/shared",
+                },
+            }
+        },
+    )["definition"]
+    assert isinstance(shared_def, dict)
+
+    def make_rev(
+        rev_id: str,
+        integration_id: str,
+        revision: int,
+        definition: dict[str, Any],
+        source_repo: str,
+        release: str,
+        commit: str,
+        image_repo: str,
+        digest_char: str,
+        lock_char: str,
+        scanned_at: datetime,
+        publisher_status: str,
+        actor_kind: str,
+        surface: str,
+        actor_user_id: str | None = None,
+        publisher_reason: str | None = None,
+        signer_workflow: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "id": rev_id,
+            "owner_id": owner,
+            "integration_id": integration_id,
+            "revision": revision,
+            "definition": definition,
+            "source_repository": source_repo,
+            "source_release": release,
+            "source_commit": commit,
+            "image_repository": image_repo,
+            "image_digest": "sha256:" + digest_char * 64,
+            "image_platform": "linux/amd64",
+            "publisher_status": publisher_status,
+            "publisher_reason": publisher_reason,
+            "signer_workflow": signer_workflow,
+            "source_ref": f"refs/tags/{release}"
+            if publisher_status == "verified"
+            else None,
+            "lock_sha256": lock_char * 64,
+            "scanned_at": scanned_at,
+            "actor_kind": actor_kind,
+            "actor_user_id": actor_user_id,
+            "surface": surface,
+            "operator": "alice@seed",
+        }
+
+    # Generate two revision IDs for local-stdio and assign the larger ID to revision 1
+    # so ID ordering disagrees with numeric revision ordering.
+    small_rev_id, large_rev_id = sorted([make_id("integrev"), make_id("integrev")])
+    local_rev1_id, local_rev2_id = large_rev_id, small_rev_id
+
+    _insert(
+        connection,
+        order,
+        "integration_revisions",
+        [
+            make_rev(
+                local_rev1_id,
+                local_id,
+                1,
+                local_def,
+                "example/local-tool",
+                "v1.0.0",
+                "a" * 40,
+                "ghcr.io/example/local-tool",
+                "1",
+                "2",
+                now - timedelta(days=5),
+                "verified",
+                "human",
+                "ui",
+                actor_user_id=alice,
+                signer_workflow="example/local-tool/.github/workflows/ci.yml",
+            )
+        ],
+    )
+    _insert(
+        connection,
+        order,
+        "integration_revisions",
+        [
+            make_rev(
+                local_rev2_id,
+                local_id,
+                2,
+                local_def,
+                "example/local-tool",
+                "1.1.0",
+                "b" * 64,
+                "ghcr.io/example/local-tool",
+                "3",
+                "4",
+                now - timedelta(days=2),
+                "exception",
+                "system",
+                "cli",
+                publisher_reason="seed unsigned release",
+            )
+        ],
+    )
+
+    shared_rev_ids = [make_id("integrev") for _ in range(4)]
+    shared_specs = [
+        (
+            1,
+            "v1.0.0",
+            "5",
+            "6",
+            "verified",
+            "agent",
+            "acp",
+            None,
+            None,
+            "example/shared-tool/.github/workflows/ci.yml",
+        ),
+        (
+            2,
+            "v1.1.0",
+            "7",
+            "8",
+            "exception",
+            "virtual_developer",
+            "slack",
+            None,
+            "seed exception",
+            None,
+        ),
+        (
+            3,
+            "v1.2.0",
+            "9",
+            "a",
+            "verified",
+            "human",
+            "api",
+            carol,
+            None,
+            "example/shared-tool/.github/workflows/ci.yml",
+        ),
+        (
+            4,
+            "v1.3.0",
+            "b",
+            "c",
+            "exception",
+            "system",
+            "break_glass",
+            None,
+            "seed break-glass exception",
+            None,
+        ),
+    ]
+    for rev_id, (num, rel, dch, lch, pstat, akind, surf, auid, preason, swf) in zip(
+        shared_rev_ids, shared_specs, strict=True
+    ):
+        _insert(
+            connection,
+            order,
+            "integration_revisions",
+            [
+                make_rev(
+                    rev_id,
+                    shared_id,
+                    num,
+                    shared_def,
+                    "example/shared-tool",
+                    rel,
+                    "c" * 40,
+                    "ghcr.io/example/shared-tool",
+                    dch,
+                    lch,
+                    now - timedelta(days=6 - num),
+                    pstat,
+                    akind,
+                    surf,
+                    actor_user_id=auid,
+                    publisher_reason=preason,
+                    signer_workflow=swf,
+                )
+            ],
+        )
+
+    def make_tool(
+        tool_id: str,
+        rev_id: str,
+        name: str,
+        title: str | None,
+        description: str | None,
+        input_schema: dict[str, Any],
+        output_schema: dict[str, Any] | None,
+        annotations: dict[str, Any] | None,
+        version: str,
+    ) -> dict[str, Any]:
+        discovered = DiscoveredTool(
+            name=name,
+            title=title,
+            description=description,
+            input_schema=input_schema,
+            output_schema=output_schema,
+            annotations=annotations,
+            version=version,
+        )
+        return {
+            "id": tool_id,
+            "owner_id": owner,
+            "integration_revision_id": rev_id,
+            "name": name,
+            "title": title,
+            "description": description,
+            "input_schema": input_schema,
+            "output_schema": output_schema,
+            "annotations": annotations,
+            "version": version,
+            "fingerprint": tool_fingerprint(discovered),
+        }
+
+    read_input: dict[str, Any] = {
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "token": {"type": "string"}},
+        "required": ["path"],
+        "additionalProperties": False,
+    }
+    read_output: dict[str, Any] = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+    }
+    comment_input: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "body": {"type": "string"},
+            "comments": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"body": {"type": "string"}},
+                },
+            },
+        },
+        "additionalProperties": False,
+    }
+    delete_input: dict[str, Any] = {
+        "type": "object",
+        "properties": {"id": {"type": "string"}},
+        "additionalProperties": False,
+    }
+    lookup_input: dict[str, Any] = {
+        "type": "object",
+        "properties": {"q": {"type": "string"}},
+        "additionalProperties": False,
+    }
+
+    t1_read = make_tool(
+        make_id("tool"),
+        local_rev1_id,
+        "read_item",
+        "Read item",
+        "Reads an item.",
+        read_input,
+        read_output,
+        {"readOnlyHint": True},
+        "1.0.0",
+    )
+    t1_comment = make_tool(
+        make_id("tool"),
+        local_rev1_id,
+        "post_comment",
+        None,
+        "Posts a comment.",
+        comment_input,
+        None,
+        None,
+        "1.0.0",
+    )
+    t2_read = make_tool(
+        make_id("tool"),
+        local_rev2_id,
+        "read_item",
+        "Read item",
+        "Reads an item.",
+        read_input,
+        read_output,
+        {"readOnlyHint": True},
+        "1.0.0",
+    )
+    t2_delete = make_tool(
+        make_id("tool"),
+        local_rev2_id,
+        "delete_item",
+        None,
+        None,
+        delete_input,
+        None,
+        None,
+        "1.0.0",
+    )
+    t_shared = make_tool(
+        make_id("tool"),
+        shared_rev_ids[0],
+        "lookup",
+        "Lookup",
+        "Unbound tool.",
+        lookup_input,
+        None,
+        None,
+        "1.0.0",
+    )
+    _insert(
+        connection,
+        order,
+        "integration_tools",
+        [t1_read, t1_comment, t2_read, t2_delete, t_shared],
+    )
+
+    def make_approval(
+        tool: dict[str, Any],
+        sequence: int,
+        action: str,
+        effect: str | None,
+        replay: str | None,
+        prose_fields: list[str] | None,
+        actor_kind: str,
+        surface: str,
+        actor_user_id: str | None = None,
+        reason: str | None = None,
+        carried_from_id: str | None = None,
+        approval_id: str | None = None,
+    ) -> dict[str, Any]:
+        digest = (
+            approval_hash(tool["fingerprint"], effect, replay, prose_fields)
+            if action == "approve" and effect is not None and replay is not None
+            else None
+        )
+        return {
+            "id": approval_id or make_id("toolok"),
+            "owner_id": owner,
+            "integration_tool_id": tool["id"],
+            "tool_fingerprint": tool["fingerprint"],
+            "sequence": sequence,
+            "action": action,
+            "effect": effect,
+            "replay": replay,
+            "external_prose_fields": prose_fields,
+            "approval_sha256": digest,
+            "reason": reason,
+            "carried_from_id": carried_from_id,
+            "actor_kind": actor_kind,
+            "actor_user_id": actor_user_id,
+            "surface": surface,
+            "operator": "alice@seed",
+        }
+
+    carried_source_id = make_id("toolok")
+    # Sequence 1 rows
+    _insert(
+        connection,
+        order,
+        "integration_tool_approvals",
+        [
+            make_approval(
+                t1_read,
+                1,
+                "approve",
+                "read_only",
+                "safe",
+                None,
+                "human",
+                "ui",
+                actor_user_id=alice,
+                approval_id=carried_source_id,
+            ),
+            make_approval(
+                t1_comment,
+                1,
+                "approve",
+                "external",
+                "unsafe",
+                ["body", "comments[*].body"],
+                "system",
+                "cli",
+                reason="approved with prose fields",
+            ),
+            make_approval(
+                t2_read,
+                1,
+                "approve",
+                "read_only",
+                "safe",
+                None,
+                "agent",
+                "acp",
+                carried_from_id=carried_source_id,
+            ),
+            make_approval(
+                t2_delete,
+                1,
+                "reject",
+                None,
+                None,
+                None,
+                "system",
+                "cli",
+                reason="rejected in seed",
+            ),
+            make_approval(
+                t_shared,
+                1,
+                "approve",
+                "read_only",
+                "safe",
+                None,
+                "human",
+                "ui",
+                actor_user_id=carol,
+            ),
+        ],
+    )
+    # Sequence 2 rows (revokes)
+    _insert(
+        connection,
+        order,
+        "integration_tool_approvals",
+        [
+            make_approval(
+                t1_comment,
+                2,
+                "revoke",
+                None,
+                None,
+                None,
+                "virtual_developer",
+                "api",
+                reason="revoked in seed",
+            ),
+            make_approval(
+                t2_read,
+                2,
+                "revoke",
+                None,
+                None,
+                None,
+                "system",
+                "break_glass",
+                reason="revoked carried approval",
+            ),
+        ],
+    )
+    # Sequence 3 rows (re-approvals)
+    _insert(
+        connection,
+        order,
+        "integration_tool_approvals",
+        [
+            make_approval(
+                t1_comment,
+                3,
+                "approve",
+                "external",
+                "safe",
+                [],
+                "human",
+                "slack",
+                actor_user_id=carol,
+                reason="re-approved after revoke",
+            ),
+            make_approval(
+                t2_read,
+                3,
+                "approve",
+                "workspace",
+                "unsafe",
+                None,
+                "human",
+                "ui",
+                actor_user_id=alice,
+                reason="re-approved after revoking carried",
+            ),
+        ],
+    )
+
+    def make_activation(
+        integration_id: str,
+        rev_id: str,
+        sequence: int,
+        routine: bool,
+        actor_kind: str,
+        surface: str,
+        actor_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "id": make_id("toolact"),
+            "owner_id": owner,
+            "integration_id": integration_id,
+            "integration_revision_id": rev_id,
+            "sequence": sequence,
+            "routine": routine,
+            "actor_kind": actor_kind,
+            "actor_user_id": actor_user_id,
+            "surface": surface,
+            "operator": "alice@seed",
+        }
+
+    # Three activations on local-stdio (forward -> forward -> rollback) and three on shared-tool.
+    _insert(
+        connection,
+        order,
+        "integration_activations",
+        [
+            make_activation(local_id, local_rev1_id, 1, False, "human", "ui", alice),
+            make_activation(shared_id, shared_rev_ids[0], 1, False, "agent", "acp"),
+        ],
+    )
+    _insert(
+        connection,
+        order,
+        "integration_activations",
+        [
+            make_activation(local_id, local_rev2_id, 2, True, "system", "cli"),
+            make_activation(
+                shared_id, shared_rev_ids[1], 2, True, "human", "slack", carol
+            ),
+        ],
+    )
+    _insert(
+        connection,
+        order,
+        "integration_activations",
+        [
+            make_activation(
+                local_id, local_rev1_id, 3, False, "virtual_developer", "api"
+            ),
+            make_activation(
+                shared_id, shared_rev_ids[0], 3, False, "system", "break_glass"
+            ),
+        ],
+    )

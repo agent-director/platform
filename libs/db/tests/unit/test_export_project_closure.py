@@ -210,13 +210,6 @@ def test_a_tool_reference_is_neither_followed_nor_resolved(
         ),
         (
             "alpha",
-            "UPDATE integrations SET slug = 'platform' WHERE slug = 'local-stdio'",
-            "integrations",
-            {"slug": "platform"},
-            r"integrations\[1\]: slug",
-        ),
-        (
-            "alpha",
             f"UPDATE logical_models SET slug = '{KEY_SLUG}' WHERE slug = 'code-writer'",
             "logical_models",
             {"slug": KEY_SLUG},
@@ -239,7 +232,6 @@ def test_a_tool_reference_is_neither_followed_nor_resolved(
     ],
     ids=[
         "bare tool name",
-        "reserved slug",
         "model slug like a key",
         "free text condition",
     ],
@@ -308,6 +300,16 @@ def test_a_project_bundle_round_trips_byte_identically(
     assert scalar(target.owner, "SELECT count(*) FROM projects") == 1
 
 
+_TOOL_REGISTRY_KINDS = frozenset(
+    {
+        "integration_revisions",
+        "integration_tools",
+        "integration_tool_approvals",
+        "integration_activations",
+    }
+)
+
+
 def test_a_project_bundle_with_records_holds_only_that_projects_records(
     pair: Any, tmp_path: Path
 ) -> None:
@@ -328,12 +330,69 @@ def test_a_project_bundle_with_records_holds_only_that_projects_records(
             # the row the purge wrote for a project that no longer exists.
             assert {row["project_id"] for row in rows} == {alpha.project}
             continue
+        if kind.name in _TOOL_REGISTRY_KINDS:
+            assert rows, kind.name
+            continue
         if kind.name == "decisions":
             assert info.global_decision not in {row["id"] for row in rows}
         assert {row["project"] for row in rows} == {"alpha"}, kind.name
     runs = {row["id"] for row in _record_rows(bundle, "runs")}
     assert runs == set(alpha.runs)
     assert runs.isdisjoint(beta.runs)
+
+
+def test_a_project_records_bundle_scopes_tool_registry_rows_to_bound_integrations(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    info = _seed(source)
+    local_id = info.definitions.definitions["local-stdio"]
+    shared_id = info.definitions.definitions["shared-tool"]
+    signer = Signer(tmp_path)
+
+    # alpha binds local-stdio (not shared-tool).
+    alpha_bundle = _export(
+        source, signer, tmp_path / "alpha", "alice/alpha", include_records=True
+    )
+    revs = _record_rows(alpha_bundle, "integration_revisions")
+    acts = _record_rows(alpha_bundle, "integration_activations")
+    tools = _record_rows(alpha_bundle, "integration_tools")
+    approvals = _record_rows(alpha_bundle, "integration_tool_approvals")
+    assert {row["integration_id"] for row in revs} == {local_id}
+    assert {row["integration_id"] for row in acts} == {local_id}
+    assert shared_id not in {row["integration_id"] for row in revs}
+    rev_ids = {row["id"] for row in revs}
+    assert {row["integration_revision_id"] for row in tools} <= rev_ids
+    tool_ids = {row["id"] for row in tools}
+    assert {row["integration_tool_id"] for row in approvals} <= tool_ids
+    assert len(revs) == 2
+    assert len(acts) == 3
+    assert len(tools) == 4
+    assert len(approvals) == 8
+
+    # beta binds no integrations, so no tool registry rows travel with it.
+    beta_bundle = _export(
+        source, signer, tmp_path / "beta", "alice/beta", include_records=True
+    )
+    for kind in _TOOL_REGISTRY_KINDS:
+        assert _record_rows(beta_bundle, kind) == [], kind
+
+    # Applying alpha's bundle restores local-stdio's active tools only.
+    assert _apply(target, alpha_bundle, signer).applied is True
+    assert (
+        scalar(
+            target.owner,
+            "SELECT count(DISTINCT integration_id) FROM active_integration_tools",
+        )
+        == 1
+    )
+    assert (
+        scalar(
+            target.owner,
+            "SELECT DISTINCT integration_slug FROM active_integration_tools",
+        )
+        == "local-stdio"
+    )
 
 
 @pytest.mark.parametrize("include_records", [False, True])

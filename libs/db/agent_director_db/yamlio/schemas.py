@@ -81,12 +81,16 @@ from agent_director_db.enums import (
     STRATUM_MODE,
     SYMBOL_KIND,
     TASK_ORIGIN,
+    TOOL_APPROVAL_ACTION,
+    TOOL_EFFECT,
+    TOOL_REPLAY,
     USER_IDENTITY_SURFACE,
     VERIFICATION_ORACLE,
     WORKFLOW_PROFILE,
     ActionClass,
     CallerKind,
     IntegrationAccess,
+    PublisherStatus,
     SubjectKind,
     TextEnum,
 )
@@ -95,6 +99,10 @@ from agent_director_db.models.config_schemas import (
     RowValidationError,
     is_login,
     is_not_an_id,
+)
+from agent_director_db.models.tools import (
+    IntegrationToolApprovalRow,
+    IntegrationToolRow,
 )
 from agent_director_db.yamlio.errors import ImportRejected
 from contracts.definitions import (
@@ -126,7 +134,11 @@ from contracts.uids import (
     DormantSymbolId,
     GradeOutcomeId,
     InstructionProfileId,
+    IntegrationActivationId,
     IntegrationId,
+    IntegrationRevisionId,
+    IntegrationToolApprovalId,
+    IntegrationToolId,
     LogicalModelId,
     OperatorGradeId,
     OutsideAccountId,
@@ -225,6 +237,12 @@ OutsideActionStatusValue = Annotated[
 ActionClassValue = Annotated[ActionClass, Field(strict=False)]
 CallerKindValue = Annotated[CallerKind, Field(strict=False)]
 SubjectKindValue = Annotated[SubjectKind, Field(strict=False)]
+PublisherStatusValue = Annotated[PublisherStatus, Field(strict=False)]
+ToolApprovalActionValue = Annotated[
+    str, AfterValidator(_member_of(TOOL_APPROVAL_ACTION))
+]
+ToolEffectValue = Annotated[str, AfterValidator(_member_of(TOOL_EFFECT))]
+ToolReplayValue = Annotated[str, AfterValidator(_member_of(TOOL_REPLAY))]
 
 
 class BundleModel(BaseModel):
@@ -962,6 +980,110 @@ class BundleOutsideAction(BundleModel):
     finished_at: Timestamp | None
     external_ref: str | None
     error_code: str | None
+
+
+class BundleIntegrationRevision(BundleModel):
+    id: IntegrationRevisionId | None = None
+    owner: str
+    integration_id: IntegrationId
+    revision: int
+    definition: JsonObject
+    source_repository: str
+    source_release: str
+    source_commit: str
+    image_repository: str
+    image_digest: str
+    image_platform: str
+    publisher_status: PublisherStatusValue
+    publisher_reason: str | None
+    signer_workflow: str | None
+    source_ref: str | None
+    lock_sha256: str
+    scanned_at: Timestamp
+    actor_kind: ActorKindValue
+    actor: str | None
+    surface: ClientSurfaceValue
+    operator: str
+    created_at: Timestamp
+
+
+class BundleIntegrationTool(BundleModel):
+    id: IntegrationToolId | None = None
+    owner: str
+    integration_revision_id: IntegrationRevisionId
+    name: str
+    title: str | None
+    description: str | None
+    input_schema: JsonObject
+    output_schema: JsonObject | None
+    annotations: JsonObject | None
+    version: str
+    fingerprint: str
+    created_at: Timestamp
+
+    @model_validator(mode="after")
+    def _validate_tool_row(self) -> "BundleIntegrationTool":
+        IntegrationToolRow.model_validate(
+            {
+                "name": self.name,
+                "title": self.title,
+                "description": self.description,
+                "input_schema": self.input_schema,
+                "output_schema": self.output_schema,
+                "annotations": self.annotations,
+                "version": self.version,
+                "fingerprint": self.fingerprint,
+            }
+        )
+        return self
+
+
+class BundleIntegrationToolApproval(BundleModel):
+    id: IntegrationToolApprovalId | None = None
+    owner: str
+    integration_tool_id: IntegrationToolId
+    tool_fingerprint: str
+    sequence: int
+    action: ToolApprovalActionValue
+    effect: ToolEffectValue | None
+    replay: ToolReplayValue | None
+    external_prose_fields: list[str] | None
+    approval_sha256: str | None
+    reason: str | None
+    carried_from_id: IntegrationToolApprovalId | None
+    actor_kind: ActorKindValue
+    actor: str | None
+    surface: ClientSurfaceValue
+    operator: str
+    created_at: Timestamp
+
+    @model_validator(mode="after")
+    def _validate_approval_row(self) -> "BundleIntegrationToolApproval":
+        IntegrationToolApprovalRow.model_validate(
+            {
+                "action": self.action,
+                "effect": self.effect,
+                "replay": self.replay,
+                "tool_fingerprint": self.tool_fingerprint,
+                "external_prose_fields": self.external_prose_fields,
+                "approval_sha256": self.approval_sha256,
+            }
+        )
+        return self
+
+
+class BundleIntegrationActivation(BundleModel):
+    id: IntegrationActivationId | None = None
+    owner: str
+    integration_id: IntegrationId
+    integration_revision_id: IntegrationRevisionId
+    sequence: int
+    routine: bool
+    actor_kind: ActorKindValue
+    actor: str | None
+    surface: ClientSurfaceValue
+    operator: str
+    created_at: Timestamp
 
 
 # --- Validation --------------------------------------------------------------------

@@ -209,6 +209,10 @@ def test_the_record_kinds_are_in_the_order_pack_writes_them() -> None:
         "stratum_calibration_state",
         "outside_actions",
         "audit_events",
+        "integration_revisions",
+        "integration_tools",
+        "integration_tool_approvals",
+        "integration_activations",
     ]
 
 
@@ -424,6 +428,108 @@ def test_a_restore_keeps_the_graduations_and_checkpoints_it_was_given(
         "SELECT count(*) FROM dormant_symbol_registry WHERE cleared_at IS NOT NULL"
     )
     assert scalar(target.owner, cleared) == scalar(source.owner, cleared) > 0
+
+
+def test_a_restore_keeps_active_integration_tools_immediately(
+    pair: Any, tmp_path: Path
+) -> None:
+    """Unlike spec_artifact_approvals, restored tool approvals and activations take
+    effect right away, preserving reversed-ID revisions, three activations, and the
+    carried approval -> revoke -> re-approval chain."""
+    source, target = pair
+    signer = Signer(tmp_path)
+    bundle = _bundle(source, tmp_path, signer)
+    active_query = (
+        "SELECT integration_slug, name, major, version, fingerprint, effect, replay,"
+        " external_prose_fields FROM active_integration_tools ORDER BY 1, 2"
+    )
+    source_active = _rows(source.owner, active_query)
+    assert len(source_active) >= 2
+    # Dry run reports counts for all four tool registry tables.
+    dry = _dry(target, bundle, signer)
+    for table in (
+        "integration_revisions",
+        "integration_tools",
+        "integration_tool_approvals",
+        "integration_activations",
+    ):
+        assert dry.counts[table] > 0, table
+    # Apply restores active_integration_tools immediately with origin = 'import'.
+    _apply(target, bundle, signer)
+    assert _rows(target.owner, active_query) == source_active
+    assert (
+        scalar(
+            target.owner,
+            "SELECT count(*) FROM integration_tool_approvals WHERE origin = 'import'",
+        )
+        == dry.counts["integration_tool_approvals"]
+    )
+    assert (
+        scalar(
+            target.owner,
+            "SELECT count(*) FROM integration_activations WHERE origin = 'import'",
+        )
+        == dry.counts["integration_activations"]
+    )
+
+
+def test_a_definitions_only_bundle_carries_no_tool_registry_rows(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    signer = Signer(tmp_path)
+    seed_records(owner_engine(source.owner), 0)
+    bundle = export_signed(app_engine(source), signer, tmp_path / "defs")
+    names = {path.name for path in bundle.iterdir()}
+    for table in (
+        "integration_revisions",
+        "integration_tools",
+        "integration_tool_approvals",
+        "integration_activations",
+    ):
+        assert not any(name.startswith(f"{table}.") for name in names), table
+    _apply(target, bundle, signer)
+    assert scalar(target.owner, "SELECT count(*) FROM active_integration_tools") == 0
+
+
+def _tamper_tool_description(rows: list[dict[str, Any]]) -> None:
+    rows[0].update(description="tampered description")
+
+
+def _tamper_tool_fingerprint(rows: list[dict[str, Any]]) -> None:
+    rows[0].update(fingerprint="0" * 64)
+
+
+def _tamper_approval_sha256(rows: list[dict[str, Any]]) -> None:
+    next(row for row in rows if row["action"] == "approve").update(
+        approval_sha256="0" * 64
+    )
+
+
+@pytest.mark.parametrize(
+    ("file_name", "mutator"),
+    [
+        ("integration_tools.0001.yaml", _tamper_tool_description),
+        ("integration_tools.0001.yaml", _tamper_tool_fingerprint),
+        ("integration_tool_approvals.0001.yaml", _tamper_approval_sha256),
+    ],
+    ids=["tampered-description", "tampered-fingerprint", "tampered-approval-sha256"],
+)
+def test_a_tampered_tool_registry_bundle_is_refused_on_dry_run_and_apply(
+    file_name: str,
+    mutator: Any,
+    pair: Any,
+    tmp_path: Path,
+) -> None:
+    source, target = pair
+    signer = Signer(tmp_path)
+    bundle = _bundle(source, tmp_path, signer)
+    rewrite_rows(bundle, signer, file_name, mutator)
+    for apply in (False, True):
+        with pytest.raises(ImportRejected) as error:
+            _dry(target, bundle, signer, apply=apply, allow_role_grants=True)
+        assert error.value.code is ImportRejectCode.INVALID
+    assert scalar(target.owner, "SELECT count(*) FROM users") == 0
 
 
 def test_phases_keep_their_positions(pair: Any, tmp_path: Path) -> None:
@@ -1145,6 +1251,18 @@ FUTURE_TIMES = {
         "finished_at = CASE WHEN finished_at IS NOT NULL THEN now() + interval '3 days' END"
     ),
     "audit_events": "UPDATE audit_events SET occurred_at = now() + interval '2 days'",
+    "integration_revisions": (
+        "UPDATE integration_revisions SET scanned_at = now() + interval '2 days'"
+    ),
+    "integration_tools": (
+        "UPDATE integration_tools SET created_at = now() + interval '2 days'"
+    ),
+    "integration_tool_approvals": (
+        "UPDATE integration_tool_approvals SET created_at = now() + interval '2 days'"
+    ),
+    "integration_activations": (
+        "UPDATE integration_activations SET created_at = now() + interval '2 days'"
+    ),
 }
 
 

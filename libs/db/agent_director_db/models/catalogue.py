@@ -6,12 +6,12 @@ reference between owner-scoped rows is a composite foreign key on
 ``(owner_id, ...)``, so no row can point at another tenant's row.
 
 Every contracts limit has a database counterpart here, so a row the database
-accepts can be exported and imported again. The endpoint URL rule is built from
-the contracts constants; the other limits are literals, and the boundary test
-that runs each value through the database and the contracts model is their drift
-guard. The exceptions are the reserved integration slug, a logical model's slug that
-looks like a generated key, the syntax of an edge condition, and most limits inside
-JSONB values, such as the shape of a tool reference: only the write-time validation
+accepts can be exported and imported again. The endpoint URL and image repository
+rules are built from the contracts constants; the other limits are literals, and the
+boundary test that runs each value through the database and the contracts model is
+their drift guard. The exceptions are a logical model's slug that looks like a
+generated key, the syntax of an edge condition, and most limits inside JSONB
+values, such as the shape of a tool reference: only the write-time validation
 enforces them.
 """
 
@@ -72,6 +72,8 @@ from contracts.definitions import (
     BUILTIN_TOOL_SOURCE,
     ENDPOINT_IP_HOST_PATTERN,
     ENDPOINT_URL_PATTERN,
+    IMAGE_REPOSITORY_PATTERN,
+    MAX_IMAGE_REPOSITORY,
     BlockContract,
     IntegrationTransport,
     JsonPassthrough,
@@ -107,6 +109,19 @@ def endpoint_check_sql(expression: str) -> str:
     return (
         f"({expression} IS NULL OR ({expression} ~ '^{url}$' "
         f"AND {expression} !~ '^{host}'))"
+    )
+
+
+def image_repository_check_sql(expression: str) -> str:
+    """Return the predicate that holds when ``expression`` is an image repository.
+
+    ``IMAGE_REPOSITORY_PATTERN`` is already anchored, so it is embedded without
+    adding another ``^...$`` wrapper.
+    """
+    pattern = _checked_pattern(IMAGE_REPOSITORY_PATTERN)
+    return (
+        f"(char_length({expression}) <= {MAX_IMAGE_REPOSITORY}"
+        f" AND {expression} ~ '{pattern}')"
     )
 
 
@@ -246,6 +261,17 @@ class Integration(CatalogueDefinition, Base):
             _is_object("transport"),
             CheckConstraint(
                 endpoint_check_sql("(transport ->> 'url')"), name="transport_url"
+            ),
+            CheckConstraint(
+                "(transport ->> 'image') IS NULL OR ("
+                "transport ->> 'kind' = 'stdio' AND "
+                + image_repository_check_sql("(transport ->> 'image')")
+                + ")",
+                name="transport_image",
+            ),
+            CheckConstraint(
+                f"slug <> '{_checked_pattern(BUILTIN_TOOL_SOURCE)}'",
+                name="slug_not_reserved",
             ),
             *slug_checks("provider"),
             CheckConstraint(
@@ -692,8 +718,7 @@ register_slug(Integration, "provider")
 register_text_rule(LogicalModel, "slug", "not a credential", is_accepted_slug)
 register_slug(WorkflowNode, "node_key")
 register_tool_name(BlockIntegrationRequirement)
-# The bundle model refuses this slug, so a stored one could be exported and then
-# never imported. There is no CHECK for it.
+# The bundle model and the database CHECK both refuse this slug.
 register_text_rule(Integration, "slug", "not reserved", is_not_reserved)
 
 # The text rule: a column that is wholly a URL with userinfo is refused on write,

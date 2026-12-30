@@ -335,7 +335,7 @@ class Builder:
         }
         if entity == "integrations":
             # One name for each definition, unless the test chooses one.
-            row["name"] = "tool-" + definition.rpartition("-")[2]
+            row["name"] = "svc-" + definition.rpartition("-")[2]
         row.update(c)
         return self._put(table, row)
 
@@ -2563,12 +2563,119 @@ def test_a_stored_transport_without_an_image_keeps_its_exact_form() -> None:
         assert validate_row(Integration, {"transport": stored})["transport"] == stored
 
 
-def test_the_slug_platform_is_refused_for_an_integration_only() -> None:
+def test_the_slug_platform_is_refused_for_an_integration_only(world: World) -> None:
     failure = _rejected(Integration, {"slug": "platform"})
     assert failure is not None
     assert failure.column == "slug"
     assert _rejected(Integration, {"slug": "platform-tools"}) is None
     assert _rejected(Variant, {"slug": "platform"}) is None
+    assert_check_rejects(
+        world.env,
+        "INSERT INTO integrations (id, owner_id, slug, name, kind, transport)"
+        " VALUES (%s, %s, 'platform', 'n', 'platform_mcp', %s)",
+        (make_id("integ"), world.owner, Jsonb(GOOD_TRANSPORT)),
+        "ck_integrations_slug_not_reserved",
+    )
+    with _transaction(world.env) as connection:
+        Builder(connection, world.owner).integration(slug="platform-tools")
+
+
+IMAGE_REPOSITORY_CASES: list[tuple[str | None, bool]] = [
+    ("ghcr.io/agent-director/toolkit-core-mcp", True),
+    ("ghcr.io/org/a.b_c--d", True),
+    ("ghcr.io/a/" + "b" * 245, True),
+    ("ghcr.io/a/" + "b" * 246, False),
+    ("GHCR.io/agent-director/toolkit-core-mcp", False),
+    ("ghcr.io/Agent-Director/toolkit-core-mcp", False),
+    ("ghcr.io:5000/agent-director/toolkit-core-mcp", False),
+    ("ghcr.io/agent-director/toolkit-core-mcp:latest", False),
+    ("ghcr.io/agent-director/toolkit-core-mcp:1.0.0", False),
+    (f"ghcr.io/agent-director/toolkit-core-mcp@sha256:{'a' * 64}", False),
+    ("https://ghcr.io/agent-director/toolkit-core-mcp", False),
+    ("agent-director/toolkit-core-mcp", False),
+    ("localhost/agent-director/toolkit-core-mcp", False),
+    ("toolkit-core-mcp", False),
+    ("ghcr.io/agent-director/toolkit-core-mcp\n", False),
+    ("", False),
+    (None, True),
+]
+
+
+def test_transport_image_agrees_with_contracts(world: World) -> None:
+    with _boundary(world.env, world.owner) as b:
+        for image, expected in IMAGE_REPOSITORY_CASES:
+            stdio: dict[str, object] = {"kind": "stdio", "command": ["x"]}
+            if image is not None:
+                stdio["image"] = image
+            else:
+                stdio["image"] = None
+            integration_row = _row_for(
+                b,
+                "integrations",
+                {"kind": "sandbox_mcp", "transport": stdio},
+            )
+            _agrees(
+                f"transport image stdio {image!r}",
+                b.accepts(
+                    lambda row=integration_row: _insert_row(
+                        b.connection, "integrations", row
+                    )
+                ),
+                contracts_accepts(
+                    lambda transport=stdio: IntegrationTransport.model_validate(
+                        transport
+                    )
+                ),
+                expected,
+            )
+            if image is not None:
+                http: dict[str, object] = {**GOOD_TRANSPORT, "image": image}
+                http_row = _row_for(
+                    b,
+                    "integrations",
+                    {"kind": "platform_mcp", "transport": http},
+                )
+                _agrees(
+                    f"transport image http {image!r}",
+                    b.accepts(
+                        lambda row=http_row: _insert_row(
+                            b.connection, "integrations", row
+                        )
+                    ),
+                    contracts_accepts(
+                        lambda transport=http: IntegrationTransport.model_validate(
+                            transport
+                        )
+                    ),
+                    False,
+                )
+        # image=None on http is accepted by both.
+        http_none: dict[str, object] = {**GOOD_TRANSPORT, "image": None}
+        http_none_row = _row_for(
+            b,
+            "integrations",
+            {"kind": "platform_mcp", "transport": http_none},
+        )
+        _agrees(
+            "transport image http None",
+            b.accepts(
+                lambda row=http_none_row: _insert_row(b.connection, "integrations", row)
+            ),
+            contracts_accepts(lambda: IntegrationTransport.model_validate(http_none)),
+            True,
+        )
+    # Explicit refusal check name on http image.
+    assert_check_rejects(
+        world.env,
+        "INSERT INTO integrations (id, owner_id, slug, name, kind, transport)"
+        " VALUES (%s, %s, 'bad-http-img', 'n', 'platform_mcp', %s)",
+        (
+            make_id("integ"),
+            world.owner,
+            Jsonb({**GOOD_TRANSPORT, "image": "ghcr.io/org/app"}),
+        ),
+        "ck_integrations_transport_image",
+    )
 
 
 def test_secret_shaped_values_are_scanned_only_where_the_contract_says() -> None:

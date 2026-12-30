@@ -66,6 +66,26 @@ def test_unmapped_entities_have_their_prefix_and_alias(
         adapter.validate_python(f"user-{BODY}")
 
 
+@pytest.mark.parametrize(
+    ("alias", "entity", "prefix"),
+    [
+        ("IntegrationRevisionId", "integration_revision", "integrev"),
+        ("IntegrationToolId", "integration_tool", "tool"),
+        ("IntegrationToolApprovalId", "integration_tool_approval", "toolok"),
+        ("IntegrationActivationId", "integration_activation", "toolact"),
+    ],
+)
+def test_tool_registry_entities_have_their_prefix_and_alias(
+    alias: str, entity: str, prefix: str
+) -> None:
+    assert uids.FIRST_PARTY_PREFIXES[entity] == prefix
+    assert _pattern(ALIASES[alias]) == uids.id_pattern(prefix)
+    adapter = TypeAdapter(ALIASES[alias])
+    assert adapter.validate_python(f"{prefix}-{BODY}") == f"{prefix}-{BODY}"
+    with pytest.raises(ValidationError):
+        adapter.validate_python(f"user-{BODY}")
+
+
 @pytest.mark.parametrize("name", sorted(ALIASES))
 def test_alias_pattern_is_the_registered_id_pattern(name: str) -> None:
     pattern = _pattern(ALIASES[name])
