@@ -265,11 +265,17 @@ class KeyRing:
 
     def mac(self, data: bytes) -> str:
         """Compute ``<active_key_id>:<hex-hmac-sha256>`` over ``data``."""
-        if not isinstance(data, bytes):
-            raise SealError("mac requires bytes")
+        return self.mac_parts(data)
+
+    def mac_parts(self, *chunks: bytes) -> str:
+        """Compute ``<active_key_id>:<hex-hmac-sha256>`` incrementally over ``chunks``."""
         derived = self._keys[self._active]
-        digest = hmac.new(derived.mac_key, data, hashlib.sha256).hexdigest()
-        return f"{self._active}:{digest}"
+        mac = hmac.new(derived.mac_key, digestmod=hashlib.sha256)
+        for chunk in chunks:
+            if not isinstance(chunk, bytes):
+                raise SealError("mac requires bytes")
+            mac.update(chunk)
+        return f"{self._active}:{mac.hexdigest()}"
 
     def mac_matches(self, data: bytes, expected: str) -> bool:
         """Return True iff ``expected`` is a valid MAC for ``data`` under any loaded key."""

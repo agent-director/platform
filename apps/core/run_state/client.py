@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import dataclasses
 import re
+from collections.abc import Sequence
 from datetime import timedelta
-from typing import Final
+from typing import Any, Final
 
+from temporalio.api.common.v1 import Payload
+from temporalio.api.enums.v1 import ApplicationErrorCategory
 from temporalio.api.failure.v1 import Failure
 from temporalio.client import Client
 from temporalio.contrib.aws.s3driver import S3StorageDriver
@@ -18,7 +21,7 @@ from temporalio.converter import (
     FailureConverter,
     PayloadConverter,
 )
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import ApplicationError, FailureError
 from temporalio.service import TLSConfig
 
 from run_state.crypto import KeyRing, RunStateCodec
@@ -27,13 +30,66 @@ from run_state.objects import RunObjects
 EXTERNAL_STORAGE_THRESHOLD_BYTES: Final = 32 * 1024
 _WITHHELD_FAILURE_MESSAGE: Final = "Failure text withheld by the worker"
 _SAFE_ERROR_TYPE_RE: Final = re.compile(r"[\w.:-]{1,200}")
+_MAX_FAILURE_CAUSES: Final = 10
+_PAYLOAD_PROTO_TYPES: Final = frozenset(
+    {"temporal.api.common.v1.Payload", "temporal.api.common.v1.Payloads"}
+)
+
+
+class _NoPayloadsConverter(PayloadConverter):
+    """Drop failure detail payloads instead of encoding them into Temporal failures."""
+
+    def to_payloads(self, values: Sequence[Any]) -> list[Payload]:
+        del values
+        return []
+
+    def from_payloads(
+        self, payloads: Sequence[Payload], type_hints: list[type] | None = None
+    ) -> list[Any]:
+        del payloads, type_hints
+        return []
+
+
+def _safe_error_type(name: object) -> str:
+    if isinstance(name, str) and _SAFE_ERROR_TYPE_RE.fullmatch(name):
+        return name
+    return "ApplicationError"
+
+
+def _scrub_failure_tree(failure: Failure) -> None:
+    """Remove all free text, stack traces, and payload details from ``failure`` and its causes."""
+    current: Failure | None = failure
+    for depth in range(_MAX_FAILURE_CAUSES):
+        if current is None:
+            return
+        current.message = _WITHHELD_FAILURE_MESSAGE
+        current.stack_trace = ""
+        current.ClearField("encoded_attributes")
+        current.ClearField("source")
+        kind = current.WhichOneof("failure_info")
+        if kind is not None:
+            info = getattr(current, kind)
+            for field, _ in info.ListFields():
+                if (
+                    field.message_type is not None
+                    and field.message_type.full_name in _PAYLOAD_PROTO_TYPES
+                ):
+                    info.ClearField(field.name)
+            if kind == "application_failure_info" and info.type:
+                info.type = _safe_error_type(info.type)
+        if depth == _MAX_FAILURE_CAUSES - 1:
+            current.ClearField("cause")
+            return
+        current = current.cause if current.HasField("cause") else None
 
 
 class RedactedFailureConverter(DefaultFailureConverter):
     """Fail-closed default failure converter that withholds raw failure text and details.
 
-    Keeps ``run_state`` independent of ``orchestrator``. Workers that also need sanitized
-    call-site places and full SDK failure metadata can pass
+    Preserves Temporal control-flow failure kinds (such as ``CancelledError`` and
+    ``TimeoutError``) and ``ApplicationError`` retry metadata while stripping all free
+    text, stack traces, and payload details. Keeps ``run_state`` independent of
+    ``orchestrator``; workers needing sanitized call-site places can pass
     ``orchestrator.failures.WithheldFailureConverter`` via ``failure_converter_class``.
     """
 
@@ -45,21 +101,24 @@ class RedactedFailureConverter(DefaultFailureConverter):
     ) -> None:
         del payload_converter
         failure.Clear()
+        if isinstance(exception, FailureError) and not isinstance(
+            exception, ApplicationError
+        ):
+            super().to_failure(exception, _NoPayloadsConverter(), failure)
+            _scrub_failure_tree(failure)
+            return
         failure.message = _WITHHELD_FAILURE_MESSAGE
         info = failure.application_failure_info
         info.SetInParent()
-        raw_type = (
-            exception.type
-            if isinstance(exception, ApplicationError) and exception.type
-            else type(exception).__name__
-        )
-        info.type = (
-            raw_type
-            if isinstance(raw_type, str) and _SAFE_ERROR_TYPE_RE.fullmatch(raw_type)
-            else "ApplicationError"
-        )
         if isinstance(exception, ApplicationError):
+            if exception.type:
+                info.type = _safe_error_type(exception.type)
             info.non_retryable = exception.non_retryable
+            info.category = ApplicationErrorCategory.ValueType(exception.category or 0)
+            if exception.next_retry_delay:
+                info.next_retry_delay.FromTimedelta(exception.next_retry_delay)
+        else:
+            info.type = _safe_error_type(type(exception).__name__)
 
 
 def data_converter(

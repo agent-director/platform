@@ -32,6 +32,7 @@ from temporalio.contrib.aws.s3driver import S3StorageDriverClient
 
 from contracts.run_types import ObjectRef
 from run_state.crypto import (
+    _OFFLOAD_THRESHOLD_BYTES,
     MAX_KEY_ID_LEN,
     NONCE_BYTES,
     TAG_BYTES,
@@ -49,7 +50,6 @@ DEFAULT_DEADLINE_SECONDS: Final = 60.0
 _DELETE_BATCH_SIZE: Final = 1000
 _OBJECT_AAD_PREFIX: Final = "run-object-v1:"
 _OBJECT_KEY_MAC_PREFIX: Final = b"run-object-key-v1:"
-_OFFLOAD_THRESHOLD_BYTES: Final = 64 * 1024
 _READ_CHUNK_BYTES: Final = 256 * 1024
 _MAX_ENVELOPE_OVERHEAD: Final = 2 + MAX_KEY_ID_LEN + NONCE_BYTES + TAG_BYTES
 
@@ -179,8 +179,8 @@ def _object_aad(key: str) -> bytes:
     return f"{_OBJECT_AAD_PREFIX}{key}".encode()
 
 
-def _key_suffix_input(run_id: str, name: str, data: bytes) -> bytes:
-    """Frame ``(run_id, name, data)`` unambiguously so S3 key suffixes do not leak cross-run equality."""
+def _key_suffix_prefix(run_id: str, name: str) -> bytes:
+    """Frame ``(run_id, name)`` unambiguously so S3 key suffixes do not leak cross-run equality."""
     run_bytes = run_id.encode("utf-8")
     name_bytes = name.encode("utf-8")
     return (
@@ -189,7 +189,6 @@ def _key_suffix_input(run_id: str, name: str, data: bytes) -> bytes:
         + run_bytes
         + len(name_bytes).to_bytes(4, "big")
         + name_bytes
-        + data
     )
 
 
@@ -297,9 +296,37 @@ class RunObjects(S3StorageDriverClient):
         return {}
 
     def _compute_end_time(self, deadline: float | None) -> float:
-        loop = asyncio.get_running_loop()
         limit = self._default_deadline if deadline is None else deadline
-        return loop.time() + max(0.0, limit)
+        if isinstance(limit, bool) or not math.isfinite(limit) or limit < 0:
+            raise ValueError("deadline must be finite and non-negative")
+        return asyncio.get_running_loop().time() + limit
+
+    async def _wait_for_retry(
+        self,
+        *,
+        resolved_end: float,
+        delay: float,
+        last_error: RunObjectError,
+        waiting: WaitingCallback | None,
+    ) -> float:
+        loop = asyncio.get_running_loop()
+        if resolved_end - loop.time() <= 0:
+            raise last_error from None
+
+        if waiting is not None:
+            res = waiting()
+            if inspect.isawaitable(res):
+                await res
+
+        remaining = resolved_end - loop.time()
+        jittered = random.uniform(delay / 2, delay)
+        if remaining <= jittered:
+            raise last_error from None
+
+        await asyncio.sleep(jittered)
+        if resolved_end - loop.time() <= 0:
+            raise last_error from None
+        return min(self._max_backoff, delay * 2)
 
     async def _run_with_retry(
         self,
@@ -311,7 +338,6 @@ class RunObjects(S3StorageDriverClient):
         waiting: WaitingCallback | None = None,
         **kwargs: Any,
     ) -> Any:
-        loop = asyncio.get_running_loop()
         resolved_end = (
             self._compute_end_time(deadline) if end_time is None else end_time
         )
@@ -332,28 +358,20 @@ class RunObjects(S3StorageDriverClient):
             except BotoCoreError:
                 raise RunObjectError("object storage client error") from None
 
-            remaining = resolved_end - loop.time()
-            if remaining <= 0:
-                raise last_error from None
-
-            if waiting is not None:
-                res = waiting()
-                if inspect.isawaitable(res):
-                    await res
-
-            remaining = resolved_end - loop.time()
-            if remaining <= 0:
-                raise last_error from None
-
-            pause = min(remaining, random.uniform(delay / 2, delay))
-            await asyncio.sleep(pause)
-            delay = min(self._max_backoff, delay * 2)
+            delay = await self._wait_for_retry(
+                resolved_end=resolved_end,
+                delay=delay,
+                last_error=last_error,
+                waiting=waiting,
+            )
 
     def _prepare_put(
         self, valid_run_id: str, valid_name: str, data: bytes
     ) -> tuple[str, str, bytes]:
         mac = self._keys.mac(data)
-        key_mac = self._keys.mac(_key_suffix_input(valid_run_id, valid_name, data))
+        key_mac = self._keys.mac_parts(
+            _key_suffix_prefix(valid_run_id, valid_name), data
+        )
         digest = key_mac.split(":", 1)[1]
         key = f"runs/{valid_run_id}/{valid_name}-{digest}"
         sealed = self._keys.seal(data, aad=_object_aad(key))
@@ -440,17 +458,26 @@ class RunObjects(S3StorageDriverClient):
             return await asyncio.to_thread(self._open_and_verify, sealed, ref)
         return self._open_and_verify(sealed, ref)
 
-    async def _iter_objects(
+    async def _iter_list_pages(
         self,
         prefix: str,
         *,
+        delimiter: str | None = None,
         start_after: str | None = None,
         end_time: float,
         waiting: WaitingCallback | None = None,
     ) -> AsyncIterator[Mapping[str, Any]]:
+        loop = asyncio.get_running_loop()
         token: str | None = None
+        seen_tokens: set[str] = set()
+        first_page = True
         while True:
+            if not first_page and loop.time() >= end_time:
+                raise RunObjectError("object storage listing exceeded deadline")
+            first_page = False
             list_kwargs: dict[str, Any] = {"Bucket": self._bucket, "Prefix": prefix}
+            if delimiter is not None:
+                list_kwargs["Delimiter"] = delimiter
             if token is not None:
                 list_kwargs["ContinuationToken"] = token
             elif start_after is not None:
@@ -461,16 +488,34 @@ class RunObjects(S3StorageDriverClient):
                 waiting=waiting,
                 **list_kwargs,
             )
-            for item in page.get("Contents") or []:
-                yield item
+            yield page
             if not page.get("IsTruncated"):
                 break
             next_token = page.get("NextContinuationToken")
-            if not isinstance(next_token, str) or not next_token or next_token == token:
+            if (
+                not isinstance(next_token, str)
+                or not next_token
+                or next_token in seen_tokens
+            ):
                 raise RunObjectError(
                     "object storage truncated listing without a new continuation token"
                 )
+            seen_tokens.add(next_token)
             token = next_token
+
+    async def _iter_objects(
+        self,
+        prefix: str,
+        *,
+        start_after: str | None = None,
+        end_time: float,
+        waiting: WaitingCallback | None = None,
+    ) -> AsyncIterator[Mapping[str, Any]]:
+        async for page in self._iter_list_pages(
+            prefix, start_after=start_after, end_time=end_time, waiting=waiting
+        ):
+            for item in page.get("Contents") or []:
+                yield item
 
     async def _list_common_prefixes(
         self,
@@ -480,33 +525,13 @@ class RunObjects(S3StorageDriverClient):
         waiting: WaitingCallback | None = None,
     ) -> list[str]:
         prefixes: list[str] = []
-        token: str | None = None
-        while True:
-            list_kwargs: dict[str, Any] = {
-                "Bucket": self._bucket,
-                "Prefix": prefix,
-                "Delimiter": "/",
-            }
-            if token is not None:
-                list_kwargs["ContinuationToken"] = token
-            page = await self._run_with_retry(
-                self._client.list_objects_v2,
-                end_time=end_time,
-                waiting=waiting,
-                **list_kwargs,
-            )
+        async for page in self._iter_list_pages(
+            prefix, delimiter="/", end_time=end_time, waiting=waiting
+        ):
             for entry in page.get("CommonPrefixes") or []:
                 cp = entry.get("Prefix")
                 if isinstance(cp, str) and cp.startswith(prefix):
                     prefixes.append(cp)
-            if not page.get("IsTruncated"):
-                break
-            next_token = page.get("NextContinuationToken")
-            if not isinstance(next_token, str) or not next_token or next_token == token:
-                raise RunObjectError(
-                    "object storage truncated listing without a new continuation token"
-                )
-            token = next_token
         return prefixes
 
     async def _delete_prefix(
@@ -516,31 +541,51 @@ class RunObjects(S3StorageDriverClient):
         end_time: float,
         waiting: WaitingCallback | None = None,
     ) -> int:
+        loop = asyncio.get_running_loop()
         deleted = 0
         pending_keys: list[str] = []
+        first_batch = True
 
         async def _flush(batch: list[str]) -> int:
-            payload = {
-                "Objects": [{"Key": k} for k in batch],
-                "Quiet": True,
-            }
-            resp = await self._run_with_retry(
-                self._client.delete_objects,
-                Bucket=self._bucket,
-                Delete=payload,
-                end_time=end_time,
-                waiting=waiting,
-            )
-            errors = resp.get("Errors") or []
-            if errors:
+            nonlocal first_batch
+            remaining_batch = list(batch)
+            delay = self._initial_backoff
+            while True:
+                if not first_batch and loop.time() >= end_time:
+                    raise RunObjectError("object storage delete exceeded deadline")
+                first_batch = False
+                payload = {
+                    "Objects": [{"Key": k} for k in remaining_batch],
+                    "Quiet": True,
+                }
+                resp = await self._run_with_retry(
+                    self._client.delete_objects,
+                    Bucket=self._bucket,
+                    Delete=payload,
+                    end_time=end_time,
+                    waiting=waiting,
+                )
+                errors = resp.get("Errors") or []
+                if not errors:
+                    return len(batch)
+                retry_keys: list[str] = []
                 for err in errors:
                     code = str(err.get("Code", ""))
                     if code in _ACCESS_DENIED_CODES:
                         raise ObjectAccessDenied("object storage delete denied")
-                raise RunObjectError(
-                    "object storage delete failed for one or more keys"
+                    err_key = err.get("Key")
+                    if code not in _RETRYABLE_S3_CODES or not isinstance(err_key, str):
+                        raise RunObjectError(
+                            "object storage delete failed for one or more keys"
+                        )
+                    retry_keys.append(err_key)
+                remaining_batch = retry_keys
+                delay = await self._wait_for_retry(
+                    resolved_end=end_time,
+                    delay=delay,
+                    last_error=RunObjectError("object storage temporarily unavailable"),
+                    waiting=waiting,
                 )
-            return len(batch)
 
         async for item in self._iter_objects(
             prefix, end_time=end_time, waiting=waiting

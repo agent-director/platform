@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
-import boto3
 import pytest
 from botocore.exceptions import (
     ClientError,
@@ -67,7 +66,6 @@ from run_state import (
 
 _KEY_A = bytes(range(32))
 _KEY_B = bytes(range(32, 64))
-_KEY_C = bytes(range(64, 96))
 
 
 def _b64(raw: bytes) -> str:
@@ -79,13 +77,10 @@ def _ring_json(active: str, keys: Mapping[str, bytes]) -> str:
 
 
 def _make_s3_client() -> Any:
-    return boto3.client(
-        "s3",
+    return create_s3_client(
         endpoint_url="http://127.0.0.1:9000",
-        aws_access_key_id="test-access",
-        aws_secret_access_key="test-secret",
-        region_name="us-east-1",
-        config=default_s3_config(),
+        access_key="test-access",
+        secret_key="test-secret",
     )
 
 
@@ -593,11 +588,11 @@ class TestRunObjects:
         s3.meta.events.register("provide-client-params.s3.PutObject", _capture_put)
 
         with Stubber(s3) as stubber:
-            from run_state.objects import _key_suffix_input
+            from run_state.objects import _key_suffix_prefix
 
             expected_mac = ring_v1.mac(secret)
-            expected_suffix = ring_v1.mac(
-                _key_suffix_input("run-1", "step/out", secret)
+            expected_suffix = ring_v1.mac_parts(
+                _key_suffix_prefix("run-1", "step/out"), secret
             ).split(":", 1)[1]
             expected_key = f"runs/run-1/step/out-{expected_suffix}"
             stubber.add_response(
@@ -610,8 +605,8 @@ class TestRunObjects:
                 key=expected_key, mac=expected_mac, size=len(secret)
             )
             # Same plaintext stored under a different run gets a distinct S3 key suffix.
-            other_suffix = ring_v1.mac(
-                _key_suffix_input("run-2", "step/out", secret)
+            other_suffix = ring_v1.mac_parts(
+                _key_suffix_prefix("run-2", "step/out"), secret
             ).split(":", 1)[1]
             assert other_suffix != expected_suffix
 
@@ -1189,7 +1184,7 @@ class TestRunObjects:
             with pytest.raises(ObjectAccessDenied):
                 await objects.delete_run("run-abc")
 
-        # Generic partial delete error raises RunObjectError.
+        # Non-retryable partial delete error raises RunObjectError immediately.
         with Stubber(s3) as stubber:
             stubber.add_response(
                 "list_objects_v2",
@@ -1205,7 +1200,7 @@ class TestRunObjects:
                     "Errors": [
                         {
                             "Key": "runs/run-abc/k-1",
-                            "Code": "InternalError",
+                            "Code": "InvalidRequest",
                             "Message": "boom",
                         }
                     ]
@@ -1220,6 +1215,62 @@ class TestRunObjects:
             )
             with pytest.raises(RunObjectError):
                 await objects.delete_run("run-abc")
+
+        # Retryable per-key SlowDown in DeleteObjects retries only the failed key.
+        retry_objects = RunObjects(s3, "run-state", ring, initial_backoff=0.001)
+        waits: list[int] = []
+        with Stubber(s3) as stubber:
+            stubber.add_response(
+                "list_objects_v2",
+                {
+                    "IsTruncated": False,
+                    "Contents": [
+                        {"Key": "runs/run-abc/k-1", "LastModified": now},
+                        {"Key": "runs/run-abc/k-2", "LastModified": now},
+                    ],
+                },
+                {"Bucket": "run-state", "Prefix": "runs/run-abc/"},
+            )
+            stubber.add_response(
+                "delete_objects",
+                {
+                    "Errors": [
+                        {
+                            "Key": "runs/run-abc/k-2",
+                            "Code": "SlowDown",
+                            "Message": "slow down",
+                        }
+                    ]
+                },
+                {
+                    "Bucket": "run-state",
+                    "Delete": {
+                        "Objects": [
+                            {"Key": "runs/run-abc/k-1"},
+                            {"Key": "runs/run-abc/k-2"},
+                        ],
+                        "Quiet": True,
+                    },
+                },
+            )
+            stubber.add_response(
+                "delete_objects",
+                {"Deleted": [{"Key": "runs/run-abc/k-2"}]},
+                {
+                    "Bucket": "run-state",
+                    "Delete": {
+                        "Objects": [{"Key": "runs/run-abc/k-2"}],
+                        "Quiet": True,
+                    },
+                },
+            )
+            assert (
+                await retry_objects.delete_run(
+                    "run-abc", deadline=5.0, waiting=lambda: waits.append(1)
+                )
+                == 2
+            )
+        assert waits == [1]
 
     @pytest.mark.asyncio
     async def test_botocore_and_ssl_errors_sanitized_without_leaking_or_retrying_tls(
@@ -1830,13 +1881,240 @@ class TestEdgeCasesAndHardening:
             assert await objects.delete_run("run-1", workflow_type="null") == 0
 
     @pytest.mark.asyncio
-    async def test_shared_deadline_bounds_multi_page_list_runs(self) -> None:
+    async def test_shared_deadline_bounds_multi_page_and_validates_per_call_deadline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import asyncio
+
         ring = KeyRing.from_mapping("k1", {"k1": _KEY_A})
         s3 = _make_s3_client()
         objects = RunObjects(
-            s3, "run-state", ring, initial_backoff=0.02, max_backoff=0.05
+            s3, "run-state", ring, initial_backoff=0.05, max_backoff=0.1
         )
         now = datetime.datetime(2026, 12, 29, 12, 0, tzinfo=datetime.UTC)
+
+        # Invalid per-call deadlines fail closed.
+        for bad_deadline in (float("inf"), float("nan"), -1.0, True):
+            with pytest.raises(ValueError):
+                await objects.list_runs(deadline=bad_deadline)
+
+        # Controlled clock: positive deadline=1.0; page 1 advances clock past end_time,
+        # so page 2 is aborted before even issuing a second S3 call.
+        clock = [100.0]
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", lambda: clock[0])
+
+        def _page1_advances_clock(**_kwargs: Any) -> dict[str, Any]:
+            clock[0] = 102.0
+            return {
+                "IsTruncated": True,
+                "NextContinuationToken": "p2",
+                "Contents": [{"Key": "runs/run-1/a", "LastModified": now}],
+            }
+
+        with (
+            patch.object(s3, "list_objects_v2", side_effect=_page1_advances_clock),
+            pytest.raises(RunObjectError, match="exceeded deadline"),
+        ):
+            await objects.list_runs(deadline=1.0)
+
+        # Oscillating continuation tokens (tok-a -> tok-b -> tok-a) fail closed.
+        with Stubber(s3) as stubber:
+            stubber.add_response(
+                "list_objects_v2",
+                {
+                    "IsTruncated": True,
+                    "NextContinuationToken": "tok-a",
+                    "Contents": [],
+                },
+                {"Bucket": "run-state", "Prefix": "runs/"},
+            )
+            stubber.add_response(
+                "list_objects_v2",
+                {
+                    "IsTruncated": True,
+                    "NextContinuationToken": "tok-b",
+                    "Contents": [],
+                },
+                {
+                    "Bucket": "run-state",
+                    "Prefix": "runs/",
+                    "ContinuationToken": "tok-a",
+                },
+            )
+            stubber.add_response(
+                "list_objects_v2",
+                {
+                    "IsTruncated": True,
+                    "NextContinuationToken": "tok-a",
+                    "Contents": [],
+                },
+                {
+                    "Bucket": "run-state",
+                    "Prefix": "runs/",
+                    "ContinuationToken": "tok-b",
+                },
+            )
+            with pytest.raises(RunObjectError, match="continuation token"):
+                await objects.list_runs(deadline=10.0)
+
+        # Post-waiting() deadline exhaustion and post-deadline sleep avoidance:
+        # remaining <= jittered raises immediately without firing a post-deadline attempt.
+        clock[0] = 200.0
+        calls = 0
+
+        def _fail_503(**_kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            raise ClientError(
+                {
+                    "Error": {"Code": "ServiceUnavailable"},
+                    "ResponseMetadata": {
+                        "RequestId": "req-503",
+                        "HostId": "host-1",
+                        "HTTPStatusCode": 503,
+                        "HTTPHeaders": {},
+                        "RetryAttempts": 0,
+                    },
+                },
+                "ListObjectsV2",
+            )
+
+        def _advance_clock() -> None:
+            clock[0] = 200.98  # remaining=0.02 <= delay/2 (0.025)
+
+        with (
+            patch.object(s3, "list_objects_v2", side_effect=_fail_503),
+            pytest.raises(RunObjectError),
+        ):
+            await objects.list_runs(deadline=1.0, waiting=_advance_clock)
+        assert calls == 1
+
+    def test_redacted_failure_converter_preserves_control_exceptions_and_withholds_text(
+        self,
+    ) -> None:
+        from temporalio.api.failure.v1 import Failure
+        from temporalio.converter import PayloadConverter
+        from temporalio.exceptions import (
+            ApplicationErrorCategory,
+            CancelledError,
+            TimeoutType,
+            is_cancelled_exception,
+        )
+        from temporalio.exceptions import TimeoutError as TemporalTimeoutError
+
+        conv = RedactedFailureConverter()
+        secret = "SECRET_FAILURE_DETAIL_42"
+
+        # CancelledError stays canceled_failure_info and satisfies is_cancelled_exception.
+        cancel_failure = Failure(message="stale", stack_trace="stale", source="stale")
+        conv.to_failure(
+            CancelledError(secret), PayloadConverter.default, cancel_failure
+        )
+        assert cancel_failure.WhichOneof("failure_info") == "canceled_failure_info"
+        assert cancel_failure.message == WITHHELD
+        assert cancel_failure.stack_trace == ""
+        assert secret not in cancel_failure.SerializeToString().decode(
+            "utf-8", errors="ignore"
+        )
+        decoded_cancel = conv.from_failure(cancel_failure, PayloadConverter.default)
+        assert is_cancelled_exception(decoded_cancel)
+
+        # TimeoutError stays timeout_failure_info with text stripped.
+        timeout_failure = Failure()
+        conv.to_failure(
+            TemporalTimeoutError(
+                secret, type=TimeoutType.START_TO_CLOSE, last_heartbeat_details=[secret]
+            ),
+            PayloadConverter.default,
+            timeout_failure,
+        )
+        assert timeout_failure.WhichOneof("failure_info") == "timeout_failure_info"
+        assert timeout_failure.message == WITHHELD
+        assert not timeout_failure.timeout_failure_info.HasField(
+            "last_heartbeat_details"
+        )
+
+        # ApplicationError preserves safe type, non_retryable, category, and next_retry_delay.
+        app_failure = Failure()
+        conv.to_failure(
+            ApplicationError(
+                secret,
+                type="RateLimited",
+                non_retryable=True,
+                category=ApplicationErrorCategory.BENIGN,
+                next_retry_delay=timedelta(seconds=7),
+            ),
+            PayloadConverter.default,
+            app_failure,
+        )
+        assert app_failure.message == WITHHELD
+        assert app_failure.application_failure_info.type == "RateLimited"
+        assert app_failure.application_failure_info.non_retryable is True
+        assert (
+            app_failure.application_failure_info.category
+            == ApplicationErrorCategory.BENIGN
+        )
+        assert app_failure.application_failure_info.next_retry_delay.seconds == 7
+
+        # Unsafe or >200-char ApplicationError.type falls back to ApplicationError.
+        for bad_type in ("bad type with space", "x" * 201):
+            bad_failure = Failure()
+            conv.to_failure(
+                ApplicationError(secret, type=bad_type),
+                PayloadConverter.default,
+                bad_failure,
+            )
+            assert bad_failure.application_failure_info.type == "ApplicationError"
+
+        # Plain ValueError uses its class name and withholds message.
+        val_failure = Failure()
+        conv.to_failure(ValueError(secret), PayloadConverter.default, val_failure)
+        assert val_failure.message == WITHHELD
+        assert val_failure.application_failure_info.type == "ValueError"
+        assert val_failure.application_failure_info.non_retryable is False
+
+    @pytest.mark.asyncio
+    async def test_framing_boundaries_multichunk_body_and_paginated_discovery(
+        self,
+    ) -> None:
+        from run_state.crypto import _TEMPORAL_PAYLOAD_AAD, _temporal_payload_aad
+        from run_state.objects import (
+            _READ_CHUNK_BYTES,
+            _key_suffix_prefix,
+            _read_body_bounded,
+        )
+
+        # Length-prefix framing prevents boundary-shift collisions.
+        aad_1 = _temporal_payload_aad(
+            WorkflowSerializationContext(namespace="a", workflow_id="bc")
+        )
+        aad_2 = _temporal_payload_aad(
+            WorkflowSerializationContext(namespace="ab", workflow_id="c")
+        )
+        assert aad_1 != aad_2
+        assert (
+            _temporal_payload_aad(
+                WorkflowSerializationContext(namespace="a", workflow_id="")
+            )
+            == _TEMPORAL_PAYLOAD_AAD
+        )
+        assert _key_suffix_prefix("r1", "ab") != _key_suffix_prefix("r1a", "b")
+
+        # Multi-chunk _read_body_bounded exact boundary and max+1 overflow.
+        exact_size = _READ_CHUNK_BYTES + 17
+        payload = b"A" * exact_size
+        assert _read_body_bounded(BytesIO(payload), exact_size) == payload
+        with pytest.raises(ObjectIntegrityError):
+            _read_body_bounded(BytesIO(payload + b"B"), exact_size)
+
+        # Multi-page list_runs(after=...) omits StartAfter on page 2 and validates after.
+        ring = KeyRing.from_mapping("k1", {"k1": _KEY_A})
+        s3 = _make_s3_client()
+        objects = RunObjects(s3, "run-state", ring, temporal_namespace="prod")
+        now = datetime.datetime(2026, 12, 29, 12, 0, tzinfo=datetime.UTC)
+        with pytest.raises(ValueError):
+            await objects.list_runs(after="../bad")
 
         with Stubber(s3) as stubber:
             stubber.add_response(
@@ -1844,17 +2122,72 @@ class TestEdgeCasesAndHardening:
                 {
                     "IsTruncated": True,
                     "NextContinuationToken": "p2",
-                    "Contents": [{"Key": "runs/run-1/a", "LastModified": now}],
+                    "Contents": [{"Key": "runs/run-b/1", "LastModified": now}],
                 },
-                {"Bucket": "run-state", "Prefix": "runs/"},
+                {
+                    "Bucket": "run-state",
+                    "Prefix": "runs/",
+                    "StartAfter": "runs/run-a",
+                },
             )
-            stubber.add_client_error(
+            stubber.add_response(
                 "list_objects_v2",
-                service_error_code="ServiceUnavailable",
-                http_status_code=503,
+                {
+                    "IsTruncated": False,
+                    "Contents": [{"Key": "runs/run-c/1", "LastModified": now}],
+                },
+                {
+                    "Bucket": "run-state",
+                    "Prefix": "runs/",
+                    "ContinuationToken": "p2",
+                },
             )
-            # With deadline=0.0, page 2 fails immediately after its first 503 without retrying.
-            waits: list[int] = []
-            with pytest.raises(RunObjectError):
-                await objects.list_runs(deadline=0.0, waiting=lambda: waits.append(1))
-        assert waits == []
+            got_runs = await objects.list_runs(after="run-a")
+            assert [r.run_id for r in got_runs] == ["run-b", "run-c"]
+
+        # Paginated CommonPrefixes discovery deduplicates wt/null/ and filters out-of-prefix entries.
+        with Stubber(s3) as stubber:
+            stubber.add_response(
+                "list_objects_v2",
+                {"IsTruncated": False},
+                {"Bucket": "run-state", "Prefix": "runs/run-1/"},
+            )
+            stubber.add_response(
+                "list_objects_v2",
+                {
+                    "IsTruncated": True,
+                    "NextContinuationToken": "cp-2",
+                    "CommonPrefixes": [
+                        {"Prefix": "v0/ns/prod/wt/WfA/"},
+                        {"Prefix": "v0/ns/other/wt/Ignored/"},
+                    ],
+                },
+                {
+                    "Bucket": "run-state",
+                    "Prefix": "v0/ns/prod/wt/",
+                    "Delimiter": "/",
+                },
+            )
+            stubber.add_response(
+                "list_objects_v2",
+                {
+                    "IsTruncated": False,
+                    "CommonPrefixes": [{"Prefix": "v0/ns/prod/wt/null/"}],
+                },
+                {
+                    "Bucket": "run-state",
+                    "Prefix": "v0/ns/prod/wt/",
+                    "Delimiter": "/",
+                    "ContinuationToken": "cp-2",
+                },
+            )
+            for wt in ("WfA", "null"):
+                stubber.add_response(
+                    "list_objects_v2",
+                    {"IsTruncated": False},
+                    {
+                        "Bucket": "run-state",
+                        "Prefix": f"v0/ns/prod/wt/{wt}/wi/run-1/",
+                    },
+                )
+            assert await objects.delete_run("run-1") == 0
