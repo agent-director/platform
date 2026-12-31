@@ -5403,23 +5403,11 @@ CADDY_MODULE = "github.com/caddyserver/caddy/v2"
 CADDY_PLUGIN_MODULE = "github.com/tailscale/caddy-tailscale"
 
 
-@pytest.mark.parametrize(
-    ("ci", "xdg", "base"),
-    [
-        (None, "xdg", "xdg/agent-director-platform"),
-        (None, None, ".cache/agent-director-platform"),
-        (None, "", ".cache/agent-director-platform"),
-        ("false", "xdg", "xdg/agent-director-platform"),
-        ("true", "xdg", ".cache"),
-    ],
-)
-def test_go_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci(
-    tmp_path: Path, ci: str | None, xdg: str | None, base: str
-) -> None:
+def _mise_env_for_cache_vars(
+    tmp_path: Path, names: tuple[str, ...], ci: str | None, xdg: str | None
+) -> tuple[Path, dict[str, str]]:
     mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
-    config = tmp_path / "mise.toml"
-    names = ("GOMODCACHE", "GOCACHE")
-    config.write_text(
+    (tmp_path / "mise.toml").write_text(
         "[env]\n" + "".join(f"{k} = {json.dumps(mise['env'][k])}\n" for k in names),
         encoding="utf-8",
     )
@@ -5446,10 +5434,8 @@ def test_go_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci
         text=True,
         check=True,
     )
-    found = json.loads(result.stdout)
     root = tmp_path.resolve() if ci == "true" else tmp_path
-    assert Path(found["GOMODCACHE"]) == root / base / "go/mod"
-    assert Path(found["GOCACHE"]) == root / base / "go/build"
+    return root, json.loads(result.stdout)
 
 
 @pytest.mark.parametrize(
@@ -5462,65 +5448,12 @@ def test_go_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci
         ("true", "xdg", ".cache"),
     ],
 )
-def test_uv_and_pnpm_caches_are_shared_locally_and_stay_in_workspace_in_ci(
+def test_go_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci(
     tmp_path: Path, ci: str | None, xdg: str | None, base: str
 ) -> None:
-    mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
-    names = (
-        "UV_CACHE_DIR",
-        "pnpm_config_store_dir",
-        "pnpm_config_cache_dir",
-        "pnpm_config_state_dir",
-    )
-    (tmp_path / "mise.toml").write_text(
-        "[env]\n" + "".join(f"{k} = {json.dumps(mise['env'][k])}\n" for k in names),
-        encoding="utf-8",
-    )
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("MISE_", "__MISE_", "XDG_")) and k not in ("CI", *names)
-    }
-    env |= {
-        "HOME": str(tmp_path),
-        "MISE_TRUSTED_CONFIG_PATHS": str(tmp_path),
-        "MISE_CEILING_PATHS": str(tmp_path.parent),
-    }
-    if xdg is not None:
-        env["XDG_CACHE_HOME"] = str(tmp_path / xdg) if xdg else ""
-    if ci is not None:
-        env["CI"] = ci
-    result = subprocess.run(
-        ["mise", "env", "--json"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    found = json.loads(result.stdout)
-    root = tmp_path.resolve() if ci == "true" else tmp_path
-    assert Path(found["UV_CACHE_DIR"]) == root / base / "uv"
-    assert Path(found["pnpm_config_store_dir"]) == root / base / "pnpm/store"
-    assert Path(found["pnpm_config_cache_dir"]) == root / base / "pnpm/cache"
-    assert Path(found["pnpm_config_state_dir"]) == root / base / "pnpm/state"
-
-
-def test_pyproject_keeps_uv_cache_unpinned_and_retains_only_failed_pytest_tmp() -> None:
-    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert "cache-dir" not in pyproject["tool"]["uv"]
-    assert (
-        pyproject["tool"]["pytest"]["ini_options"]["tmp_path_retention_policy"]
-        == "failed"
-    )
-    shared = {
-        job: step["with"]["path"].splitlines()
-        for job, _, step in _cache_steps("infra-ci.yml")
-        if step["with"]["key"].startswith("project-cache-")
-    }
-    assert set(shared) == {"scan-and-lint", "kind-integration"}
-    for paths in shared.values():
-        assert {".cache/uv", ".cache/pnpm"} <= set(paths)
+    root, found = _mise_env_for_cache_vars(tmp_path, ("GOMODCACHE", "GOCACHE"), ci, xdg)
+    assert Path(found["GOMODCACHE"]) == root / base / "go/mod"
+    assert Path(found["GOCACHE"]) == root / base / "go/build"
 
 
 def test_go_is_locked_for_every_platform() -> None:
@@ -5818,3 +5751,67 @@ def test_image_exceptions_changes_no_issue_without_a_full_report(
     assert not [
         c for c in commands if c.startswith("issue") and not c.startswith("issue list")
     ]
+
+
+@pytest.mark.parametrize(
+    ("ci", "xdg", "base"),
+    [
+        (None, "xdg", "xdg/agent-director-platform"),
+        (None, None, ".cache/agent-director-platform"),
+        (None, "", ".cache/agent-director-platform"),
+        ("", "xdg", "xdg/agent-director-platform"),
+        ("false", "xdg", "xdg/agent-director-platform"),
+        ("1", "xdg", "xdg/agent-director-platform"),
+        ("true", "xdg", ".cache"),
+    ],
+)
+def test_uv_and_pnpm_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci(
+    tmp_path: Path, ci: str | None, xdg: str | None, base: str
+) -> None:
+    root, found = _mise_env_for_cache_vars(
+        tmp_path,
+        (
+            "UV_CACHE_DIR",
+            "UV_LINK_MODE",
+            "pnpm_config_store_dir",
+            "pnpm_config_cache_dir",
+            "pnpm_config_state_dir",
+            "pnpm_config_package_import_method",
+        ),
+        ci,
+        xdg,
+    )
+    assert Path(found["UV_CACHE_DIR"]) == root / base / "uv"
+    assert found["UV_LINK_MODE"] == "clone"
+    assert Path(found["pnpm_config_store_dir"]) == root / base / "pnpm/store"
+    assert Path(found["pnpm_config_cache_dir"]) == root / base / "pnpm/cache"
+    assert Path(found["pnpm_config_state_dir"]) == root / base / "pnpm/state"
+    assert found["pnpm_config_package_import_method"] == (
+        "auto" if ci == "true" else "clone-or-copy"
+    )
+
+
+def test_pyproject_keeps_uv_cache_unpinned_and_retains_only_failed_pytest_tmp() -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "cache-dir" not in pyproject["tool"]["uv"]
+    assert (
+        pyproject["tool"]["pytest"]["ini_options"]["tmp_path_retention_policy"]
+        == "failed"
+    )
+
+
+def test_ci_workflows_cache_uv_and_pnpm_under_workspace_cache() -> None:
+    expected = {
+        "infra-ci.yml": ("project-cache-", {"scan-and-lint", "kind-integration"}),
+        "update-schemas.yml": ("project-cache-", {"update-schemas"}),
+        "toolkit-template.yml": ("toolkit-template-cache-", {"e2e"}),
+    }
+    for workflow, (key_prefix, jobs) in expected.items():
+        shared = {
+            job: step["with"]["path"].splitlines()
+            for job, _, step in _cache_steps(workflow)
+            if step["with"]["key"].startswith(key_prefix)
+        }
+        assert set(shared) == jobs, f"{workflow}: unexpected cache jobs {set(shared)}"
+        for paths in shared.values():
+            assert {".cache/uv", ".cache/pnpm"} <= set(paths)
