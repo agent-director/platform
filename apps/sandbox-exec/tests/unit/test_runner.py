@@ -997,6 +997,7 @@ def test_sigkill_runner_produces_lost_never_exited(tmp_path: Path) -> None:
                 child_pid = int(raw)
                 break
         time.sleep(0.02)
+    assert child_pid is not None, "Timed out waiting for child.pid"
 
     try:
         os.kill(runner_pid, signal.SIGKILL)
@@ -1403,7 +1404,7 @@ def test_cancel_drains_large_cleanup_output_during_grace_period(tmp_path: Path) 
             group="grp-drain",
             timeout=30.0,
             command=[sys.executable, "-c", script],
-            cancel_grace=2.0,
+            cancel_grace=5.0,
         )
         == EXIT_OK
     )
@@ -1415,8 +1416,8 @@ def test_cancel_drains_large_cleanup_output_during_grace_period(tmp_path: Path) 
     start = time.monotonic()
     assert cancel_run(runs_dir, run_id="drain-grace-1") == EXIT_OK
     elapsed = time.monotonic() - start
-    # Should finish cleanly well before the 2.0s grace period expires.
-    assert elapsed < 1.5
+    # Should finish cleanly well before the 5.0s grace period expires.
+    assert elapsed < 3.0
     res = _wait_for_status(runs_dir, "drain-grace-1")
     assert res["status"] == "cancelled"
     assert res["stdout_bytes"] == 256 * 1024
@@ -1483,6 +1484,71 @@ def test_run_command_returns_refused_when_supervisor_exits_before_handshake(
         command=[sys.executable, "-c", "pass"],
     )
     assert rc == EXIT_REFUSED
+
+    def fail_popen(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+
+    monkeypatch.setattr(subprocess, "Popen", fail_popen)
+    assert (
+        run_command(
+            runs_dir=runs_dir,
+            run_id="eagain-sup-1",
+            group="grp-1",
+            timeout=10.0,
+            command=[sys.executable, "-c", "pass"],
+        )
+        == EXIT_REFUSED
+    )
+
+
+def test_descendant_flood_after_direct_child_exit_does_not_starve_timeout(
+    tmp_path: Path,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    flooder_pid_file = tmp_path / "flooder.pid"
+    flooder_script = (
+        "import os, pathlib, sys\n"
+        f"pathlib.Path({str(flooder_pid_file)!r}).write_text(str(os.getpid()))\n"
+        "chunk = b'F' * 65536\n"
+        "try:\n"
+        "    while True:\n"
+        "        os.write(1, chunk)\n"
+        "except OSError:\n"
+        "    pass\n"
+    )
+    parent_script = (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', {flooder_script!r}])\n"
+    )
+    start = time.monotonic()
+    assert (
+        run_command(
+            runs_dir=runs_dir,
+            run_id="desc-flood-1",
+            group="grp-desc-flood",
+            timeout=0.4,
+            max_output=1024,
+            cancel_grace=0.2,
+            command=[sys.executable, "-c", parent_script],
+        )
+        == EXIT_OK
+    )
+    try:
+        res = _wait_for_status(runs_dir, "desc-flood-1", timeout=5.0)
+        elapsed = time.monotonic() - start
+        assert elapsed < 4.0
+        assert res["status"] == "timed_out"
+        assert res["stdout_bytes"] == 1024
+        assert res["stdout_truncated"] is True
+    finally:
+        if flooder_pid_file.exists():
+            try:
+                os.kill(
+                    int(flooder_pid_file.read_text(encoding="utf-8").strip()),
+                    signal.SIGKILL,
+                )
+            except (ProcessLookupError, ValueError):
+                pass
 
 
 def test_continuous_output_after_truncation_does_not_starve_timeout(

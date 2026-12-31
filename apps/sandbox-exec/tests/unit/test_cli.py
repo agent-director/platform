@@ -350,6 +350,9 @@ def test_cli_list_returns_only_active_runs(
     )
     try:
         capsys.readouterr()
+        assert main(["status", "--runs", runs, "--id", "active-1"]) == 7
+        assert capsys.readouterr().out == ""
+
         assert main(["list", "--runs", runs]) == EXIT_OK
         entries = json.loads(capsys.readouterr().out)
         assert [item["id"] for item in entries] == ["active-1"]

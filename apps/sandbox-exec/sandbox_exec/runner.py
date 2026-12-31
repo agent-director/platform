@@ -572,38 +572,38 @@ def _spawn_supervisor(final_dir: Path, lock_fd: int, spec_bytes: bytes) -> int:
     ready_r: int | None = None
     ready_w: int | None = None
     try:
-        spec_r, spec_w = os.pipe()
-        ready_r, ready_w = os.pipe()
-        pkg_parent = str(Path(__file__).resolve().parents[1])
-        bootstrap = (
-            f"import sys; sys.path.insert(0, {pkg_parent!r}); "
-            "from sandbox_exec.runner import supervise_main; "
-            "raise SystemExit(supervise_main())"
-        )
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-I",
-                "-c",
-                bootstrap,
-                str(final_dir),
-                str(lock_fd),
-                str(spec_r),
-                str(ready_w),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-            pass_fds=(lock_fd, spec_r, ready_w),
-        )
-        os.close(spec_r)
-        spec_r = None
-        os.close(ready_w)
-        ready_w = None
-
         try:
+            spec_r, spec_w = os.pipe()
+            ready_r, ready_w = os.pipe()
+            pkg_parent = str(Path(__file__).resolve().parents[1])
+            bootstrap = (
+                f"import sys; sys.path.insert(0, {pkg_parent!r}); "
+                "from sandbox_exec.runner import supervise_main; "
+                "raise SystemExit(supervise_main())"
+            )
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    bootstrap,
+                    str(final_dir),
+                    str(lock_fd),
+                    str(spec_r),
+                    str(ready_w),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=(lock_fd, spec_r, ready_w),
+            )
+            os.close(spec_r)
+            spec_r = None
+            os.close(ready_w)
+            ready_w = None
+
             _write_all(spec_w, spec_bytes)
             os.close(spec_w)
             spec_w = None
@@ -990,7 +990,7 @@ def _supervise_child(
                     child_rc = child.poll()
                 if child_rc is not None:
                     if not child_exited_drained:
-                        drainer.drain_ready(max_chunks=None)
+                        drainer.drain_ready()
                         child_exited_drained = True
                     if not drainer.open_pipes:
                         break
@@ -1021,7 +1021,7 @@ def _supervise_child(
                 else:
                     drainer.drain_pipe(key.fd, str(key.data))
 
-        drainer.drain_ready(max_chunks=None)
+        drainer.drain_ready(max_chunks=_MAX_DRAIN_CHUNKS_PER_TICK * 2)
     finally:
         sel.close()
         child.stdout.close()

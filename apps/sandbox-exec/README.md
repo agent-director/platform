@@ -39,6 +39,7 @@ Each run directory `<runs>/<id>/` is created with mode `0700` and opened without
 - `stdout`, `stderr` — captured command output streams
 - `runner.lock` — exclusive `flock` held from before the atomic directory claim until after `result.json` is written
 - `runner.pid`, `child.pid` — supervisor and direct child PIDs
+- `cancel.flag` — cancellation marker created by `cancel` before signaling the supervisor
 - `result.json` — written atomically (`tmp` + `fsync` + `rename`) when the command finishes
 
 If the supervisor dies before writing `result.json` (releasing `runner.lock`), `status` reports `status: "lost"`, never `"exited"`.
