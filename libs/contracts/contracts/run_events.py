@@ -6,10 +6,11 @@ stored unencrypted, so it belongs in an encrypted object. The database write pat
 and the records import validate every event against these models.
 
 A run records an event when it or one of its steps starts, ends or is skipped, when it
-pauses or a pause ends, and after each turn of an agent. The event type is stored beside the payload, not inside
-it: `RUN_EVENT_PAYLOADS` maps each type to the model of its payload. To write an
-event, dump the payload with `model_dump(mode="json", exclude_none=True)`. To read
-one, validate the stored payload with the model of its type.
+pauses or a pause ends, and after each turn of an agent. The event type is stored beside
+the payload, not inside it: `RUN_EVENT_PAYLOADS` maps each type to the model of its
+payload. To write an event, dump the payload with
+`model_dump(mode="json", exclude_none=True)`. To read one, validate the stored payload
+with the model of its type.
 
 Payload models refuse unknown fields and error codes, so an older reader refuses an
 event with a newer one. Later changes may only add event types, optional fields and

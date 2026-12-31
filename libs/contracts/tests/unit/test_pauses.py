@@ -376,6 +376,8 @@ def test_text_has_limits_and_must_say_something(field: str) -> None:
     for bad in (
         "",
         " ",
+        " a",
+        "a ",
         "x" * (MAX_PAUSE_TEXT_LENGTH + 1),
         "x" * (MAX_PAUSE_TEXT_LENGTH * 4 + 1),
     ):
@@ -640,11 +642,20 @@ def test_numeric_equivalents_have_the_same_hash() -> None:
     )
     zero_hashes = {hash_pause_answer(QuestionAnswer(value=v)) for v in (0, 0.0, -0.0)}
     assert len(zero_hashes) == 1
+    assert hash_pause_answer(QuestionAnswer(value="\u00e9")) == hash_pause_answer(
+        QuestionAnswer(value="e\u0301")
+    )
 
 
 def test_an_answer_that_skipped_validation_is_not_hashed() -> None:
     mutated_ref = ObjectRef(key=f"runs/run-{_BODY}/x", mac="k:" + _SHA, size=1)
     object.__setattr__(mutated_ref, "key", "../zz-marker")
+    mutated_extra = PlanApprovalAnswer(verdict="approved")
+    object.__setattr__(mutated_extra, "zz_extra_7391", "zz-marker")
+    mutated_model_extra = PlanApprovalAnswer(verdict="approved")
+    object.__setattr__(
+        mutated_model_extra, "__pydantic_extra__", {"zz_extra_7391": "zz-marker"}
+    )
     bad_verdict: Any = "zz-marker"
     forged_answers: list[Any] = [
         PlanApprovalAnswer(verdict="approved").model_copy(
@@ -653,6 +664,8 @@ def test_an_answer_that_skipped_validation_is_not_hashed() -> None:
         PlanApprovalAnswer.model_construct(
             kind=PauseKind.plan_approval, verdict=bad_verdict
         ),
+        mutated_extra,
+        mutated_model_extra,
         QuestionAnswer.model_construct(kind=PauseKind.question, value=float("nan")),
         ArtifactApprovalAnswer.model_construct(
             kind=PauseKind.artifact_approval,
@@ -661,9 +674,11 @@ def test_an_answer_that_skipped_validation_is_not_hashed() -> None:
         ),
     ]
     for forged in forged_answers:
-        with pytest.raises(ValidationError) as info:
-            hash_pause_answer(forged)
-        assert "zz-marker" not in str(info.value)
+        for check in (hash_pause_answer, pause_answer_verdict):
+            with pytest.raises(ValidationError) as info:
+                check(forged)
+            assert "zz-marker" not in str(info.value)
+            assert "7391" not in str(info.value)
 
 
 def test_validate_pause_answer_rejects_unvalidated_models() -> None:

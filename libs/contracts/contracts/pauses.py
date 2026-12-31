@@ -443,13 +443,14 @@ def validate_pause_answer(prompt: PausePrompt, answer: PauseAnswer) -> None:
 
 def pause_answer_verdict(answer: PauseAnswer) -> PauseAnswerVerdict:
     """Return what ``answer`` decided, which is safe to store in an event."""
-    if isinstance(answer, QuestionAnswer):
+    checked = PAUSE_ANSWER_ADAPTER.validate_python(_dump_for_revalidation(answer))
+    if isinstance(checked, QuestionAnswer):
         return PauseAnswerVerdict.answered
-    if isinstance(answer, OutcomeUnknownAnswer):
-        return PauseAnswerVerdict(answer.resolution)
-    if isinstance(answer, OperatorResumeAnswer):
-        return PauseAnswerVerdict(answer.action)
-    return PauseAnswerVerdict(answer.verdict)
+    if isinstance(checked, OutcomeUnknownAnswer):
+        return PauseAnswerVerdict(checked.resolution)
+    if isinstance(checked, OperatorResumeAnswer):
+        return PauseAnswerVerdict(checked.action)
+    return PauseAnswerVerdict(checked.verdict)
 
 
 def hash_pause_answer(answer: PauseAnswer) -> str:
