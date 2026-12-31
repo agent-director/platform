@@ -91,6 +91,7 @@ version = "0.0.0"
 source = { editable = "apps/core" }
 dependencies = [
     { name = "agent-director-contracts" },
+    { name = "agent-director-db" },
     { name = "boto3" },
     { name = "botocore" },
     { name = "cachetools" },
@@ -107,6 +108,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "agent-director-contracts", editable = "libs/contracts" },
+    { name = "agent-director-db", editable = "libs/db" },
     { name = "boto3", specifier = "==1.45.1" },
     { name = "botocore", specifier = "==1.45.1" },
     { name = "cachetools", specifier = "==8.0.5" },

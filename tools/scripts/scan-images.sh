@@ -301,7 +301,7 @@ image_affected() {
             grep -qE '^(pyproject\.toml|uv\.lock|apps/core/pyproject\.toml|apps/sandbox-exec/pyproject\.toml|apps/core/unified_api/|libs/contracts/)' <<< "$diff_files" && return 0
             ;;
         platform-worker)
-            grep -qE '^(pyproject\.toml|uv\.lock|apps/core/pyproject\.toml|apps/sandbox-exec/pyproject\.toml|apps/core/orchestrator/|apps/core/temporal_access/|libs/contracts/)' <<< "$diff_files" && return 0
+            grep -qE '^(pyproject\.toml|uv\.lock|apps/core/pyproject\.toml|apps/sandbox-exec/pyproject\.toml|apps/core/orchestrator/|apps/core/temporal_access/|libs/contracts/|libs/db/pyproject\.toml|libs/db/agent_director_db/)' <<< "$diff_files" && return 0
             ;;
         sandbox)
             grep -qE '^(pyproject\.toml|uv\.lock|apps/core/pyproject\.toml|apps/sandbox-exec/|libs/contracts/)' <<< "$diff_files" && return 0

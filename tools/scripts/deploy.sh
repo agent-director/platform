@@ -60,18 +60,27 @@ SUBSTRATE_CATCHUP_ARMED=false
 IMAGE_POLICY_STARTED=false
 # What a deploy that stops now leaves in the live list, when that needs saying.
 IMAGE_POLICY_NOTE=
+# True when the pre-upgrade token rule check found the live rule missing, changed, or unreadable.
+TOKEN_RULE_BROKEN_BEFORE=false
+TOKEN_RULE_ERR_FILE=
 remove_private_files() {
     if [[ -n "$PRIVATE_VALUES_FILE" ]]; then rm -f "$PRIVATE_VALUES_FILE"; fi
     if [[ -n "$SUBSTRATE_VALUES_FILE" ]]; then rm -f "$SUBSTRATE_VALUES_FILE"; fi
     if [[ -n "$KIND_VERIFY_CONFIG" ]]; then rm -f "$KIND_VERIFY_CONFIG"; fi
     if [[ -n "$IMAGE_POLICY_DIRECTORY" ]]; then rm -rf "$IMAGE_POLICY_DIRECTORY"; fi
+    if [[ -n "$TOKEN_RULE_ERR_FILE" ]]; then rm -f "$TOKEN_RULE_ERR_FILE"; fi
+}
+print_token_rule_broken_before() {
+    if [[ "$TOKEN_RULE_BROKEN_BEFORE" == true ]]; then
+        printf '%s\n' 'The token rule was not whole before this deploy: change temporal.access.generation in a second deploy.' >&2
+    fi
 }
 cleanup_private_values() {
     local status=$?
     trap - EXIT
-    # A signal during the catch-up still removes the private files.
-    trap 'remove_private_files; exit 130' INT
-    trap 'remove_private_files; exit 143' TERM
+    # A signal during the catch-up still removes the private files and reports a broken pre-deploy rule.
+    trap 'remove_private_files; print_token_rule_broken_before; exit 130' INT
+    trap 'remove_private_files; print_token_rule_broken_before; exit 143' TERM
     # A failed platform release may already have moved RustFS to TLS, which breaks substrate snapshots until the
     # substrate release follows. Catch up before the files are removed; never on an interrupt. The status comes
     # first, so that it shows what made the deploy fail.
@@ -79,8 +88,12 @@ cleanup_private_values() {
         if [[ "$status" -ne 0 ]]; then print_image_policy_status || true; fi
         catch_up_substrate || true
     fi
+    if [[ "$status" -eq 0 && "$TOKEN_RULE_BROKEN_BEFORE" == true ]]; then
+        status=1
+    fi
     if [[ "$status" -ne 0 && -n "$IMAGE_POLICY_NOTE" ]]; then printf '%s\n' "$IMAGE_POLICY_NOTE" >&2; fi
     remove_private_files
+    print_token_rule_broken_before
     exit "$status"
 }
 # A pod that the policy refuses never exists, so no list of pods shows the refusal. The status names what waits for one.
@@ -348,6 +361,7 @@ install_image_policy() {
     fi
     image_policy_on_cluster wait-active --expect "$IMAGE_POLICY_DIRECTORY/$1.yaml" "${@:2}" ||
         fail 'The image policy is not active.'
+    if [[ "$1" == final ]]; then IMAGE_POLICY_NOTE=; fi
 }
 
 refuse_installed_mock() {
@@ -596,6 +610,73 @@ print(identity.to_public())
 ' "$directory/db-backup-age.key"
 }
 
+kube_api_server_endpoints() {
+    local require_cidrs="${1:-required}" raw
+    if ! raw=$(kube get endpointslice --namespace default --selector kubernetes.io/service-name=kubernetes -o json); then
+        if [[ "$require_cidrs" == optional ]]; then
+            printf '[]\t6443\n'
+            return 0
+        fi
+        fail 'Could not read the EndpointSlices of Service kubernetes in namespace default.'
+    fi
+    run uv run --locked --no-sync python -c '
+import ipaddress, json, sys
+require_cidrs = sys.argv[1] != "optional"
+data = json.load(sys.stdin)
+cidrs = []
+seen = set()
+ports = []
+for item in data.get("items") or []:
+    for port in item.get("ports") or []:
+        if (port.get("protocol") or "TCP") == "TCP" and isinstance(port.get("port"), int):
+            ports.append((port.get("name") == "https", port["port"]))
+    for endpoint in item.get("endpoints") or []:
+        for address in endpoint.get("addresses") or []:
+            ip = ipaddress.ip_address(address)
+            cidr = f"{ip}/{ip.max_prefixlen}"
+            if cidr not in seen:
+                seen.add(cidr)
+                cidrs.append(cidr)
+if require_cidrs and not cidrs:
+    sys.exit("No endpoint addresses found for Service kubernetes in namespace default.")
+https_ports = [p for is_https, p in ports if is_https]
+chosen_port = https_ports[0] if https_ports else (ports[0][1] if ports else 6443)
+encoded = json.dumps(cidrs, separators=(",", ":"))
+sys.stdout.write(f"{encoded}\t{chosen_port}\n")
+' "$require_cidrs" <<< "$raw" || fail 'Could not determine networkPolicy.kubeApiServer.cidrs from Service kubernetes in namespace default.'
+}
+
+deploy_values_kube_api_overrides() {
+    if [[ -z "${DEPLOY_VALUES:-}" || ! -f "$DEPLOY_VALUES" ]]; then
+        printf 'false\tfalse\n'
+        return 0
+    fi
+    run uv run --locked --no-sync python -c '
+import sys, yaml
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        docs = [d for d in yaml.safe_load_all(handle) if isinstance(d, dict)]
+except (OSError, yaml.YAMLError):
+    sys.stdout.write("false\tfalse\n")
+    sys.exit(0)
+has_cidrs = False
+has_port = False
+for data in docs:
+    netpol = data.get("networkPolicy")
+    if not isinstance(netpol, dict) or "kubeApiServer" not in netpol:
+        continue
+    section = netpol.get("kubeApiServer")
+    if not isinstance(section, dict):
+        continue
+    if "cidrs" in section:
+        val = section.get("cidrs")
+        has_cidrs = isinstance(val, list) and len(val) > 0
+    if "port" in section:
+        has_port = section.get("port") is not None
+sys.stdout.write(f"{str(has_cidrs).lower()}\t{str(has_port).lower()}\n")
+' "$DEPLOY_VALUES"
+}
+
 build_platform_options() {
     platform_args=(--namespace "$NAMESPACE" --set "workers.image.tag=$IMAGE_TAG" \
         --set "unifiedApi.image.tag=$IMAGE_TAG" --set "frontend.image.tag=$IMAGE_TAG" \
@@ -617,6 +698,23 @@ build_platform_options() {
         recipient=$(kind_backup_recipient)
         [[ "$recipient" =~ ^age1[0-9a-z]{58}$ ]] || fail 'Could not derive the kind backup recipient.'
         platform_args+=(--set-json "dbMigrator.backupEncryption.recipients=[\"$recipient\"]")
+    fi
+    if [[ "$PROFILE" == full ]]; then
+        local override_flags has_cidrs has_port
+        override_flags=$(deploy_values_kube_api_overrides)
+        IFS=$'\t' read -r has_cidrs has_port <<< "$override_flags"
+        if [[ "$has_cidrs" == false || "$has_port" == false ]]; then
+            local kube_api_endpoints kube_api_cidrs kube_api_port mode=required
+            if [[ "$has_cidrs" == true ]]; then mode=optional; fi
+            kube_api_endpoints=$(kube_api_server_endpoints "$mode")
+            IFS=$'\t' read -r kube_api_cidrs kube_api_port <<< "$kube_api_endpoints"
+            if [[ "$has_cidrs" == false ]]; then
+                platform_args+=(--set-json "networkPolicy.kubeApiServer.cidrs=$kube_api_cidrs")
+            fi
+            if [[ "$has_port" == false && "$kube_api_port" != 6443 ]]; then
+                platform_args+=(--set "networkPolicy.kubeApiServer.port=$kube_api_port")
+            fi
+        fi
     fi
     if [[ -n "${DEPLOY_VALUES:-}" ]]; then platform_args+=(-f "$DEPLOY_VALUES"); fi
     mkdir -p "$ROOT/.cache/deploy"
@@ -695,6 +793,15 @@ def ca_key(config_map):
         return "service-ca.crt"
     return next(iter(config_map.get("data") or {}), "ca.crt")
 substrate_secret_user = substrate_user.replace("_", "-")
+token_rule_name = next(
+    (
+        d["metadata"]["name"]
+        for d in by_kind("ValidatingAdmissionPolicy")
+        if "agent-director.io/temporal-audience-prefix" in (d["metadata"].get("annotations") or {})
+        or "agent-director.io/temporal-permissions-pattern" in (d["metadata"].get("annotations") or {})
+    ),
+    "",
+)
 json.dump({
     "databaseResource": db_name,
     "databaseService": db_name,
@@ -723,6 +830,7 @@ json.dump({
     "temporalPort": temporal_port,
     "temporalNamespace": worker_env["TEMPORAL_NAMESPACE"],
     "temporalTaskQueue": worker_env["TEMPORAL_TASK_QUEUE"],
+    "tokenRuleName": token_rule_name,
 }, sys.stdout)
 ' "$NAMESPACE")
 }
@@ -749,6 +857,87 @@ print_mock_usage() {
         '  9004  tag:ci-client, a tagged device' \
         "  mise exec -- kubectl --kubeconfig '$KUBECONFIG' --context $KUBE_CONTEXT --namespace mock-tailnet port-forward --address 127.0.0.1 deployment/tailnet-client 9001" \
         "Remove the mock with: make mock-tailnet-down CLUSTER_NAME=$CLUSTER_NAME"
+}
+
+check_token_rule_before() {
+    [[ "$PROFILE" == full ]] || return 0
+    local manifest installed_rule check_status=0 output manifest_status=0 err_text
+    mkdir -p "$ROOT/.cache/deploy"
+    TOKEN_RULE_ERR_FILE=$(umask 077; mktemp "$ROOT/.cache/deploy/token-rule-err.XXXXXXXX")
+    manifest=$(helm_context get manifest "$RELEASE_NAME" --namespace "$NAMESPACE" 2>"$TOKEN_RULE_ERR_FILE") || manifest_status=$?
+    err_text=$(<"$TOKEN_RULE_ERR_FILE")
+    rm -f "$TOKEN_RULE_ERR_FILE"
+    TOKEN_RULE_ERR_FILE=
+    if [[ "$manifest_status" -ne 0 ]]; then
+        if grep -qi 'release: not found' <<< "$err_text"; then
+            printf 'NOTE: First deploy with the token rule: after this deploy succeeds, change temporal.access.generation in a second deploy.\n' >&2
+            return 0
+        fi
+        if [[ -n "$err_text" ]]; then printf '%s\n' "$err_text" >&2; fi
+        TOKEN_RULE_BROKEN_BEFORE=true
+        printf 'cannot read: installed release %s before upgrade\n' "$RELEASE_NAME" >&2
+        return 0
+    fi
+    installed_rule=$(run uv run --locked --no-sync python -c '
+import sys, yaml
+for doc in yaml.safe_load_all(sys.stdin):
+    if isinstance(doc, dict) and doc.get("kind") == "ValidatingAdmissionPolicy":
+        annotations = (doc.get("metadata") or {}).get("annotations") or {}
+        if "agent-director.io/temporal-audience-prefix" in annotations or "agent-director.io/temporal-permissions-pattern" in annotations:
+            print(doc["metadata"]["name"])
+            break
+' <<< "$manifest") || {
+        TOKEN_RULE_BROKEN_BEFORE=true
+        printf 'cannot read: could not inspect installed release %s for a token rule\n' "$RELEASE_NAME" >&2
+        return 0
+    }
+    if [[ -z "$installed_rule" ]]; then
+        printf 'NOTE: First deploy with the token rule: after this deploy succeeds, change temporal.access.generation in a second deploy.\n' >&2
+        return 0
+    fi
+    output=$(bash "$ROOT/tools/scripts/check-token-rule.sh" "$KUBE_CONTEXT" "$RELEASE_NAME" "$NAMESPACE" "$installed_rule" 2>&1) || check_status=$?
+    if [[ "$check_status" -ne 0 ]]; then
+        TOKEN_RULE_BROKEN_BEFORE=true
+        printf '%s\n' "$output" >&2
+    fi
+}
+
+check_token_rule_after_failure() {
+    [[ "$PROFILE" == full ]] || return 0
+    local rule_name check_status=0 output
+    rule_name=$(run jq -r '.tokenRuleName // empty' <<< "$CONTRACT" 2>/dev/null) || return 0
+    [[ -n "$rule_name" ]] || return 0
+    output=$(bash "$ROOT/tools/scripts/check-token-rule.sh" "$KUBE_CONTEXT" "$RELEASE_NAME" "$NAMESPACE" "$rule_name" 2>&1) || check_status=$?
+    if [[ "$check_status" -eq 0 ]]; then
+        printf 'The live token rule is intact; fix the error above and deploy again.\n' >&2
+    elif [[ "$check_status" -eq 10 ]]; then
+        printf '%s\n' "$output" >&2
+        printf 'The live token rule differs from the release; delete both the policy and its binding and deploy again (see "Restoring the rule" in charts/platform/README.md).\n' >&2
+    else
+        printf '%s\n' "$output" >&2
+        printf 'The live token rule state is not known; run tools/scripts/check-token-rule.sh again.\n' >&2
+    fi
+}
+
+check_token_rule_after() {
+    [[ "$PROFILE" == full ]] || return 0
+    local rule_name check_status=0 output
+    if ! rule_name=$(run jq -er '.tokenRuleName' <<< "$CONTRACT") || [[ -z "$rule_name" ]]; then
+        print_vikunja_backup || true
+        fail 'Rendered full-profile platform manifest holds no token rule.'
+    fi
+    output=$(bash "$ROOT/tools/scripts/check-token-rule.sh" "$KUBE_CONTEXT" "$RELEASE_NAME" "$NAMESPACE" "$rule_name" 2>&1) || check_status=$?
+    if [[ "$check_status" -eq 0 ]]; then
+        return 0
+    elif [[ "$check_status" -eq 10 ]]; then
+        print_vikunja_backup || true
+        printf '%s\n' "$output" >&2
+        fail 'The live token rule differs from the installed release. Delete both the policy and its binding, deploy again, verify with check-token-rule.sh and kubectl create token, then change temporal.access.generation in a second deploy (see "Restoring the rule" in charts/platform/README.md).'
+    else
+        print_vikunja_backup || true
+        printf '%s\n' "$output" >&2
+        fail 'The live token rule state is not known; run tools/scripts/check-token-rule.sh again.'
+    fi
 }
 
 deploy() {
@@ -811,11 +1000,13 @@ deploy() {
         mock_tailnet up --context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --release "$RELEASE_NAME" \
             || fail_mock_stage "$?" 'Installing the mock tailnet'
     fi
+    check_token_rule_before
     SUBSTRATE_HELM_ARGS=("${substrate_args[@]}")
     SUBSTRATE_CATCHUP_ARMED=true
     helm_context upgrade --install "$RELEASE_NAME" charts/platform "${platform_args[@]}" \
         --wait --wait-for-jobs --timeout "$MIGRATION_WAIT_TIMEOUT" \
-        || { status=$?; print_migration_logs; fail_mock_stage "$status" 'The platform upgrade'; }
+        || { status=$?; check_token_rule_after_failure; print_migration_logs; fail_mock_stage "$status" 'The platform upgrade'; }
+    check_token_rule_after
 
     local db_service db_port db_cred_secret db_name sub_cred_secret sub_db_name temp_cred_secret temp_db_name temp_vis_db trust trust_key rustfs_trust rustfs_trust_key rustfs_secret
     IFS=$'\t' read -r db_service db_port db_cred_secret db_name sub_cred_secret sub_db_name temp_cred_secret temp_db_name temp_vis_db trust trust_key rustfs_trust rustfs_trust_key rustfs_secret < <(
