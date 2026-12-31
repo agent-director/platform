@@ -223,7 +223,7 @@ def test_a_model_is_guarded_strict_frozen_and_hides_its_input(
     value = model.model_validate(example)
     with pytest.raises(ValidationError, match="frozen"):
         setattr(value, "kind", "question")  # noqa: B010
-    with pytest.raises(ValidationError, match="extra_forbidden") as info:
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted") as info:
         adapter.validate_python(example | {"note": "zz-marker"})
     assert "zz-marker" not in str(info.value)
 
@@ -258,11 +258,15 @@ def test_the_name_of_an_unknown_field_is_not_repeated(
     ]
     for data in inputs:
         for validate in (adapter.validate_python, model.model_validate):
-            with pytest.raises(ValidationError, match="extra_forbidden") as info:
+            with pytest.raises(
+                ValidationError, match="Extra inputs are not permitted"
+            ) as info:
                 validate(data)
             assert "7391" not in str(info.value)
         for validate_json in (adapter.validate_json, model.model_validate_json):
-            with pytest.raises(ValidationError, match="extra_forbidden") as info:
+            with pytest.raises(
+                ValidationError, match="Extra inputs are not permitted"
+            ) as info:
                 validate_json(json.dumps(data))
             assert "7391" not in str(info.value)
 

@@ -33,7 +33,6 @@ from pydantic import (
     ValidationError,
     model_validator,
 )
-from pydantic_core import PydanticCustomError
 
 from contracts.admin_jobs import Sha256Hex
 from contracts.definitions import GuardedModel
@@ -144,16 +143,14 @@ def _check_text(value: str) -> str:
 def _require_list(value: object) -> object:
     # Without this, Pydantic also takes a set, whose order changes between processes.
     if not isinstance(value, (list, tuple)):
-        raise PydanticCustomError("list_type", "must be a list or a tuple")
+        raise ValueError("must be a list or a tuple")  # noqa: TRY004 -- Pydantic turns ValueError into ValidationError
     return value
 
 
 def _require_scalar(value: object) -> object:
     # `StrictFloat` rounds whatever has a `__float__`, such as a `Decimal`.
     if not isinstance(value, (bool, int, float, str)):
-        raise PydanticCustomError(
-            "scalar_type", "must be a boolean, a number or a text"
-        )
+        raise ValueError("must be a boolean, a number or a text")  # noqa: TRY004 -- Pydantic turns ValueError into ValidationError
     return value
 
 
@@ -173,7 +170,7 @@ def _check_answer_value(value: bool | float | str) -> bool | float | str:
 def _refuse_unknown_fields(data: object, known: Collection[str]) -> None:
     # Pydantic's own error names the field, and so does the one of `GuardedModel`.
     if isinstance(data, Mapping) and any(name not in known for name in data):
-        raise PydanticCustomError("extra_forbidden", "Extra inputs are not permitted")
+        raise ValueError("Extra inputs are not permitted")
 
 
 def _check_ref_fields(value: object) -> object:
