@@ -468,9 +468,9 @@ def register_value_rule(
 ) -> None:
     """Reject a value of any type for which ``accepts`` is false.
 
-    For a column that is not text but is held to a text rule, such as a JSONB list
-    of strings. The column is not a registered JSONB validator, so it does not
-    count towards ``registered_json_columns``.
+    For a non-text column held to a write-time predicate, such as a positive
+    integer sequence or a JSONB list of strings. The column is not a registered
+    JSONB validator, so it does not count towards ``registered_json_columns``.
     """
     _add_rule(model_cls, column, _TextRule(name, accepts, text_only=False))
 

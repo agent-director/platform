@@ -42,7 +42,7 @@ export CADDY_IMAGE=${CADDY_IMAGE:-ghcr.io/agent-director/caddy-tailscale:$IMAGE_
 
 OWNED_PID=
 OWNED_GROUP=
-OWNED_FIFO_DIR=
+OWNED_READY_DIR=
 KIND_LISTING=
 
 target_alive() {
@@ -163,7 +163,6 @@ stop_unconfirmed_child() {
 cleanup() {
     local status=$? pid
     trap - EXIT INT TERM
-    exec 3<&- 2>/dev/null || true
     if [[ -n "$OWNED_GROUP" ]]; then
         if job_active "$OWNED_GROUP"; then
             stop_owned group "$OWNED_GROUP" || status=1
@@ -177,7 +176,7 @@ cleanup() {
             stop_unconfirmed_child "$pid" || status=1
         done
     fi
-    if [[ -n "$OWNED_FIFO_DIR" ]]; then rm -rf "$OWNED_FIFO_DIR"; fi
+    if [[ -n "$OWNED_READY_DIR" ]]; then rm -rf "$OWNED_READY_DIR"; fi
     if [[ -n "$KIND_LISTING" ]]; then rm -f "$KIND_LISTING"; fi
     exit "$status"
 }
@@ -188,15 +187,19 @@ trap 'exit 143' TERM
 # Isolate each child synchronously from the child side so only one process calls
 # setpgrp, group ownership is confirmed before the command runs, and surviving
 # grandchildren are stopped while the leader still pins the process group ID.
+# Handshake uses a regular file rather than a FIFO with `read -t`: bash 3.2's
+# `read -t` drops partial bytes on timeout and can corrupt its stack via SIGALRM
+# longjmp if SIGTERM/SIGINT runs `cleanup` before the alarm expires; bash 5.2+
+# retains partial unterminated values on timeout. Reading a regular file only
+# succeeds once a complete newline-terminated line is written.
 run_owned() {
-    local ready_fifo ready_pgid="" attempt status=0
-    if [[ -z "$OWNED_FIFO_DIR" ]]; then
+    local ready_file ready_pgid="" attempt status=0
+    if [[ -z "$OWNED_READY_DIR" ]]; then
         mkdir -p "$INTEGRATION_DIR"
-        OWNED_FIFO_DIR=$(mktemp -d "$INTEGRATION_DIR/run-owned.XXXXXXXX")
+        OWNED_READY_DIR=$(mktemp -d "$INTEGRATION_DIR/run-owned.XXXXXXXX")
     fi
-    ready_fifo="$OWNED_FIFO_DIR/ready"
-    mkfifo "$ready_fifo"
-    exec 3<>"$ready_fifo"
+    ready_file="$OWNED_READY_DIR/ready"
+    : > "$ready_file"
     perl -MErrno -e '
         setpgrp(0, 0) or die "setpgrp failed: $!\n";
         getpgrp(0) == $$ or die "pgrp mismatch\n";
@@ -280,20 +283,22 @@ run_owned() {
             }
         }
         exit $rc;
-    ' -- "$@" 3<&- 9>"$ready_fifo" &
+    ' -- "$@" 9>"$ready_file" &
     OWNED_PID=$!
-    for ((attempt=0; attempt<30; attempt++)); do
-        if IFS= read -r -t 1 ready_pgid <&3; then break; fi
-        if ! job_active "$OWNED_PID" || ! target_alive pid "$OWNED_PID"; then
-            IFS= read -r -t 1 ready_pgid <&3 || true
+    for ((attempt=0; attempt<300; attempt++)); do
+        if IFS= read -r ready_pgid < "$ready_file"; then break; fi
+        ready_pgid=
+        if ! kill -0 "$OWNED_PID" 2>/dev/null \
+            || { (( attempt % 5 == 4 )) && { ! job_active "$OWNED_PID" || ! target_alive pid "$OWNED_PID"; }; }; then
+            IFS= read -r ready_pgid < "$ready_file" || ready_pgid=
             break
         fi
+        sleep 0.1
     done
     if [[ "$ready_pgid" == "$OWNED_PID" ]]; then
         OWNED_GROUP=$OWNED_PID
     fi
-    exec 3<&-
-    rm -f "$ready_fifo"
+    rm -f "$ready_file"
     if [[ -z "$OWNED_GROUP" ]]; then
         if job_active "$OWNED_PID"; then
             stop_unconfirmed_child "$OWNED_PID" || true

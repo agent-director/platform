@@ -7,6 +7,7 @@ owner or superuser.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from collections.abc import Callable, Generator
@@ -24,7 +25,7 @@ from sqlalchemy import Engine, event, text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
-from agent_director_db.engine import create_sync
+from agent_director_db.engine import create_async, create_sync
 from agent_director_db.ids import make_id, prefix_for
 from agent_director_db.models.config_schemas import RowValidationError
 from agent_director_db.models.runs import PAYLOAD_MAX_BYTES, RunEvent
@@ -35,6 +36,7 @@ from agent_director_db.run_store import (
     MAX_SNAPSHOT_STEPS,
     Closed,
     Refused,
+    RunEventConflict,
     RunIdentity,
     RunIdentityConflict,
     RunNotRecordable,
@@ -49,7 +51,7 @@ from agent_director_db.run_store import (
     list_runs,
     load_snapshot,
 )
-from agent_director_db.yamlio import ImportRejectCode, ImportRejected
+from agent_director_db.yamlio import ExportRefused, ImportRejectCode, ImportRejected
 from agent_director_db.yamlio.import_ import import_bundle
 from agent_director_db.yamlio.records import _canonical as validate_record_row
 from contracts.run_events import (
@@ -785,7 +787,16 @@ def test_run_event_all_types_pass_orm_append_events_and_records_roundtrip(
         finally:
             app.dispose()
 
-        # Core insert via append_events of all event types as worker role.
+        # Core insert via append_events of all event types as worker role
+        # (ending with run.succeeded so the terminal status matches the final event).
+        ordered_types = [
+            *(
+                et
+                for et in sorted(RUN_EVENT_PAYLOADS)
+                if et != RunEventType.run_succeeded
+            ),
+            RunEventType.run_succeeded,
+        ]
         records = [
             RunEventRecord(
                 seq=seq,
@@ -796,7 +807,7 @@ def test_run_event_all_types_pass_orm_append_events_and_records_roundtrip(
                 ),
                 payload_object_key=f"runs/{run_core.run_id}/detail-{seq:064x}",
             )
-            for seq, et in enumerate(sorted(RUN_EVENT_PAYLOADS), start=1)
+            for seq, et in enumerate(ordered_types, start=1)
         ]
         with _worker_engine(source) as engine, engine.begin() as conn:
             res = append_events(conn, run_core.run_id, records, status="succeeded")
@@ -815,25 +826,44 @@ def test_run_event_all_types_pass_orm_append_events_and_records_roundtrip(
             trusted_keys=signer.trusted,
         )
 
-        # Tampering the bundle with any forbidden free-text field or invalid field is refused.
-        bad_updates: tuple[Callable[[list[dict[str, Any]]], None], ...] = (
-            lambda rows: rows[0].update(payload=rows[0]["payload"] | {"message": "x"}),
-            lambda rows: rows[1].update(
-                payload=rows[1]["payload"] | {"response_body": "x"}
+        # Tampering the bundle with any forbidden free-text field or invalid field is refused
+        # when reading run_events.0001.yaml (merge=False so record files are actually validated).
+        bad_updates: tuple[tuple[Callable[[list[dict[str, Any]]], None], str], ...] = (
+            (
+                lambda rows: rows[0].update(
+                    payload=rows[0]["payload"] | {"message": "x"}
+                ),
+                "payload",
             ),
-            lambda rows: rows[2].update(
-                payload=rows[2]["payload"] | {"traceback": "x"}
+            (
+                lambda rows: rows[1].update(
+                    payload=rows[1]["payload"] | {"response_body": "x"}
+                ),
+                "payload",
             ),
-            lambda rows: rows[3].update(
-                payload=rows[3]["payload"] | {"tool_output": "x"}
+            (
+                lambda rows: rows[2].update(
+                    payload=rows[2]["payload"] | {"traceback": "x"}
+                ),
+                "payload",
             ),
-            lambda rows: rows[0].update(event_type="unknown.event"),
-            lambda rows: rows[0].update(node_key="a/b/c/d/e/f"),
-            lambda rows: rows[0].update(
-                payload_object_key=f"runs/{make_id('run')}/detail-{'0' * 64}"
+            (
+                lambda rows: rows[3].update(
+                    payload=rows[3]["payload"] | {"tool_output": "x"}
+                ),
+                "payload",
             ),
+            (lambda rows: rows[0].update(event_type="unknown.event"), "event_type"),
+            (lambda rows: rows[0].update(node_key="a/b/c/d/e/f"), "node_key"),
+            (
+                lambda rows: rows[0].update(
+                    payload_object_key=f"runs/{make_id('run')}/detail-{'0' * 64}"
+                ),
+                "payload",
+            ),
+            (lambda rows: rows[0].update(seq=0), "seq"),
         )
-        for bad_update in bad_updates:
+        for bad_update, expected_field in bad_updates:
             tampered = tmp_path / f"tampered-{id(bad_update)}"
             shutil.copytree(bundle, tampered)
             rewrite_rows(tampered, signer, "run_events.0001.yaml", bad_update)
@@ -841,11 +871,44 @@ def test_run_event_all_types_pass_orm_append_events_and_records_roundtrip(
                 import_bundle(
                     app_engine(target),
                     tampered,
-                    merge=True,
+                    merge=False,
                     actor="alice",
                     trusted_keys=signer.trusted,
                 )
             assert err.value.code is ImportRejectCode.INVALID
+            assert "run_events.0001" in str(err.value)
+            assert expected_field in str(err.value)
+
+
+@pytest.mark.parametrize("bad_seq", [0, -1, True, False, 1.5, "1"])
+def test_run_event_seq_below_one_is_refused_by_orm_and_import(
+    migrated_db: DbEnv, bad_seq: Any
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    with _worker_engine(migrated_db) as engine, engine.begin() as conn:
+        ensure_run(conn, identity)
+    values: dict[str, Any] = {
+        "id": make_id(prefix_for("run_events")),
+        "owner_id": seeder.owner_id,
+        "project_id": seeder.project_id,
+        "run_id": identity.run_id,
+        "seq": bad_seq,
+        "event_type": RunEventType.step_started.value,
+        "payload": {},
+    }
+
+    app = app_engine(migrated_db)
+    try:
+        with Session(app) as session:
+            session.add(RunEvent(**values))
+            with pytest.raises(RowValidationError, match="seq"):
+                session.flush()
+    finally:
+        app.dispose()
+
+    with pytest.raises(ImportRejected, match="seq"):
+        validate_record_row(RunEvent, values, "run_events[0]")
 
 
 def test_run_event_unknown_type_and_model_construct_refused_by_append_events(
@@ -1446,6 +1509,248 @@ def test_snapshot_statement_count_does_not_grow_with_node_count(
     assert counts[0] == counts[1], f"statement count grew: {counts}"
 
 
+@pytest.mark.parametrize("isolation_level", [None, "SERIALIZABLE", "AUTOCOMMIT"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_load_snapshot_leaves_the_connection_writable(
+    migrated_db: DbEnv, isolation_level: str | None, fails: bool
+) -> None:
+    seeder = _Seeder(migrated_db)
+    blk = seeder.block("b-restore")
+    wf = seeder.workflow(
+        "w-restore",
+        nodes=[{"node_key": "s", "node_kind": "block", "block_id": blk}],
+    )
+    identity = _make_identity(seeder)
+    seen: set[tuple[str, str]] = set()
+
+    with _worker_engine(migrated_db) as eng, eng.connect() as conn:
+        if isolation_level is not None:
+            conn.execution_options(isolation_level=isolation_level)
+        options_before = dict(conn.get_execution_options())
+        level_before = conn.get_isolation_level()
+        conn.rollback()
+
+        def _record_mode(
+            _conn: Any, cursor: Any, statement: str, *_args: object
+        ) -> None:
+            if statement.startswith("SELECT"):
+                raw = cursor.connection
+                seen.add(
+                    (
+                        raw.execute("SHOW transaction_isolation").fetchone()[0],
+                        raw.execute("SHOW transaction_read_only").fetchone()[0],
+                    )
+                )
+
+        event.listen(conn, "before_cursor_execute", _record_mode)
+        try:
+            if fails:
+                with pytest.raises(RunNotRecordable):
+                    load_snapshot(conn, seeder.request(make_id("workflow")))
+            else:
+                assert isinstance(load_snapshot(conn, seeder.request(wf)), Snapshot)
+        finally:
+            event.remove(conn, "before_cursor_execute", _record_mode)
+
+        # The snapshot itself still ran isolated and read-only.
+        assert seen == {("repeatable read", "on")}
+        assert not conn.in_transaction()
+        assert conn.get_isolation_level() == level_before
+        conn.rollback()
+        assert conn.get_execution_options().get(
+            "isolation_level"
+        ) == options_before.get("isolation_level")
+        if isolation_level == "AUTOCOMMIT":
+            assert (
+                conn.execute(text("SHOW transaction_read_only")).scalar_one() == "off"
+            )
+            conn.rollback()
+            conn.execution_options(isolation_level="READ COMMITTED")
+        with conn.begin():
+            ensure_run(conn, identity)
+        assert get_run(conn, seeder.project_id, identity.run_id) is not None
+
+
+@pytest.mark.parametrize("isolation_level", [None, "SERIALIZABLE", "AUTOCOMMIT"])
+@pytest.mark.parametrize("hook_fails", [False, True])
+def test_load_snapshot_allows_a_begin_hook_that_runs_sql(
+    migrated_db: DbEnv, isolation_level: str | None, hook_fails: bool
+) -> None:
+    seeder = _Seeder(migrated_db)
+    blk = seeder.block("b-hook")
+    wf = seeder.workflow(
+        "w-hook",
+        nodes=[{"node_key": "s", "node_kind": "block", "block_id": blk}],
+    )
+    modes: list[tuple[str, str]] = []
+
+    def _on_begin(conn: Any) -> None:
+        conn.execute(text("SELECT 1"))
+        modes.append(
+            (
+                conn.execute(text("SHOW transaction_isolation")).scalar_one(),
+                conn.execute(text("SHOW transaction_read_only")).scalar_one(),
+            )
+        )
+        if hook_fails:
+            raise LookupError("hook failed")
+
+    with _worker_engine(migrated_db) as eng, eng.connect() as conn:
+        if isolation_level is not None:
+            conn.execution_options(isolation_level=isolation_level)
+        driver: Any = conn.connection.driver_connection
+        before = (driver.autocommit, driver.isolation_level, driver.read_only)
+
+        event.listen(conn, "begin", _on_begin)
+        try:
+            if hook_fails:
+                with pytest.raises(LookupError, match="hook failed"):
+                    load_snapshot(conn, seeder.request(wf))
+            else:
+                assert isinstance(load_snapshot(conn, seeder.request(wf)), Snapshot)
+        finally:
+            event.remove(conn, "begin", _on_begin)
+
+        assert modes == [("repeatable read", "on")]
+        assert (driver.autocommit, driver.isolation_level, driver.read_only) == before
+        if isolation_level == "AUTOCOMMIT":
+            assert (
+                conn.execute(text("SHOW transaction_read_only")).scalar_one() == "off"
+            )
+            conn.rollback()
+            conn.execution_options(isolation_level="READ COMMITTED")
+        with conn.begin():
+            ensure_run(conn, _make_identity(seeder))
+
+
+@pytest.mark.parametrize("isolation_level", [None, "SERIALIZABLE", "AUTOCOMMIT"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_load_snapshot_restores_an_async_connection(
+    migrated_db: DbEnv, isolation_level: str | None, fails: bool
+) -> None:
+    seeder = _Seeder(migrated_db)
+    blk = seeder.block("b-async")
+    wf = seeder.workflow(
+        "w-async",
+        nodes=[{"node_key": "s", "node_kind": "block", "block_id": blk}],
+    )
+    modes: list[tuple[str, str]] = []
+
+    def _on_begin(conn: Any) -> None:
+        modes.append(
+            (
+                conn.execute(text("SHOW transaction_isolation")).scalar_one(),
+                conn.execute(text("SHOW transaction_read_only")).scalar_one(),
+            )
+        )
+
+    async def _run() -> None:
+        engine = create_async(migrated_db.worker)
+        try:
+            async with engine.connect() as conn:
+                if isolation_level is not None:
+                    await conn.execution_options(isolation_level=isolation_level)
+                driver: Any = (await conn.get_raw_connection()).driver_connection
+                before = (driver.autocommit, driver.isolation_level, driver.read_only)
+                event.listen(conn.sync_connection, "begin", _on_begin)
+                try:
+                    if fails:
+                        with pytest.raises(RunNotRecordable):
+                            await conn.run_sync(
+                                load_snapshot, seeder.request(make_id("workflow"))
+                            )
+                    else:
+                        snap = await conn.run_sync(load_snapshot, seeder.request(wf))
+                        assert isinstance(snap, Snapshot)
+                finally:
+                    event.remove(conn.sync_connection, "begin", _on_begin)
+                assert modes == [("repeatable read", "on")]
+                assert (
+                    driver.autocommit,
+                    driver.isolation_level,
+                    driver.read_only,
+                ) == before
+                if isolation_level == "AUTOCOMMIT":
+                    assert (
+                        await conn.execute(text("SHOW transaction_read_only"))
+                    ).scalar_one() == "off"
+                    await conn.rollback()
+                    await conn.execution_options(isolation_level="READ COMMITTED")
+                async with conn.begin():
+                    await conn.run_sync(ensure_run, _make_identity(seeder))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_load_snapshot_handles_setup_restore_errors_and_invalidated_connection(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    blk = seeder.block("b-err")
+    wf = seeder.workflow(
+        "w-err",
+        nodes=[{"node_key": "s", "node_kind": "block", "block_id": blk}],
+    )
+
+    # 1. Error mid-setup (set_read_only fails after set_autocommit/set_isolation_level)
+    #    still restores the earlier driver mutations.
+    with _worker_engine(migrated_db) as eng, eng.connect() as conn:
+        dbapi = cast("Any", conn.connection.dbapi_connection)
+        driver = cast("Any", conn.connection.driver_connection)
+        before = (driver.autocommit, driver.isolation_level, driver.read_only)
+        orig_set_ro = dbapi.set_read_only
+
+        def _boom_on_true(value: Any) -> Any:
+            if value is True:
+                raise RuntimeError("set_read_only failed")
+            return orig_set_ro(value)
+
+        dbapi.set_read_only = _boom_on_true
+        try:
+            with pytest.raises(RuntimeError, match="set_read_only failed"):
+                load_snapshot(conn, seeder.request(wf))
+        finally:
+            dbapi.set_read_only = orig_set_ro
+        assert not conn.invalidated
+        assert (driver.autocommit, driver.isolation_level, driver.read_only) == before
+
+    # 2. Failure (including BaseException such as asyncio.CancelledError) during
+    #    finally restoration invalidates the connection so a read-only connection
+    #    is never returned to the pool.
+    for exc_type in (RuntimeError, asyncio.CancelledError):
+        with _worker_engine(migrated_db) as eng, eng.connect() as conn:
+            dbapi = cast("Any", conn.connection.dbapi_connection)
+            orig_rollback = dbapi.rollback
+
+            def _boom_rollback(err_cls: type[BaseException] = exc_type) -> Any:
+                raise err_cls("rollback failed")
+
+            dbapi.rollback = _boom_rollback
+            try:
+                with pytest.raises(exc_type, match="rollback failed"):
+                    load_snapshot(conn, seeder.request(wf))
+            finally:
+                dbapi.rollback = orig_rollback
+            assert conn.invalidated
+
+    # 3. Connection invalidated inside the snapshot transaction skips restore cleanly.
+    with _worker_engine(migrated_db) as eng, eng.connect() as conn:
+
+        def _invalidate(c: Any) -> None:
+            c.invalidate()
+            raise RuntimeError("connection lost")
+
+        event.listen(conn, "begin", _invalidate)
+        try:
+            with pytest.raises(RuntimeError, match="connection lost"):
+                load_snapshot(conn, seeder.request(wf))
+        finally:
+            event.remove(conn, "begin", _invalidate)
+        assert conn.invalidated
+
+
 # --- ensure_run, append_events, close_run, interrupt_open_runs -------------------------
 
 
@@ -1528,6 +1833,11 @@ def test_append_events_idempotent_crash_recovery_and_concurrent_workers(
         node_key="step-a",
         payload=StepSucceededPayload(attempts=1, output_bytes=128),
     )
+    ev4 = RunEventRecord(
+        seq=4,
+        event_type=RunEventType.run_succeeded,
+        payload=RUN_EVENT_PAYLOADS[RunEventType.run_succeeded](),
+    )
 
     with _worker_engine(migrated_db) as eng:
         # Worker 1 writes ensure_run + events 1..2 and commits.
@@ -1542,16 +1852,16 @@ def test_append_events_idempotent_crash_recovery_and_concurrent_workers(
             )
             assert w1 == Written(inserted=2, last_seq=2)
 
-        # Simulated crash between two writes: transaction appends ev3 and rolls back.
+        # Simulated crash between two writes: transaction appends ev3..ev4 and rolls back.
         conn_crash = eng.connect()
         tx = conn_crash.begin()
         try:
-            append_events(conn_crash, identity.run_id, [ev3], status="succeeded")
+            append_events(conn_crash, identity.run_id, [ev3, ev4], status="succeeded")
             tx.rollback()
         finally:
             conn_crash.close()
 
-        # Worker 2 recovers and replays ev2 + ev3 concurrently with another worker.
+        # Worker 2 recovers and replays ev2 + ev3 + ev4 concurrently with another worker.
         barrier = threading.Barrier(2)
         outcomes: list[Written | Closed] = []
         errs: list[BaseException] = []
@@ -1564,7 +1874,7 @@ def test_append_events_idempotent_crash_recovery_and_concurrent_workers(
                         append_events(
                             c2,
                             identity.run_id,
-                            [ev2, ev3],
+                            [ev2, ev3, ev4],
                             status="succeeded",
                             current_node_key="step-a",  # must be cleared on terminal status
                             state_object_key=f"runs/{identity.run_id}/state-{'a' * 64}",
@@ -1580,11 +1890,11 @@ def test_append_events_idempotent_crash_recovery_and_concurrent_workers(
             t.join(timeout=10)
 
         assert not errs
-        # Exactly one worker wrote ev3 and closed the run; the second got Closed.
+        # Exactly one worker wrote ev3..ev4 and closed the run; the second got Closed.
         written = [o for o in outcomes if isinstance(o, Written)]
         closed = [o for o in outcomes if isinstance(o, Closed)]
         assert len(written) == 1
-        assert written[0] == Written(inserted=1, last_seq=3)
+        assert written[0] == Written(inserted=2, last_seq=4)
         assert closed == [Closed(status="succeeded")]
 
         with eng.connect() as conn:
@@ -1595,7 +1905,757 @@ def test_append_events_idempotent_crash_recovery_and_concurrent_workers(
             assert run.current_node_key is None
             assert run.state_object_key == f"runs/{identity.run_id}/state-{'a' * 64}"
             events = list_events(conn, seeder.project_id, identity.run_id)
-            assert [e.seq for e in events] == [1, 2, 3]
+            assert [e.seq for e in events] == [1, 2, 3, 4]
+
+
+def test_append_events_stale_replay_never_rolls_back_the_run(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    run_id = identity.run_id
+
+    def _ev(seq: int) -> RunEventRecord:
+        return RunEventRecord(
+            seq=seq,
+            event_type=RunEventType.step_started,
+            node_key=f"step-{seq}",
+            payload=StepStartedPayload(),
+        )
+
+    def _state(seq: int) -> str:
+        return f"runs/{run_id}/state-{seq:064x}"
+
+    with _worker_engine(migrated_db) as eng, eng.connect() as conn:
+
+        def _append(
+            seqs: list[int], at: int, status: str | None = "running"
+        ) -> Written | Closed:
+            with conn.begin():
+                return append_events(
+                    conn,
+                    run_id,
+                    [_ev(seq) for seq in seqs],
+                    status=status,
+                    current_node_key=f"step-{at}",
+                    state_object_key=_state(at),
+                )
+
+        def _stored() -> tuple[str, str | None, str | None]:
+            with conn.begin():
+                run = get_run(conn, seeder.project_id, run_id)
+            assert run is not None
+            return run.status, run.current_node_key, run.state_object_key
+
+        with conn.begin():
+            ensure_run(conn, identity)
+        assert _append([1, 2], 2) == Written(inserted=2, last_seq=2)
+        assert _append([3, 4], 4, "paused") == Written(inserted=2, last_seq=4)
+        newest = ("paused", "step-4", _state(4))
+        assert _stored() == newest
+
+        # An older batch, whole or in part, never rolls back run state.
+        assert _append([1, 2], 2) == Written(inserted=0, last_seq=2)
+        assert _stored() == newest
+        assert _append([2, 3], 3) == Written(inserted=0, last_seq=3)
+        assert _stored() == newest
+        # A retry of the newest non-terminal batch changes nothing.
+        assert _append([4], 4, "running") == Written(inserted=0, last_seq=4)
+        assert _stored() == newest
+
+        # A retry that overlaps stored events identically and reaches past them does apply.
+        assert _append([4, 5], 5) == Written(inserted=1, last_seq=5)
+        assert _stored() == ("running", "step-5", _state(5))
+        # A call without events is an explicit non-terminal state change and applies ...
+        assert _append([], 6, "paused") == Written(inserted=0, last_seq=None)
+        newest = ("paused", "step-6", _state(6))
+        assert _stored() == newest
+        # ... and a replay of the newest events does not undo it.
+        assert _append([4, 5], 5) == Written(inserted=0, last_seq=5)
+        assert _stored() == newest
+
+        with conn.begin():
+            events = list_events(conn, seeder.project_id, run_id)
+        assert [e.seq for e in events] == [1, 2, 3, 4, 5]
+
+
+def test_append_events_requires_matching_terminal_event(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    run_id = identity.run_id
+    step_ev = RunEventRecord(
+        seq=1,
+        event_type=RunEventType.step_started,
+        node_key="step-1",
+        payload=StepStartedPayload(),
+    )
+    cancel_ev = RunEventRecord(
+        seq=2,
+        event_type=RunEventType.run_cancelled,
+        payload=RUN_EVENT_PAYLOADS[RunEventType.run_cancelled](),
+    )
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, identity)
+            assert append_events(conn, run_id, [step_ev], status="running") == Written(
+                inserted=1, last_seq=1
+            )
+
+        # Empty batch cannot transition to a terminal status.
+        for terminal in ("succeeded", "failed", "cancelled"):
+            with eng.begin() as conn, pytest.raises(ValueError, match="terminal event"):
+                append_events(conn, run_id, [], status=terminal)
+
+        # Non-terminal event batch cannot transition to a terminal status.
+        step2 = RunEventRecord(
+            seq=2,
+            event_type=RunEventType.step_succeeded,
+            node_key="step-1",
+            payload=StepSucceededPayload(attempts=1, output_bytes=16),
+        )
+        with eng.begin() as conn, pytest.raises(ValueError, match="terminal event"):
+            append_events(conn, run_id, [step2], status="succeeded")
+
+        # Mismatched terminal event type (run.cancelled with status='succeeded') is refused.
+        with eng.begin() as conn, pytest.raises(ValueError, match="terminal event"):
+            append_events(conn, run_id, [cancel_ev], status="succeeded")
+
+        # Trailing non-terminal event after a matching terminal event is refused.
+        trailing_after_terminal = [
+            RunEventRecord(
+                seq=2,
+                event_type=RunEventType.run_succeeded,
+                payload=RUN_EVENT_PAYLOADS[RunEventType.run_succeeded](),
+            ),
+            RunEventRecord(
+                seq=3,
+                event_type=RunEventType.step_started,
+                node_key="step-2",
+                payload=StepStartedPayload(),
+            ),
+        ]
+        with eng.begin() as conn, pytest.raises(ValueError, match="terminal event"):
+            append_events(conn, run_id, trailing_after_terminal, status="succeeded")
+
+        # Colliding seq on the terminal event is refused before writing.
+        bad_terminal_overlap = [
+            RunEventRecord(
+                seq=1,
+                event_type=RunEventType.run_succeeded,
+                payload=RUN_EVENT_PAYLOADS[RunEventType.run_succeeded](),
+            ),
+        ]
+        with eng.begin() as conn, pytest.raises(RunEventConflict):
+            append_events(conn, run_id, bad_terminal_overlap, status="succeeded")
+
+        with eng.connect() as conn:
+            run = get_run(conn, seeder.project_id, run_id)
+            assert run is not None
+            assert run.status == "running"
+            assert run.ended_at is None
+            assert [e.seq for e in list_events(conn, seeder.project_id, run_id)] == [1]
+
+        # Valid alternate terminal mappings: run.refused -> failed, run.cancelled -> cancelled.
+        for terminal_status, terminal_type in (
+            ("failed", RunEventType.run_refused),
+            ("cancelled", RunEventType.run_cancelled),
+        ):
+            alt = _make_identity(seeder)
+            with eng.begin() as conn:
+                ensure_run(conn, alt)
+                ev = RunEventRecord(
+                    seq=1,
+                    event_type=terminal_type,
+                    payload=RUN_EVENT_PAYLOADS[terminal_type].model_validate(
+                        _event_example(terminal_type, alt.run_id)
+                    ),
+                )
+                assert append_events(
+                    conn, alt.run_id, [ev], status=terminal_status
+                ) == Written(inserted=1, last_seq=1)
+            with eng.connect() as conn:
+                closed_run = get_run(conn, seeder.project_id, alt.run_id)
+                assert closed_run is not None
+                assert closed_run.status == terminal_status
+                assert closed_run.ended_at is not None
+
+
+def test_append_events_rejects_conflicting_overlapping_batches_atomically(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    run_id = identity.run_id
+    ev1 = RunEventRecord(
+        seq=1,
+        event_type=RunEventType.step_started,
+        node_key="step-a",
+        payload=StepStartedPayload(),
+    )
+    ev2 = RunEventRecord(
+        seq=2,
+        event_type=RunEventType.step_succeeded,
+        node_key="step-a",
+        payload=StepSucceededPayload(attempts=1, output_bytes=64),
+    )
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, identity)
+            assert append_events(
+                conn, run_id, [ev1, ev2], status="running", current_node_key="step-a"
+            ) == Written(inserted=2, last_seq=2)
+
+        conflicting_variants = [
+            # Different event_type at seq=2
+            RunEventRecord(
+                seq=2,
+                event_type=RunEventType.step_started,
+                node_key="step-a",
+                payload=StepStartedPayload(),
+            ),
+            # Different node_key at seq=2
+            RunEventRecord(
+                seq=2,
+                event_type=RunEventType.step_succeeded,
+                node_key="step-b",
+                payload=StepSucceededPayload(attempts=1, output_bytes=64),
+            ),
+            # Different payload at seq=2
+            RunEventRecord(
+                seq=2,
+                event_type=RunEventType.step_succeeded,
+                node_key="step-a",
+                payload=StepSucceededPayload(attempts=2, output_bytes=64),
+            ),
+            # Different payload_object_key at seq=2
+            RunEventRecord(
+                seq=2,
+                event_type=RunEventType.step_succeeded,
+                node_key="step-a",
+                payload=StepSucceededPayload(attempts=1, output_bytes=64),
+                payload_object_key=f"runs/{run_id}/other-{'b' * 64}",
+            ),
+        ]
+        ev3 = RunEventRecord(
+            seq=3,
+            event_type=RunEventType.step_started,
+            node_key="step-b",
+            payload=StepStartedPayload(),
+        )
+
+        for bad_ev2 in conflicting_variants:
+            # Pure overlap conflict raises RunEventConflict.
+            with eng.begin() as conn, pytest.raises(RunEventConflict):
+                append_events(conn, run_id, [bad_ev2], status="paused")
+            # Partial overlap with newer seq=3 raises RunEventConflict and writes nothing.
+            with eng.begin() as conn, pytest.raises(RunEventConflict):
+                append_events(
+                    conn,
+                    run_id,
+                    [bad_ev2, ev3],
+                    status="paused",
+                    current_node_key="step-b",
+                )
+
+        with eng.connect() as conn:
+            run = get_run(conn, seeder.project_id, run_id)
+            assert run is not None
+            assert run.status == "running"
+            assert run.current_node_key == "step-a"
+            assert [e.seq for e in list_events(conn, seeder.project_id, run_id)] == [
+                1,
+                2,
+            ]
+
+
+def test_append_events_rejects_gaps_and_gap_filling_for_forward_readers(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    run_id = identity.run_id
+
+    def _ev(seq: int) -> RunEventRecord:
+        return RunEventRecord(
+            seq=seq,
+            event_type=RunEventType.step_started,
+            node_key=f"step-{seq}",
+            payload=StepStartedPayload(),
+        )
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, identity)
+
+        # Initial gap on an empty run (starting at seq=2 instead of 1) is refused.
+        with eng.begin() as conn, pytest.raises(ValueError, match="contiguous"):
+            append_events(conn, run_id, [_ev(2)], status="running")
+
+        # Unsorted contiguous batch ([2, 1]) is sorted, accepted, and returns last_seq=2.
+        with eng.begin() as conn:
+            assert append_events(
+                conn, run_id, [_ev(2), _ev(1)], status="running"
+            ) == Written(inserted=2, last_seq=2)
+
+        # Creating a gap above stored_seq (skipping seq=3) is refused.
+        with eng.begin() as conn, pytest.raises(ValueError, match="contiguous"):
+            append_events(conn, run_id, [_ev(4)], status="paused")
+
+        # Internal gap inside a new batch ([3, 5]) is refused.
+        with eng.begin() as conn, pytest.raises(ValueError, match="contiguous"):
+            append_events(conn, run_id, [_ev(3), _ev(5)], status="paused")
+
+        # Even if a gap already exists via direct SQL, gap-filling below stored_seq is refused.
+        with connect(migrated_db.owner) as owner:
+            owner.execute(
+                "INSERT INTO run_events (id, owner_id, project_id, run_id, seq,"
+                " event_type, node_key, payload) VALUES (%s, %s, %s, %s, %s, %s, %s, '{}'::jsonb)",
+                (
+                    make_id(prefix_for("run_events")),
+                    seeder.owner_id,
+                    seeder.project_id,
+                    run_id,
+                    4,
+                    RunEventType.step_started.value,
+                    "step-4",
+                ),
+            )
+        with eng.begin() as conn, pytest.raises(ValueError, match="gap"):
+            append_events(conn, run_id, [_ev(2), _ev(3)], status="running")
+
+        # Forward-only reader paging from after_seq=2 sees seq=4 and never misses backfills.
+        with eng.connect() as conn:
+            assert [
+                e.seq for e in list_events(conn, seeder.project_id, run_id, after_seq=2)
+            ] == [4]
+
+
+def test_append_events_refuses_succeeded_when_history_has_gap(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    run_id = identity.run_id
+    ev1 = RunEventRecord(
+        seq=1,
+        event_type=RunEventType.step_started,
+        node_key="step-1",
+        payload=StepStartedPayload(),
+    )
+    done4 = RunEventRecord(
+        seq=4,
+        event_type=RunEventType.run_succeeded,
+        payload=RUN_EVENT_PAYLOADS[RunEventType.run_succeeded](),
+    )
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, identity)
+            assert append_events(conn, run_id, [ev1], status="running") == Written(
+                inserted=1, last_seq=1
+            )
+        # Plant a gap [1, 3] (missing seq=2) via direct SQL.
+        with connect(migrated_db.owner) as owner:
+            owner.execute(
+                "INSERT INTO run_events (id, owner_id, project_id, run_id, seq,"
+                " event_type, node_key, payload) VALUES (%s, %s, %s, %s, %s, %s, %s, '{}'::jsonb)",
+                (
+                    make_id(prefix_for("run_events")),
+                    seeder.owner_id,
+                    seeder.project_id,
+                    run_id,
+                    3,
+                    RunEventType.step_started.value,
+                    "step-3",
+                ),
+            )
+
+        # Appending seq=4 (run.succeeded) with status='succeeded' is refused.
+        with eng.begin() as conn, pytest.raises(RunEventConflict, match="gaps"):
+            append_events(conn, run_id, [done4], status="succeeded")
+
+        with eng.connect() as conn:
+            run = get_run(conn, seeder.project_id, run_id)
+            assert run is not None
+            assert run.status == "running"
+            assert run.ended_at is None
+            assert [e.seq for e in list_events(conn, seeder.project_id, run_id)] == [
+                1,
+                3,
+            ]
+
+        # A gapped run can still be closed as failed.
+        with eng.begin() as conn:
+            assert close_run(conn, run_id, code=RunErrorCode.engine_error) is True
+        with eng.connect() as conn:
+            closed = get_run(conn, seeder.project_id, run_id)
+            assert closed is not None
+            assert closed.status == "failed"
+
+        # Replay-repair of an already-stored run.succeeded at seq=3 with a gap [1, 3] is also refused.
+        replay_gap = _make_identity(seeder)
+        done3 = RunEventRecord(
+            seq=3,
+            event_type=RunEventType.run_succeeded,
+            payload=RUN_EVENT_PAYLOADS[RunEventType.run_succeeded](),
+        )
+        with eng.begin() as conn:
+            ensure_run(conn, replay_gap)
+            append_events(conn, replay_gap.run_id, [ev1], status="running")
+        with connect(migrated_db.owner) as owner:
+            owner.execute(
+                "INSERT INTO run_events (id, owner_id, project_id, run_id, seq,"
+                " event_type, payload) VALUES (%s, %s, %s, %s, %s, %s, '{}'::jsonb)",
+                (
+                    make_id(prefix_for("run_events")),
+                    seeder.owner_id,
+                    seeder.project_id,
+                    replay_gap.run_id,
+                    3,
+                    RunEventType.run_succeeded.value,
+                ),
+            )
+        with eng.begin() as conn, pytest.raises(RunEventConflict, match="gaps"):
+            append_events(conn, replay_gap.run_id, [done3], status="succeeded")
+        with eng.connect() as conn:
+            still_open = get_run(conn, seeder.project_id, replay_gap.run_id)
+            assert still_open is not None
+            assert still_open.status == "running"
+
+
+@pytest.mark.parametrize("bad_seq", [0, -1])
+def test_export_records_refuses_run_event_with_non_positive_seq(
+    migrated_db: DbEnv, tmp_path: Path, bad_seq: int
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    with _worker_engine(migrated_db) as eng, eng.begin() as conn:
+        ensure_run(conn, identity)
+    with connect(migrated_db.owner) as owner:
+        owner.execute(
+            "INSERT INTO run_events (id, owner_id, project_id, run_id, seq,"
+            " event_type, payload) VALUES (%s, %s, %s, %s, %s, %s, '{}'::jsonb)",
+            (
+                make_id(prefix_for("run_events")),
+                seeder.owner_id,
+                seeder.project_id,
+                identity.run_id,
+                bad_seq,
+                RunEventType.step_started.value,
+            ),
+        )
+
+    signer = Signer(tmp_path)
+    app = app_engine(migrated_db)
+    try:
+        with pytest.raises(ExportRefused) as err:
+            export_signed(app, signer, tmp_path / "bundle", include_records=True)
+    finally:
+        app.dispose()
+    message = str(err.value)
+    assert "run_events" in message
+    assert "seq" in message
+    assert "pg_dump" in message
+
+
+def test_append_events_replaying_stored_terminal_event_repairs_open_run(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    run_id = identity.run_id
+    ev1 = RunEventRecord(
+        seq=1,
+        event_type=RunEventType.step_started,
+        node_key="step-1",
+        payload=StepStartedPayload(),
+    )
+    ev2 = RunEventRecord(
+        seq=2,
+        event_type=RunEventType.run_succeeded,
+        payload=RUN_EVENT_PAYLOADS[RunEventType.run_succeeded](),
+    )
+    state_key = f"runs/{run_id}/state-{'c' * 64}"
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, identity)
+            # Store ev1 and ev2 while leaving the run open (status='running').
+            assert append_events(
+                conn, run_id, [ev1, ev2], status="running", current_node_key="step-1"
+            ) == Written(inserted=2, last_seq=2)
+
+        # Replaying the matching terminal event at stored_seq closes/repairs the open run.
+        with eng.begin() as conn:
+            res = append_events(
+                conn,
+                run_id,
+                [ev2],
+                status="succeeded",
+                state_object_key=state_key,
+            )
+            assert res == Written(inserted=0, last_seq=2)
+
+        with eng.connect() as conn:
+            run = get_run(conn, seeder.project_id, run_id)
+            assert run is not None
+            assert run.status == "succeeded"
+            assert run.ended_at is not None
+            assert run.current_node_key is None
+            assert run.state_object_key == state_key
+
+        # Replaying a terminal event below stored_seq (last_seq < stored_seq) does NOT close.
+        stale = _make_identity(seeder)
+        ev3 = RunEventRecord(
+            seq=3,
+            event_type=RunEventType.step_started,
+            node_key="step-3",
+            payload=StepStartedPayload(),
+        )
+        with eng.begin() as conn:
+            ensure_run(conn, stale)
+            assert append_events(
+                conn, stale.run_id, [ev1, ev2, ev3], status="running"
+            ) == Written(inserted=3, last_seq=3)
+            assert append_events(
+                conn, stale.run_id, [ev2], status="succeeded"
+            ) == Written(inserted=0, last_seq=2)
+        with eng.connect() as conn:
+            still_open = get_run(conn, seeder.project_id, stale.run_id)
+            assert still_open is not None
+            assert still_open.status == "running"
+            assert still_open.ended_at is None
+
+
+def test_append_events_replayed_run_cancelled_with_request_mac_roundtrips(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    run_id = identity.run_id
+    cancelled_ev = RunEventRecord(
+        seq=1,
+        event_type=RunEventType.run_cancelled,
+        payload=RUN_EVENT_PAYLOADS[RunEventType.run_cancelled].model_validate(
+            {"request_mac": _MAC}
+        ),
+    )
+    # Round-trip through JSON as Temporal's payload converter does on activity retry.
+    replayed_ev = RunEventRecord.model_validate_json(cancelled_ev.model_dump_json())
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, identity)
+            assert append_events(
+                conn, run_id, [cancelled_ev], status="running"
+            ) == Written(inserted=1, last_seq=1)
+
+        with eng.begin() as conn:
+            assert append_events(
+                conn, run_id, [replayed_ev], status="cancelled"
+            ) == Written(inserted=0, last_seq=1)
+
+        with eng.begin() as conn:
+            assert append_events(
+                conn, run_id, [replayed_ev], status="cancelled"
+            ) == Closed(status="cancelled")
+
+        with eng.connect() as conn:
+            run = get_run(conn, seeder.project_id, run_id)
+            assert run is not None
+            assert run.status == "cancelled"
+            assert run.ended_at is not None
+            events = list_events(conn, seeder.project_id, run_id)
+            assert len(events) == 1
+            assert events[0].payload == {"request_mac": _MAC}
+
+
+def test_write_functions_refuse_autocommit_connection(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    existing = _make_identity(seeder)
+    fresh = _make_identity(seeder)
+    ev = RunEventRecord(
+        seq=1,
+        event_type=RunEventType.step_started,
+        node_key="step-1",
+        payload=StepStartedPayload(),
+    )
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, existing)
+
+        with eng.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            with pytest.raises(RuntimeError, match="AUTOCOMMIT"):
+                ensure_run(conn, fresh)
+            with pytest.raises(RuntimeError, match="AUTOCOMMIT"):
+                append_events(conn, existing.run_id, [ev], status="running")
+            with pytest.raises(RuntimeError, match="AUTOCOMMIT"):
+                close_run(conn, existing.run_id, code=RunErrorCode.terminated)
+            with pytest.raises(RuntimeError, match="AUTOCOMMIT"):
+                interrupt_open_runs(conn)
+
+        # Also catch raw driver autocommit even without SQLAlchemy execution_options.
+        with eng.connect() as conn:
+            dbapi = cast("Any", conn.connection.dbapi_connection)
+            dbapi.set_autocommit(True)
+            try:
+                with pytest.raises(RuntimeError, match="AUTOCOMMIT"):
+                    append_events(conn, existing.run_id, [ev], status="running")
+            finally:
+                dbapi.set_autocommit(False)
+
+        with eng.connect() as conn:
+            assert get_run(conn, seeder.project_id, fresh.run_id) is None
+            run = get_run(conn, seeder.project_id, existing.run_id)
+            assert run is not None
+            assert run.status == "pending"
+            assert list_events(conn, seeder.project_id, existing.run_id) == ()
+
+
+@pytest.mark.parametrize(
+    "closer", ["append_events", "close_run", "interrupt_open_runs"]
+)
+def test_closing_from_older_transaction_never_sets_ended_at_before_started_at(
+    migrated_db: DbEnv, closer: str
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    run_id = identity.run_id
+    step_ev = RunEventRecord(
+        seq=1,
+        event_type=RunEventType.step_started,
+        node_key="step-1",
+        payload=StepStartedPayload(),
+    )
+    done_ev = RunEventRecord(
+        seq=2,
+        event_type=RunEventType.run_succeeded,
+        payload=RUN_EVENT_PAYLOADS[RunEventType.run_succeeded](),
+    )
+
+    with (
+        _worker_engine(migrated_db) as eng,
+        eng.connect() as older,
+        eng.connect() as newer,
+    ):
+        # Start older transaction BEFORE the run even exists.
+        with older.begin():
+            older_now = older.execute(text("SELECT now()")).scalar_one()
+            with newer.begin():
+                ensure_run(newer, identity)
+                append_events(newer, run_id, [step_ev], status="running")
+            with newer.begin():
+                before = get_run(newer, seeder.project_id, run_id)
+            assert before is not None
+            assert before.started_at > older_now
+            assert before.updated_at > older_now
+
+            if closer == "append_events":
+                res = append_events(older, run_id, [done_ev], status="succeeded")
+                assert res == Written(inserted=1, last_seq=2)
+            elif closer == "close_run":
+                assert close_run(older, run_id, code=RunErrorCode.terminated) is True
+            else:
+                assert interrupt_open_runs(older) >= 1
+
+        with newer.begin():
+            after = get_run(newer, seeder.project_id, run_id)
+    assert after is not None
+    assert after.ended_at is not None
+    assert after.ended_at >= after.started_at
+    assert after.updated_at >= before.updated_at
+    assert after.ended_at >= before.updated_at
+
+
+@pytest.mark.parametrize("bad_seq", [0, -5])
+@pytest.mark.parametrize("closer", ["close_run", "interrupt_open_runs"])
+def test_close_run_and_interrupt_open_runs_floor_non_positive_seq_to_one(
+    migrated_db: DbEnv, bad_seq: int, closer: str
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    run_id = identity.run_id
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, identity)
+        with connect(migrated_db.owner) as owner:
+            owner.execute(
+                "INSERT INTO run_events (id, owner_id, project_id, run_id, seq,"
+                " event_type, payload) VALUES (%s, %s, %s, %s, %s, %s, '{}'::jsonb)",
+                (
+                    make_id(prefix_for("run_events")),
+                    seeder.owner_id,
+                    seeder.project_id,
+                    run_id,
+                    bad_seq,
+                    RunEventType.step_started.value,
+                ),
+            )
+        with eng.begin() as conn:
+            if closer == "close_run":
+                assert close_run(conn, run_id, code=RunErrorCode.terminated) is True
+            else:
+                assert interrupt_open_runs(conn) == 1
+        with eng.connect() as conn:
+            events = list_events(conn, seeder.project_id, run_id)
+            assert len(events) == 1
+            assert events[0].seq == 1
+            assert events[0].event_type == RunEventType.run_failed.value
+
+
+@pytest.mark.parametrize("late_seq", [1, 3])
+def test_append_events_from_an_older_transaction_keeps_updated_at(
+    migrated_db: DbEnv, late_seq: int
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+
+    def _append(conn: Any, seq: int) -> Written | Closed:
+        return append_events(
+            conn,
+            identity.run_id,
+            [
+                RunEventRecord(
+                    seq=seq,
+                    event_type=RunEventType.step_started,
+                    node_key=f"step-{seq}",
+                    payload=StepStartedPayload(),
+                )
+            ],
+        )
+
+    with (
+        _worker_engine(migrated_db) as eng,
+        eng.connect() as older,
+        eng.connect() as newer,
+    ):
+        with newer.begin():
+            ensure_run(newer, identity)
+            _append(newer, 1)
+        with older.begin():
+            older_now = older.execute(text("SELECT now()")).scalar_one()
+            with newer.begin():
+                _append(newer, 2)
+            with newer.begin():
+                stored = get_run(newer, seeder.project_id, identity.run_id)
+            assert stored is not None
+            assert stored.updated_at > older_now
+            # Seq 1 is a replay; seq 3 is new, but its transaction began earlier.
+            assert _append(older, late_seq) == Written(
+                inserted=int(late_seq == 3), last_seq=late_seq
+            )
+        with newer.begin():
+            after = get_run(newer, seeder.project_id, identity.run_id)
+    assert after is not None
+    assert after.updated_at == stored.updated_at
 
 
 def test_close_run_racing_append_events_leaves_one_final_event(
@@ -1743,6 +2803,71 @@ def test_interrupt_open_runs_closes_only_open_runs(migrated_db: DbEnv) -> None:
             done_run = get_run(conn, seeder.project_id, r_done.run_id)
             assert done_run is not None
             assert done_run.status == "succeeded"
+
+
+def test_interrupt_open_runs_bounds_the_parameters_of_every_statement(
+    migrated_db: DbEnv,
+) -> None:
+    seeder = _Seeder(migrated_db)
+    total = 4_001  # two full chunks and one run more
+    run_ids = [make_id("run") for _ in range(total)]
+    with connect(migrated_db.owner) as owner:
+        owner.execute(
+            "INSERT INTO runs (id, owner_id, project_id, temporal_workflow_id,"
+            " temporal_run_id) SELECT id, %s, %s, id, id FROM unnest(%s::text[]) AS id",
+            (seeder.owner_id, seeder.project_id, run_ids),
+        )
+    # One run in the first chunk and the one in the last chunk already have an event.
+    with_event = {min(run_ids), max(run_ids)}
+    counts: list[tuple[bool, int]] = []
+
+    def _count(
+        _conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: object
+    ) -> None:
+        counts.append((statement.startswith("INSERT"), len(parameters)))
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            for run_id in with_event:
+                append_events(
+                    conn,
+                    run_id,
+                    [
+                        RunEventRecord(
+                            seq=1,
+                            event_type=RunEventType.step_started,
+                            node_key="s1",
+                            payload=StepStartedPayload(),
+                        )
+                    ],
+                )
+        event.listen(eng, "before_cursor_execute", _count)
+        try:
+            with eng.begin() as conn:
+                assert interrupt_open_runs(conn) == total
+        finally:
+            event.remove(eng, "before_cursor_execute", _count)
+
+        # At most 2,000 runs per statement: 9 columns for each event of an insert,
+        # and one id each (plus the few values set) for the other statements.
+        assert counts
+        for is_insert, count in counts:
+            assert count <= (2_000 * 9 if is_insert else 2_010)
+
+        with eng.connect() as conn:
+            assert conn.execute(
+                text("SELECT DISTINCT status, ended_at IS NOT NULL FROM runs")
+            ).all() == [("failed", True)]
+            finals: dict[str, int] = {
+                row.run_id: row.seq
+                for row in conn.execute(
+                    text(
+                        "SELECT run_id, seq FROM run_events"
+                        " WHERE event_type = 'run.failed'"
+                    )
+                )
+            }
+        assert finals == {rid: 2 if rid in with_event else 1 for rid in run_ids}
 
 
 # --- get_run, list_runs, list_events ---------------------------------------------------
