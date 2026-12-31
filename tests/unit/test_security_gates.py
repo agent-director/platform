@@ -171,22 +171,21 @@ def _stage_file(repo: Path, rel_path: str, content: str | bytes) -> None:
     )
 
 
+_TEMP_GIT_COMMIT_CONFIG = (
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.com",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+)
+
+
 def _commit_temp_git_repo(repo: Path, message: str) -> None:
     subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "commit",
-            "-m",
-            message,
-        ],
+        ["git", *_TEMP_GIT_COMMIT_CONFIG, "commit", "-m", message],
         cwd=repo,
         env=_isolated_git_env(repo),
         check=True,
@@ -640,14 +639,7 @@ def test_makefile_scan_secrets_catches_added_then_removed_secret_in_pr_merge_com
     subprocess.run(
         [
             "git",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
+            *_TEMP_GIT_COMMIT_CONFIG,
             "merge",
             "-q",
             "--no-ff",

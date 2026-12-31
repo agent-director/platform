@@ -923,7 +923,7 @@ def test_the_ci_step_passes_event_data_through_the_environment() -> None:
 
 
 class CiStep:
-    """Runs the step's own script in a clone as shallow as the one of the CI job."""
+    """Runs the step's own script in a shallow or full-history clone."""
 
     def __init__(self, tmp_path: Path, origin: Path) -> None:
         self.origin = origin
@@ -948,14 +948,19 @@ class CiStep:
         base: str = "",
         title: str | None = None,
         body: str | None = None,
+        shallow: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         shutil.rmtree(self.clone, ignore_errors=True)
         url = f"file://{self.origin}"
-        git(
-            self.origin,
-            *("clone", "-q", "--depth=2", "--no-tags", url, str(self.clone)),
-        )
-        assert git(self.clone, "tag") == ""
+        if shallow:
+            git(
+                self.origin,
+                *("clone", "-q", "--depth=2", "--no-tags", url, str(self.clone)),
+            )
+            assert git(self.clone, "tag") == ""
+        else:
+            git(self.origin, *("clone", "-q", url, str(self.clone)))
+            assert git(self.clone, "rev-parse", "--is-shallow-repository") == "false"
         if title is None:
             self.tool("gh", 'echo "gh: api unavailable" >&2\nexit 1\n')
         else:
@@ -1091,3 +1096,19 @@ def test_the_ci_step_checks_every_commit_of_the_merge_queue(
     commit(ci.origin, "fix: ordinary (#6)")
     done = ci.run("merge_group", base=base)
     assert done.returncode == 1 and "lacks an entry (#5)" in done.stderr
+
+
+def test_the_ci_step_runs_on_a_full_history_checkout(ci: CiStep) -> None:
+    """When checkout uses fetch-depth: 0, the step skips --unshallow and still sees tags."""
+    git(ci.origin, "tag", "v0.0.1")
+    base = head(ci.origin)
+    add_entry(ci.origin, "2027-01-01-x")
+    commit_all(ci.origin, "feat!: adds x")
+    done = ci.run("merge_group", base=base, shallow=False)
+    assert done.returncode == 0, done.stderr
+
+    # A pull request deleting an entry from a tagged release still fails on a full clone.
+    shutil.rmtree(ci.origin / "upgrades/2027-01-01-x")
+    merge_commit(ci.origin, "wip")
+    done = ci.run("pull_request", title="chore: tidies", shallow=False)
+    assert done.returncode == 1 and "was deleted" in done.stderr
