@@ -150,11 +150,30 @@ def git(root: Path, *args: str) -> str:
     return git_bytes(root, *args).decode("utf-8")
 
 
-def require_full_history(root: Path) -> None:
-    """A shallow clone lacks release tags and commits, which would read as no release."""
+def require_full_history(root: Path, *, require_tags: bool = False) -> None:
+    """A shallow or tagless clone lacks release tags and commits, which would read as no release."""
     if git(root, "rev-parse", "--is-shallow-repository").strip() == "true":
         raise ReleaseError(
             "this is a shallow clone; fetch the full history and the v* tags first"
+        )
+    if not require_tags:
+        return
+    tag_opt = subprocess.run(
+        ["git", "config", "--get", "remote.origin.tagOpt"],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    if tag_opt.returncode not in (0, 1):
+        detail = tag_opt.stderr.decode("utf-8", "replace").strip()
+        raise ReleaseError(f"git config failed: {detail}")
+    if (
+        tag_opt.returncode == 0
+        and tag_opt.stdout.decode("utf-8", "replace").strip() == "--no-tags"
+    ):
+        raise ReleaseError(
+            "this clone disables tag fetching (remote.origin.tagOpt=--no-tags); "
+            "fetch the full history and the v* tags first"
         )
 
 
@@ -1572,29 +1591,41 @@ class UpgradeBase:
     skipped: list[dict[str, Any]]
 
 
-def _inspect_image(
-    runner: Runner, name: str, tag: str, sha: str
-) -> tuple[ImageState, str | None, dict[str, str] | None]:
-    """Read ``name:<tag>`` from the registry and check its revision label against ``sha``.
+def _lookup_digest(
+    runner: Runner, name: str, tag: str, *, allow_denied: bool = False
+) -> tuple[Literal["found", "not found", "denied"], str | None]:
+    """Read ``name:<tag>`` from the registry, classifying missing (and optionally denied) states.
 
-    Only the registry's own "not found" and "denied" codes are states. Any other failure,
-    such as a timeout, a rate limit or a server error, raises, because it says nothing
-    about the image. A private package and one that does not exist yet are both denied.
-    crane retries a failed HEAD as a GET and reports both; its last ``Error:`` line is
-    the answer that counts.
+    Only the registry's own "not found" codes (``MANIFEST_UNKNOWN``, ``NAME_UNKNOWN``)
+    are states by default; ``DENIED`` and ``UNAUTHORIZED`` are treated as ``"denied"``
+    only when ``allow_denied`` is set (for unauthenticated callers such as
+    ``upgrade-base``). Any other failure, such as a timeout, a rate limit, a server
+    error, or a refused login on an authenticated scan, raises, because it says nothing
+    about whether the image exists. crane retries a failed HEAD as a GET and reports
+    both; its last ``Error:`` line is the answer that counts.
     """
     result = runner(["crane", "digest", f"{REGISTRY}/{name}:{tag}"])
     if result.returncode != 0:
         errors = CRANE_ERROR.findall(result.stderr)
         answer = errors[-1] if errors else ""
         if CRANE_NOT_FOUND.search(answer):
-            return "not found", None, None
-        if CRANE_DENIED.search(answer):
-            return "denied", None, None
+            return "not found", None
+        if allow_denied and CRANE_DENIED.search(answer):
+            return "denied", None
         raise ReleaseError(f"{name}:{tag}: {one_line(result.stderr.strip())}")
     digest = result.stdout.removesuffix("\n")
     if DIGEST.fullmatch(digest) is None:
         raise ReleaseError(f"{name}:{tag}: malformed digest {one_line(digest[:100])}")
+    return "found", digest
+
+
+def _inspect_image(
+    runner: Runner, name: str, tag: str, sha: str
+) -> tuple[ImageState, str | None, dict[str, str] | None]:
+    """Read ``name:<tag>`` from the registry and check its revision label against ``sha``."""
+    state, digest = _lookup_digest(runner, name, tag, allow_denied=True)
+    if state != "found" or digest is None:
+        return state, None, None
     labels = image_labels(runner, name, digest)
     if labels.get(REVISION_LABEL) != sha:
         return "wrong revision", None, None
@@ -2538,25 +2569,87 @@ def commit_of(root: Path, ref: str) -> str:
     return sha
 
 
-def main_scan_targets(root: Path, runner: Runner) -> list[ScanTarget]:
-    """The images of main's head at the digests of their ``:<sha>`` tags.
+def _describe_missing_scan_images(images: Mapping[str, str]) -> str:
+    return ", ".join(f"{name}: {state}" for name, state in images.items())
 
-    The images are those the commit defines, so one the registry does not have yet is
-    skipped; any other registry error fails the command.
-    """
-    sha = commit_of(root, MAIN_REF)
+
+def _resolve_main_scan_images(
+    source: GitCommit, sha: str, runner: Runner
+) -> tuple[list[ScanTarget], dict[str, str]]:
+    """Resolve every image defined at ``sha``, failing at once on wrong revision labels."""
     targets: list[ScanTarget] = []
-    for definition in images_at(GitCommit(root, sha)):
+    unusable: dict[str, str] = {}
+    for definition in images_at(source):
         name = definition["name"]
-        digest = crane_digest(runner, f"{REGISTRY}/{name}:{sha}")
-        if digest is None:
-            print(
-                f"release: warning: {name} has no :{sha} image; skipped",
-                file=sys.stderr,
-            )
+        state, digest = _lookup_digest(runner, name, sha)
+        if state != "found" or digest is None:
+            unusable[name] = state
         else:
+            labels = image_labels(runner, name, digest)
+            if labels.get(REVISION_LABEL) != sha:
+                raise ReleaseError(
+                    f"{name}:{sha}: revision label is "
+                    f"{one_line(repr(labels.get(REVISION_LABEL)))}, expected {sha}"
+                )
             targets.append(ScanTarget(name, digest, "main"))
-    return targets
+    return targets, unusable
+
+
+def _emit_main_scan_fallback(
+    head_sha: str,
+    sha: str,
+    skipped: Sequence[tuple[str, dict[str, str]]],
+    *,
+    annotate: bool,
+) -> None:
+    for skipped_sha, images in skipped:
+        print(
+            f"release: skipped {skipped_sha}: {_describe_missing_scan_images(images)}",
+            file=sys.stderr,
+        )
+    if skipped:
+        steps = len(skipped)
+        noun = "commit" if steps == 1 else "commits"
+        notice = (
+            f"main head {head_sha} had incomplete images; "
+            f"scanning {sha} ({steps} {noun} behind)"
+        )
+        prefix = "::warning::" if annotate else "release: "
+        print(f"{prefix}{notice}", file=sys.stderr)
+
+
+def main_scan_targets(
+    root: Path, runner: Runner, *, annotate: bool = False
+) -> list[ScanTarget]:
+    """The images of the newest first-parent commit of main with every image published.
+
+    Starts at main's head and steps back at most ``MAX_BASE_STEPS`` commits when a build
+    is still running or a newly added image has not been published yet. Every found image
+    must carry a revision label matching that commit. Any other registry error (including
+    ``DENIED`` and ``UNAUTHORIZED``) or a mismatched revision label fails at once, and if
+    no commit in that window has a complete set of images, the command fails rather than
+    silently scanning a partial or empty set.
+    """
+    require_full_history(root, require_tags=True)
+    head_sha = commit_of(root, MAIN_REF)
+    skipped: list[tuple[str, dict[str, str]]] = []
+    for steps, sha in enumerate(first_parent(root, head_sha)[: MAX_BASE_STEPS + 1]):
+        source = GitCommit(root, sha)
+        if steps > 0 and not source.glob("images/*/Dockerfile"):
+            break
+        targets, unusable = _resolve_main_scan_images(source, sha, runner)
+        if not unusable:
+            _emit_main_scan_fallback(head_sha, sha, skipped, annotate=annotate)
+            return targets
+        skipped.append((sha, unusable))
+    raise ReleaseError(
+        f"no commit of main has a complete set of images, from {head_sha} back to "
+        f"{skipped[-1][0]}: "
+        + "; ".join(
+            f"{sha[:12]}: {_describe_missing_scan_images(images)}"
+            for sha, images in skipped
+        )
+    )
 
 
 def release_scan_targets(
@@ -2567,6 +2660,7 @@ def release_scan_targets(
     The images are those of the tag's commit, and each digest passes the checks promote
     makes, so a tag that was moved cannot send an unrelated image to the scan.
     """
+    require_full_history(root, require_tags=True)
     tags = version_tags(root)
     if not tags:
         return None
@@ -3170,7 +3264,10 @@ def command_build_status(args: argparse.Namespace, root: Path, runner: Runner) -
 def command_scan_targets(args: argparse.Namespace, root: Path, runner: Runner) -> int:
     release = release_scan_targets(root, runner)
     version, release_targets = release if release else ("", [])
-    targets = [*main_scan_targets(root, runner), *release_targets]
+    targets = [
+        *main_scan_targets(root, runner, annotate=bool(args.github_output)),
+        *release_targets,
+    ]
     matrix = json.dumps(
         {
             "target": [
