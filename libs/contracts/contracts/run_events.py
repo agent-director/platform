@@ -49,7 +49,13 @@ from contracts.pauses import (
     PauseId,
     PauseKind,
 )
-from contracts.run_types import MAX_COUNT, Count, DefinitionVersion, ObjectRef
+from contracts.run_types import (
+    _OBJECT_MAC,
+    MAX_COUNT,
+    Count,
+    DefinitionVersion,
+    ObjectRef,
+)
 from contracts.text import INVISIBLE as _INVISIBLE
 from contracts.uids import CUID2_BODY_PATTERN, FIRST_PARTY_PREFIXES
 
@@ -674,7 +680,7 @@ _RunObjectRef = Annotated[
                 },
                 "mac": {
                     "type": "string",
-                    "pattern": "^[A-Za-z0-9._-]{1,64}:[0-9a-f]{64}$",
+                    "pattern": f"^{_OBJECT_MAC.pattern}$",
                 },
                 "size": {"type": "integer", "minimum": 0, "maximum": MAX_COUNT},
             },

@@ -2554,6 +2554,25 @@ def test_the_schema_states_the_limits_that_validators_enforce() -> None:
     assert (error["definitions"]["maxItems"], error["nodes"]["maxItems"]) == (20, 20)
     refused = RunRefusedPayload.model_json_schema()["properties"]
     assert refused["fields"]["uniqueItems"] is True
+    for model_cls, field in (
+        (run_events.RunPausedPayload, "prompt_ref"),
+        (run_events.RunResumedPayload, "answer_ref"),
+    ):
+        variants = model_cls.model_json_schema()["properties"][field]["anyOf"]
+        obj = next(v for v in variants if v.get("type") == "object")
+        assert obj["additionalProperties"] is False
+        assert obj["required"] == ["key", "mac", "size"]
+        assert (
+            obj["properties"]["key"]["pattern"] == run_events._RUN_OBJECT_KEY_RE.pattern
+        )
+        assert (
+            obj["properties"]["key"]["maxLength"] == run_events.RUN_OBJECT_KEY_MAX_LEN
+        )
+        assert (
+            obj["properties"]["mac"]["pattern"] == f"^{run_events._OBJECT_MAC.pattern}$"
+        )
+        assert obj["properties"]["size"]["minimum"] == 0
+        assert obj["properties"]["size"]["maximum"] == run_events.MAX_COUNT
 
 
 def test_an_error_keeps_the_first_twenty_definitions_and_nodes() -> None:

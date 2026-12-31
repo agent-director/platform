@@ -3453,3 +3453,29 @@ def test_run_store_input_guards_partial_batch_atomicity_and_cursor_tiebreaker(
             session.rollback()
     finally:
         app.dispose()
+
+
+@pytest.mark.parametrize(
+    "event_type", [RunEventType.run_paused, RunEventType.run_resumed]
+)
+def test_append_events_rejects_cross_run_object_ref_on_pause_events(
+    migrated_db: DbEnv, event_type: RunEventType
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    other_run_id = make_id("run")
+    record = RunEventRecord(
+        seq=1,
+        event_type=event_type,
+        node_key="step-a",
+        payload=RUN_EVENT_PAYLOADS[event_type].model_validate(
+            _event_example(event_type, other_run_id)
+        ),
+    )
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, identity)
+        with eng.begin() as conn, pytest.raises(RowValidationError) as info:
+            append_events(conn, identity.run_id, [record])
+        assert other_run_id not in str(info.value)

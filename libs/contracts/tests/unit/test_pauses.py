@@ -49,6 +49,7 @@ from contracts.run_events import (
     validate_event_payload,
 )
 from contracts.run_types import ObjectRef
+from contracts.text import INVISIBLE
 
 _BODY = "a" + "1" * 23
 _REQUEST_ID = "permreq-" + _BODY
@@ -221,8 +222,15 @@ def test_a_model_is_guarded_strict_frozen_and_hides_its_input(
     }
     assert expected.items() <= model.model_config.items()
     value = model.model_validate(example)
-    with pytest.raises(ValidationError, match="frozen"):
-        setattr(value, "kind", "question")  # noqa: B010
+    with pytest.raises(ValidationError, match="frozen") as frozen_info:
+        setattr(value, "kind", "zz-marker")  # noqa: B010
+    assert "zz-marker" not in str(frozen_info.value)
+    assert "zz-marker" not in json.dumps(frozen_info.value.errors(), default=str)
+    with pytest.raises(ValidationError, match="frozen") as unknown_attr_info:
+        setattr(value, "zz_unknown_attr_7391", "zz-marker")  # noqa: B010
+    assert "zz-marker" not in str(unknown_attr_info.value)
+    assert "7391" not in str(unknown_attr_info.value)
+    assert "7391" not in json.dumps(unknown_attr_info.value.errors(), default=str)
     with pytest.raises(ValidationError, match="Extra inputs are not permitted") as info:
         adapter.validate_python(example | {"note": "zz-marker"})
     assert "zz-marker" not in str(info.value)
@@ -313,6 +321,17 @@ def test_an_answer_outside_its_closed_values_is_refused(
         _ANSWERS.validate_python({"kind": kind.value} | fields | change)
 
 
+def test_an_operator_pause_prompt_omits_summary_by_default() -> None:
+    prompt = OperatorPausePrompt()
+    assert prompt.summary is None
+    assert OperatorPausePrompt(summary=None) == prompt
+    assert _PROMPTS.validate_python({"kind": "operator_pause"}) == prompt
+    dumped = prompt.model_dump(mode="json")
+    assert dumped == {"kind": "operator_pause", "summary": None}
+    assert _PROMPTS.validate_python(dumped) == prompt
+    assert _PROMPTS.validate_json(json.dumps(dumped)) == prompt
+
+
 def test_an_artifact_answer_takes_an_object_ref_or_none() -> None:
     ref = ObjectRef(key="runs/a", mac="k:" + _SHA, size=1)
     assert ArtifactApprovalAnswer(verdict="approved").annotations_ref is None
@@ -354,16 +373,37 @@ def test_text_has_limits_and_must_say_something(field: str) -> None:
     build = _TEXT_FIELDS[field]
     build("x" * MAX_PAUSE_TEXT_LENGTH)
     build("Größe: 日本 😀?")
-    for bad in ("", " ", "x" * (MAX_PAUSE_TEXT_LENGTH + 1)):
+    for bad in (
+        "",
+        " ",
+        "x" * (MAX_PAUSE_TEXT_LENGTH + 1),
+        "x" * (MAX_PAUSE_TEXT_LENGTH * 4 + 1),
+    ):
         with pytest.raises(ValidationError):
             build(bad)
 
 
 def test_every_character_that_run_events_drops_is_refused() -> None:
-    drops = run_events._INVISIBLE
-    characters = [chr(i) for i in range(0x110000) if drops.fullmatch(chr(i))]
-    assert len(characters) > 2000
-    for character in characters:
+    assert run_events._INVISIBLE is INVISIBLE
+    # Boundary code points of every range in contracts.text.INVISIBLE.
+    boundaries = (
+        "\xad",
+        "\u061c",
+        "\u180e",
+        "\u200b",
+        "\u200f",
+        "\u202a",
+        "\u202e",
+        "\u2060",
+        "\u206f",
+        "\ufeff",
+        "\ud800",
+        "\udfff",
+        "\U000e0000",
+        "\U000e007f",
+    )
+    for character in boundaries:
+        assert INVISIBLE.fullmatch(character) is not None
         with pytest.raises(ValidationError):
             QuestionAnswer(value=f"a{character}b")
 
@@ -407,7 +447,23 @@ def test_choices_are_a_list_or_a_tuple(choices: object) -> None:
         assert prompt.choices == ("b", "a")
 
 
-@pytest.mark.parametrize("value", [True, False, 0, 2**53 - 1, -1.5, "a", "true"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        True,
+        False,
+        0,
+        2**53 - 1,
+        -(2**53 - 1),
+        -0.0,
+        0.0,
+        1.0,
+        -1.5,
+        float(2**53 - 1),
+        "a",
+        "true",
+    ],
+)
 def test_a_question_answer_keeps_the_type_of_its_value(value: object) -> None:
     answer = QuestionAnswer.model_validate({"value": value})
     assert type(answer.value) is type(value)
@@ -423,8 +479,12 @@ def test_a_question_answer_keeps_the_type_of_its_value(value: object) -> None:
         b"a",
         2**53,
         -(2**53),
+        float(2**53),
+        -float(2**53),
+        1e20,
         float("nan"),
         float("inf"),
+        float("-inf"),
         Decimal("1.00000000000000000000001"),
         Decimal(1),
         Fraction(1, 3),
@@ -464,6 +524,15 @@ def test_an_answer_must_match_the_type_that_its_question_declares(
             validate_pause_answer(
                 prompt, QuestionAnswer.model_validate({"value": value})
             )
+
+
+def test_a_choice_answer_matches_after_nfc_normalization() -> None:
+    nfc_prompt = QuestionPrompt(question="q", answer_type="choice", choices=("\u00e9",))
+    nfd_prompt = QuestionPrompt(
+        question="q", answer_type="choice", choices=("e\u0301",)
+    )
+    validate_pause_answer(nfc_prompt, QuestionAnswer(value="e\u0301"))
+    validate_pause_answer(nfd_prompt, QuestionAnswer(value="\u00e9"))
 
 
 # An answer against its prompt
@@ -565,13 +634,53 @@ def test_different_answers_have_different_hashes() -> None:
     assert len({hash_pause_answer(answer) for answer in answers}) == len(answers)
 
 
-def test_an_answer_that_skipped_validation_is_not_hashed() -> None:
-    forged = PlanApprovalAnswer(verdict="approved").model_copy(
-        update={"verdict": "zz-marker"}
+def test_numeric_equivalents_have_the_same_hash() -> None:
+    assert hash_pause_answer(QuestionAnswer(value=1)) == hash_pause_answer(
+        QuestionAnswer(value=1.0)
     )
-    with pytest.raises(ValidationError) as info:
-        hash_pause_answer(forged)
-    assert "zz-marker" not in str(info.value)
+    zero_hashes = {hash_pause_answer(QuestionAnswer(value=v)) for v in (0, 0.0, -0.0)}
+    assert len(zero_hashes) == 1
+
+
+def test_an_answer_that_skipped_validation_is_not_hashed() -> None:
+    mutated_ref = ObjectRef(key=f"runs/run-{_BODY}/x", mac="k:" + _SHA, size=1)
+    object.__setattr__(mutated_ref, "key", "../zz-marker")
+    bad_verdict: Any = "zz-marker"
+    forged_answers: list[Any] = [
+        PlanApprovalAnswer(verdict="approved").model_copy(
+            update={"verdict": bad_verdict}
+        ),
+        PlanApprovalAnswer.model_construct(
+            kind=PauseKind.plan_approval, verdict=bad_verdict
+        ),
+        QuestionAnswer.model_construct(kind=PauseKind.question, value=float("nan")),
+        ArtifactApprovalAnswer.model_construct(
+            kind=PauseKind.artifact_approval,
+            verdict="approved",
+            annotations_ref=mutated_ref,
+        ),
+    ]
+    for forged in forged_answers:
+        with pytest.raises(ValidationError) as info:
+            hash_pause_answer(forged)
+        assert "zz-marker" not in str(info.value)
+
+
+def test_validate_pause_answer_rejects_unvalidated_models() -> None:
+    valid_prompt = QuestionPrompt(question="q", answer_type="number")
+    forged_answer = QuestionAnswer.model_construct(
+        kind=PauseKind.question, value=float("nan")
+    )
+    with pytest.raises(ValidationError):
+        validate_pause_answer(valid_prompt, forged_answer)
+    forged_prompt = QuestionPrompt.model_construct(
+        kind=PauseKind.question,
+        question="bad\u202etext",
+        answer_type="text",
+        choices=(),
+    )
+    with pytest.raises(ValidationError):
+        validate_pause_answer(forged_prompt, QuestionAnswer(value="ok"))
 
 
 # Run events
@@ -696,11 +805,6 @@ def test_the_public_names_are_exported() -> None:
         "PauseKind",
         "PausePrompt",
         "PauseStatus",
-        "RunKilledPayload",
-        "RunPauseCancelledPayload",
-        "RunPauseExpiredPayload",
-        "RunPausedPayload",
-        "RunResumedPayload",
         "hash_pause_answer",
         "pause_answer_verdict",
         "validate_pause_answer",
@@ -709,3 +813,11 @@ def test_the_public_names_are_exported() -> None:
     names |= {model.__name__ for model, _ in _ANSWER_EXAMPLES.values()}
     assert names <= set(contracts.__all__)
     assert all(hasattr(contracts, name) for name in names)
+    for event_payload in (
+        "RunKilledPayload",
+        "RunPauseCancelledPayload",
+        "RunPauseExpiredPayload",
+        "RunPausedPayload",
+        "RunResumedPayload",
+    ):
+        assert event_payload not in contracts.__all__

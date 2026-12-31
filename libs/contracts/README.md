@@ -306,7 +306,7 @@ JSON Schema is a partial pre-check: the exported schemas do not express cross-fi
 
 ## Run events
 
-A run records an event when it or one of its steps starts, ends or is skipped, when it pauses or a pause ends, and after each turn of an agent. The database write path (`agent_director_db.run_store` and ORM writes) and the records import validate every event row against these models. The names below, `RunEventRecord`, and `scrub_message`, which removes known forms of credentials from text, are imported from `contracts.run_events` and `contracts.run_types`, not from `contracts`. Only the payload models of the pause events and of `run.killed` are also exported there.
+A run records an event when it or one of its steps starts, ends or is skipped, when it pauses or a pause ends, and after each turn of an agent. The database write path (`agent_director_db.run_store` and ORM writes) and the records import validate every event row against these models. The names below, `RunEventRecord`, and `scrub_message`, which removes known forms of credentials from text, are imported from `contracts.run_events` and `contracts.run_types`, not from `contracts`.
 
 The event type is stored beside the payload and is not part of it. `RUN_EVENT_PAYLOADS` maps each `RunEventType` to its payload model. To write an event, store `payload.model_dump(mode="json", exclude_none=True)`. To read one, validate the stored payload with the model of its type.
 
@@ -402,7 +402,7 @@ Build a payload with its constructor or `model_validate`. `model_construct` and 
 `PauseStatus` is `open`, `answered`, `cancelled`, `expired` or `interrupted`.
 
 - **Validation:** `PausePrompt` and `PauseAnswer` are unions told apart by `kind`. Validate them with `PAUSE_PROMPT_ADAPTER` and `PAUSE_ANSWER_ADAPTER`. A `TypeAdapter` of your own, or a plain model that holds a union, shows the rejected input in the text of its errors. `errors()` and `json()` always hold it, so do not log or send them. The error for an unknown field does not name it.
-- **Strictness:** the models are frozen, refuse unknown fields and convert nothing: `"true"` and `1` are no booleans, and a `Decimal` is no number. `choices` is a list or a tuple. An integer lies between `-(2^53 - 1)` and `2^53 - 1`, and a number is finite.
+- **Strictness:** the models are frozen, refuse unknown fields and convert nothing: `"true"` and `1` are no booleans, and a `Decimal` is no number. `choices` is a list or a tuple. An integer—and any whole-number float—lies between `-(2^53 - 1)` and `2^53 - 1`, and a number is finite.
 - **Text** has 1 to 1,024 characters (`MAX_PAUSE_TEXT_LENGTH`) and is stored in Unicode form NFC. Line breaks, control, zero-width and bidirectional characters, and blanks at the start or end are refused. A question has at most 32 choices (`MAX_PAUSE_CHOICES`), all different.
 - **An answer against its prompt:** a `QuestionAnswer` alone does not know the declared type. `validate_pause_answer(prompt, answer)` checks the kind, the type or choice, and that a permission decision names the request and envelope that were shown.
 - **Verdicts:** `pause_answer_verdict(answer)` returns a `PauseAnswerVerdict`, the only part of an answer that an event may hold. For a question it is `answered`. `PAUSE_KIND_VERDICTS` lists the verdicts of each kind.

@@ -75,8 +75,8 @@ class PauseKind(StrEnum):
 class PauseStatus(StrEnum):
     """Where a pause stands. Every status but ``open`` is final.
 
-    ``cancelled`` means that the run was cancelled while it waited, and
-    ``interrupted`` that it was killed or was open when a backup was restored.
+    ``cancelled`` means that the run was cancelled or killed while it waited, and
+    ``interrupted`` that it was open when a backup was restored.
     """
 
     open = "open"
@@ -135,6 +135,8 @@ PAUSE_KIND_VERDICTS: Final[Mapping[PauseKind, frozenset[PauseAnswerVerdict]]] = 
 
 
 def _check_text(value: str) -> str:
+    if len(value) > MAX_PAUSE_TEXT_LENGTH * 4:
+        raise ValueError(f"must be between 1 and {MAX_PAUSE_TEXT_LENGTH} characters")
     if INVISIBLE.search(value) is not None:
         raise ValueError("must not contain control or invisible characters")
     return _validate_visible_text(value, max_length=MAX_PAUSE_TEXT_LENGTH)
@@ -204,9 +206,11 @@ class _PauseModel(GuardedModel):
     ) -> None:
         # Pydantic's frozen-field ValidationError includes `input_value` even with
         # `hide_input_in_errors=True`, so raise with `hide_input=True` explicitly.
+        # Omit unknown attribute names from `loc` so private names are never echoed.
+        loc = (name,) if name in type(self).model_fields else ()
         raise ValidationError.from_exception_data(
             type(self).__name__,
-            [{"type": "frozen_instance", "loc": (name,), "input": None}],
+            [{"type": "frozen_instance", "loc": loc, "input": None}],
             hide_input=True,
         )
 
@@ -390,23 +394,49 @@ def _matches_question(prompt: QuestionPrompt, value: bool | float | str) -> bool
     return isinstance(value, int if prompt.answer_type == "integer" else (int, float))
 
 
+def _dump_for_revalidation(value: object) -> object:
+    if isinstance(value, _PauseModel):
+        raw: dict[str, object] = value.model_dump(mode="python", warnings=False)
+        extras = (
+            (value.__dict__, value.model_extra)
+            if value.model_extra
+            else (value.__dict__,)
+        )
+        for source in extras:
+            for key, item in source.items():
+                if key not in raw:
+                    raw[key] = item
+        return raw
+    return value
+
+
 def validate_pause_answer(prompt: PausePrompt, answer: PauseAnswer) -> None:
     """Raise ``ValueError`` unless ``answer`` is an answer to ``prompt``.
 
-    The kinds must match, a question's answer must have the declared type or be one of
-    the choices, and a permission decision must name the request and the envelope that
-    the prompt showed. No message repeats a value.
+    Both ``prompt`` and ``answer`` are revalidated from their fields so instances
+    that skipped validation cannot pass. The kinds must match, a question's answer
+    must have the declared type or be one of the choices, and a permission decision
+    must name the request and the envelope that the prompt showed. No message
+    repeats a value.
     """
-    if prompt.kind != answer.kind:
+    checked_prompt = PAUSE_PROMPT_ADAPTER.validate_python(
+        _dump_for_revalidation(prompt)
+    )
+    checked_answer = PAUSE_ANSWER_ADAPTER.validate_python(
+        _dump_for_revalidation(answer)
+    )
+    if checked_prompt.kind != checked_answer.kind:
         raise ValueError("the answer is for a pause of another kind")
-    if isinstance(prompt, QuestionPrompt) and isinstance(answer, QuestionAnswer):
-        if not _matches_question(prompt, answer.value):
+    if isinstance(checked_prompt, QuestionPrompt) and isinstance(
+        checked_answer, QuestionAnswer
+    ):
+        if not _matches_question(checked_prompt, checked_answer.value):
             raise ValueError("the answer does not match the question")
     elif (
-        isinstance(prompt, PermissionDecisionPrompt)
-        and isinstance(answer, PermissionDecisionAnswer)
-        and (prompt.permission_request_id, prompt.envelope_sha256)
-        != (answer.permission_request_id, answer.envelope_sha256)
+        isinstance(checked_prompt, PermissionDecisionPrompt)
+        and isinstance(checked_answer, PermissionDecisionAnswer)
+        and (checked_prompt.permission_request_id, checked_prompt.envelope_sha256)
+        != (checked_answer.permission_request_id, checked_answer.envelope_sha256)
     ):
         raise ValueError("the answer is for another permission request or envelope")
 
@@ -430,6 +460,6 @@ def hash_pause_answer(answer: PauseAnswer) -> str:
     and the number 1.0 are the same in that form. The hash has no key: whoever sees the
     hash of a short answer can guess the answer, so keep it out of events and logs.
     """
-    checked = PAUSE_ANSWER_ADAPTER.validate_python(answer)
+    checked = PAUSE_ANSWER_ADAPTER.validate_python(_dump_for_revalidation(answer))
     canonical = canonical_jcs(checked.model_dump(mode="json"))
     return _domain_sha256(PAUSE_ANSWER_HASH_DOMAIN, canonical)

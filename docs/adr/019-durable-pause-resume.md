@@ -11,12 +11,12 @@ Temporal can hold a waiting workflow for that long, but it is a poor place for t
 ## Decision
 
 ### PostgreSQL holds every pause
-Each pause is one row of `run_pauses`, with the id `pause-<cuid2>`, its run, node key, `PauseKind`, `PauseStatus`, optional expiry, who answered and when, and the answer's hash. Prompts and answers can hold private text, so they are stored as encrypted run objects and the row holds an `ObjectRef` to each. The row alone decides whether a pause is open and what the answer was. Temporal only waits.
+Each pause is one row of `run_pauses`, with the id `pause-<cuid2>`, its run, node key, `PauseKind`, `PauseStatus`, optional expiry, who answered and when, and the answer's hash. Prompts and body-bearing answers can hold private text, so they are stored as encrypted run objects: `run_pauses` holds nullable object keys (`prompt_object_key`, `answer_object_key`), and `run_events` payloads hold the `ObjectRef` to each. The row alone decides whether a pause is open and what the answer was. Temporal only waits.
 
-A pause starts as `open` and changes once, to `answered`, `cancelled`, `expired` or `interrupted`. Every change is an `UPDATE` that requires `status = 'open'`, in the same transaction as the run's event. If an answer, an expiry and a cancel arrive together, the first to commit wins and the others change nothing. Sending the same answer again returns the first result; a different answer is a conflict. The answer's hash (`hash_pause_answer`: RFC 8785 canonical JSON, SHA-256, domain `ad-pause-v1`) tells the two apart.
+A pause starts as `open` and changes once, to `answered`, `cancelled`, `expired` or `interrupted`. Every change is an `UPDATE` that requires `status = 'open'`, serialized under row locks. If an answer, an expiry and a cancel arrive together, the first to commit wins and the others change nothing. Sending the same answer again returns the first result; a different answer is a conflict. The answer's hash (`hash_pause_answer`: RFC 8785 canonical JSON, SHA-256, domain `ad-pause-v1`) tells the two apart.
 
 ### Database first, then a signal through an outbox
-The API validates the answer against the stored prompt (`validate_pause_answer`), writes the encrypted answer object to object storage until durable, and only then commits the object reference, the new status, the event and an outbox row in one PostgreSQL transaction. A dispatcher reads the outbox and sends the Temporal Signal until Temporal accepts it. A crash before the commit leaves the pause open (with an unreferenced orphan object); a crash after the commit delays the run until the outbox retries, losing no answer. A signal can arrive twice, or before the workflow starts to wait, so handlers only remember the pause id and must accept repeats.
+The API validates the answer against the stored prompt (`validate_pause_answer`). Metadata-only answers (`operator_pause`, `permission_decision`, `plan_approval`, `outcome_unknown`, and `artifact_approval` without annotations) leave `answer_object_key` null and commit directly to PostgreSQL (`run_pauses`, `decisions`, `audit_events`) even when Temporal is unreachable. Body-bearing answers (`question` and annotated `artifact_approval`) first write an AEAD-encrypted write-once object to object storage (failing closed while the store helper is unreachable), then commit the object key, new status, decision and audit row in one PostgreSQL transaction. `run_pauses` is delete-guarded with no separate outbox table: a dispatcher sweeps native rows where `status = 'answered' AND delivered_at IS NULL`, sends the Temporal Signal until Temporal accepts it, and stamps `delivered_at`. A crash before the commit leaves the pause open (with an unreferenced orphan object for body-bearing answers); a crash after the commit delays the run until the dispatcher retries, losing no answer. When the workflow wakes and validates the committed answer, it records `run.resumed`. A signal can arrive twice, or before the workflow starts to wait, so handlers only remember the pause id and must accept repeats.
 
 ### A signal is a hint, never an instruction
 The signals are `pause_answered` and `operator_pause`. Each carries only a pause id. Before the workflow acts on one, an activity reads the row and checks it:
@@ -34,9 +34,9 @@ An answer also never replaces another gate. After an approved `permission_decisi
 | `pause` | Opens an `operator_pause`. Steps that are running finish, and no new step starts | `run.paused` |
 | `answer` / `resume` | Answers an open pause. `resume` is the answer to an `operator_pause` | `run.resumed` |
 | `cancel` | Asks the run to stop. The workflow cleans up and records the end itself. Its open pauses become `cancelled` | `run.pause_cancelled` for each open pause, then `run.cancelled` |
-| `kill` | Ends the run at once. The control plane closes the run, then the outbox asks Temporal to terminate the workflow. Its open pauses become `interrupted` | `run.killed` |
+| `kill` | Ends the run at once. The control plane commits audit, closes the run, and marks open pauses `cancelled`, then calls Temporal `terminate()` and dispatches a release workflow to free the workspace (with a maintenance sweep fallback) | `run.killed` |
 
-`kill` is for a run that does not react to `cancel`. It does not wait for running steps, so their outside actions may or may not have happened, and `error.nodes` of the event names those steps. The run gets the status `failed`. A closed run accepts no further events, so a step that ends later changes nothing. A restore also sets open pauses to `interrupted`, together with the run's own `interrupted` error.
+`kill` is for a run that does not react to `cancel`. It does not wait for running steps, so their outside actions may or may not have happened, and `error.nodes` of the event names those steps. The run gets the status `cancelled` with the error code `killed`. A closed run accepts no further events, so a step that ends later changes nothing. A restore sets open pauses to `interrupted`, together with the run's own `interrupted` error.
 
 Resuming does not always mean that the work goes on: after `abort_run` or a rejected plan the workflow resumes, reads the verdict and ends the run.
 
@@ -49,11 +49,11 @@ Workflow code that adds or changes a wait is guarded with `workflow.patched()`, 
 ### Bounds for one host with 64 GB
 The whole platform must fit on one host with 64 GB of memory, so a waiting run must cost almost nothing:
 
-- A pause holds no activity, worker slot, database connection or sandbox. The workflow waits on a condition and a timer, and the worker may drop it from its cache.
-- The state that a step needs after a pause goes to object storage before the pause opens. The sandbox is released.
+- A pause holds no activity, worker slot, database connection or running sandbox compute pod. The workflow waits on a condition and a timer, and the worker may drop it from its cache.
+- The state that a step needs after a pause goes to object storage before the pause opens. The sandbox compute pod is suspended while the workspace PVC is retained; only `cancel`, `kill` or run completion releases the workspace.
 - Texts of prompts and answers have at most 1,024 characters and a question at most 32 choices. Longer material, such as a plan or annotations, is a stored object.
-- A node has at most one open pause, and a run at most one open `operator_pause`. A partial unique index enforces both.
-- The dispatcher reads the outbox in batches of fixed size and deletes what it delivered.
+- Parallel branches may hold concurrent open pauses (`UNIQUE (project_id, run_id, idempotency_key)`), while a partial unique index enforces at most one open native `operator_pause` per run.
+- The dispatcher sweeps undelivered answered rows in `run_pauses` in batches of fixed size and stamps `delivered_at` once delivered (`run_pauses` is delete-guarded; rows are never deleted).
 - No new service is added: no broker, no second worker build and no separate scheduler.
 
 ## Rejected
@@ -67,7 +67,7 @@ The whole platform must fit on one host with 64 GB of memory, so a waiting run m
 ## Consequences
 - An answer counts as soon as it is committed, even while Temporal or the worker is down. The run continues later.
 - Every resume costs one more activity and database read.
-- The outbox needs a dispatcher, and an alert when its oldest row gets too old.
+- The outbox needs a dispatcher, and an alert when its oldest undelivered row gets too old.
 - After a restore, waiting runs are closed as `interrupted` and have to be started again. Their prompts and answers stay readable.
 - The change that adds `run_pauses` also registers the id prefix `pause` in `contracts.uids`, which is a schema change (see [CONTRIBUTING.md](../../CONTRIBUTING.md), "Adding an id prefix").
 - A release that knows these event types must be deployed before one writes them, because an older reader refuses unknown types.
