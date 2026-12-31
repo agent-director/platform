@@ -231,6 +231,10 @@ def test_a_model_is_guarded_strict_frozen_and_hides_its_input(
     assert "zz-marker" not in str(unknown_attr_info.value)
     assert "7391" not in str(unknown_attr_info.value)
     assert "7391" not in json.dumps(unknown_attr_info.value.errors(), default=str)
+    with pytest.raises(ValidationError, match="frozen") as del_attr_info:
+        delattr(value, "zz_unknown_attr_7391")
+    assert "7391" not in str(del_attr_info.value)
+    assert "7391" not in json.dumps(del_attr_info.value.errors(), default=str)
     with pytest.raises(ValidationError, match="Extra inputs are not permitted") as info:
         adapter.validate_python(example | {"note": "zz-marker"})
     assert "zz-marker" not in str(info.value)

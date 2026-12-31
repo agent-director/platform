@@ -201,9 +201,7 @@ class _PauseModel(GuardedModel):
         _refuse_unknown_fields(data, cls.model_fields)
         return data
 
-    def __setattr__(  # pyrefly: ignore[bad-class-definition]
-        self, name: str, value: object
-    ) -> None:
+    def _raise_frozen(self, name: str) -> None:
         # Pydantic's frozen-field ValidationError includes `input_value` even with
         # `hide_input_in_errors=True`, so raise with `hide_input=True` explicitly.
         # Omit unknown attribute names from `loc` so private names are never echoed.
@@ -213,6 +211,16 @@ class _PauseModel(GuardedModel):
             [{"type": "frozen_instance", "loc": loc, "input": None}],
             hide_input=True,
         )
+
+    def __setattr__(  # pyrefly: ignore[bad-class-definition]
+        self, name: str, value: object
+    ) -> None:
+        self._raise_frozen(name)
+
+    def __delattr__(  # pyrefly: ignore[bad-class-definition]
+        self, name: str
+    ) -> None:
+        self._raise_frozen(name)
 
 
 # Prompts
