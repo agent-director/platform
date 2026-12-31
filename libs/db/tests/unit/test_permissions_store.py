@@ -3530,6 +3530,7 @@ def test_authorize_input_validation_policy_edge_cases_and_model_construct(
 
 def test_concurrency_taint_vs_authorize_serialized_by_run_lock(
     store_world: StoreWorld,
+    migrated_db: DbEnv,
 ) -> None:
     setup_engine = create_sync(store_world.app_env)
     try:
@@ -3539,9 +3540,9 @@ def test_concurrency_taint_vs_authorize_serialized_by_run_lock(
         setup_engine.dispose()
 
     taint_locked = threading.Event()
-    auth_started = threading.Event()
-    auth_done = threading.Event()
+    auth_pid_ready = threading.Event()
     release_taint = threading.Event()
+    auth_pid_box: list[int] = []
 
     def _taint() -> datetime:
         eng = create_sync(store_world.app_env)
@@ -3563,9 +3564,11 @@ def test_concurrency_taint_vs_authorize_serialized_by_run_lock(
         try:
             p, e, h, k = _make_pair(store_world, idempotency_key="race-taint-auth")
             assert taint_locked.wait(timeout=15)
-            auth_started.set()
             with eng.begin() as conn:
-                res = authorize_outside_action(
+                pid = int(conn.execute(text("SELECT pg_backend_pid()")).scalar_one())
+                auth_pid_box.append(pid)
+                auth_pid_ready.set()
+                return authorize_outside_action(
                     conn,
                     proposal=p,
                     envelope=e,
@@ -3575,19 +3578,33 @@ def test_concurrency_taint_vs_authorize_serialized_by_run_lock(
                     require_unlocked=_unlocked,
                     tool_checker=_tool_active,
                 )
-                auth_done.set()
-                return res
         finally:
             eng.dispose()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_taint = pool.submit(_taint)
         f_auth = pool.submit(_authorize)
-        assert auth_started.wait(timeout=15)
-        # While mark_run_tainted holds FOR UPDATE on runs, authorize_outside_action's
-        # Stage 1 FOR SHARE lock must block rather than read stale untainted state.
-        assert not auth_done.wait(timeout=0.2)
-        release_taint.set()
+        try:
+            assert auth_pid_ready.wait(timeout=15)
+            auth_pid = auth_pid_box[0]
+            # Confirm PostgreSQL actually reports _authorize blocked on a Lock
+            # while mark_run_tainted holds FOR UPDATE on runs.
+            blocked_on_lock = False
+            with connect(migrated_db.superuser, autocommit=True) as sconn:
+                for _ in range(100):
+                    row = sconn.execute(
+                        "SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s",
+                        [auth_pid],
+                    ).fetchone()
+                    if row is not None and row[0] == "Lock":
+                        blocked_on_lock = True
+                        break
+                    threading.Event().wait(0.05)
+            assert blocked_on_lock, (
+                "authorize_outside_action did not block on runs lock"
+            )
+        finally:
+            release_taint.set()
         tainted_at = f_taint.result(timeout=30)
         auth_res = f_auth.result(timeout=30)
 
