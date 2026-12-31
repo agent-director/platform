@@ -1430,15 +1430,66 @@ def test_taint_child_inheritance_via_worker_and_gate_behavior(
     app_engine = create_sync(store_world.app_env)
     worker_engine = create_sync(store_world.worker_env)
     try:
+        # Insert child run as platform_worker BEFORE tainting parent to exercise
+        # inherit_parent_taint's UPDATE + run.taint_inherited audit path.
+        early_child_id = make_id("run")
+        with worker_engine.begin() as wconn:
+            wconn.execute(
+                text(
+                    "INSERT INTO runs "
+                    "(id, owner_id, project_id, parent_run_id, temporal_workflow_id, temporal_run_id, status) "
+                    "VALUES (:id, :owner_id, :project_id, :parent_id, 'wf-early', 'tr-early', 'running')"
+                ),
+                {
+                    "id": early_child_id,
+                    "owner_id": store_world.owner_id,
+                    "project_id": store_world.project_id,
+                    "parent_id": store_world.open_run_id,
+                },
+            )
+
         with app_engine.begin() as conn:
+            # Untainted parent returns None and does not write audit event.
+            assert (
+                inherit_parent_taint(
+                    conn,
+                    project_id=store_world.project_id,
+                    child_run_id=early_child_id,
+                    parent_run_id=store_world.open_run_id,
+                )
+                is None
+            )
+            with pytest.raises(PermissionValidationError):
+                inherit_parent_taint(
+                    conn,
+                    project_id=store_world.project_id,
+                    child_run_id=early_child_id,
+                    parent_run_id=early_child_id,
+                )
             parent_taint = mark_run_tainted(
                 conn,
                 project_id=store_world.project_id,
                 run_id=store_world.open_run_id,
             )
+            inherited_taint = inherit_parent_taint(
+                conn,
+                project_id=store_world.project_id,
+                child_run_id=early_child_id,
+                parent_run_id=store_world.open_run_id,
+            )
+            assert inherited_taint == parent_taint
+            audit_count = conn.execute(
+                text(
+                    "SELECT count(*) FROM audit_events"
+                    " WHERE event_type = 'run.taint_inherited'"
+                    " AND subject_id = :cid"
+                ),
+                {"cid": early_child_id},
+            ).scalar_one()
+            assert audit_count == 1
             grant = _create_default_grant(conn, store_world, allow_when_tainted=False)
 
-        # Insert child run as platform_worker; trigger auto-inherits parent taint.
+        # Insert child run as platform_worker AFTER parent taint; trigger auto-inherits.
         child_run_id = make_id("run")
         with worker_engine.begin() as wconn:
             wconn.execute(
@@ -1527,25 +1578,79 @@ def test_taint_child_inheritance_via_worker_and_gate_behavior(
 
 
 def test_authorize_target_matches_is_strict_and_ignores_display_label() -> None:
-    t1 = TargetRef(
+    base = TargetRef(
         provider="github",
         resource_kind="repo",
         external_resource_id="org/repo",
         display_label="Old Label",
+        path_segments=("a", "b"),
     )
-    t2 = TargetRef(
+    same_diff_label = TargetRef(
         provider="github",
         resource_kind="repo",
         external_resource_id="org/repo",
         display_label="New Label",
+        path_segments=("a", "b"),
     )
-    t3 = TargetRef(
+    diff_provider = TargetRef(
+        provider="gitlab",
+        resource_kind="repo",
+        external_resource_id="org/repo",
+        path_segments=("a", "b"),
+    )
+    diff_kind = TargetRef(
+        provider="github",
+        resource_kind="issue",
+        external_resource_id="org/repo",
+        path_segments=("a", "b"),
+    )
+    diff_id = TargetRef(
         provider="github",
         resource_kind="repo",
         external_resource_id="org/other",
+        path_segments=("a", "b"),
     )
-    assert target_matches(t1, t2) is True
-    assert target_matches(t1, t3) is False
+    wildcard_glob = TargetRef.model_construct(
+        provider="github",
+        resource_kind="repo",
+        external_resource_id="org/*",
+        display_label=None,
+        path_segments=("a", "b"),
+    )
+    wildcard_like = TargetRef.model_construct(
+        provider="github",
+        resource_kind="repo",
+        external_resource_id="org/%",
+        display_label=None,
+        path_segments=("a", "b"),
+    )
+    diff_path_prefix = TargetRef(
+        provider="github",
+        resource_kind="repo",
+        external_resource_id="org/repo",
+        path_segments=("a",),
+    )
+    diff_path_order = TargetRef(
+        provider="github",
+        resource_kind="repo",
+        external_resource_id="org/repo",
+        path_segments=("b", "a"),
+    )
+    assert target_matches(base, same_diff_label) is True
+    for other in (
+        diff_provider,
+        diff_kind,
+        diff_id,
+        wildcard_glob,
+        wildcard_like,
+        diff_path_prefix,
+        diff_path_order,
+    ):
+        assert target_matches(base, other) is False
+        assert target_matches(other, base) is False
+    bad_val: Any = "not-a-target"
+    assert target_matches(base, bad_val) is False
+    assert target_matches(bad_val, base) is False
 
 
 def test_authorize_missing_or_failing_hooks_fail_closed(
@@ -1554,19 +1659,26 @@ def test_authorize_missing_or_failing_hooks_fail_closed(
     def _boom(*_args: Any, **_kwargs: Any) -> bool:
         raise RuntimeError("hook failed")
 
-    def _not_bool(*_args: Any, **_kwargs: Any) -> Any:
-        return "yes"
+    def _ret(val: Any) -> Any:
+        def _fn(*_args: Any, **_kwargs: Any) -> Any:
+            return val
 
-    def _locked(_c: Connection) -> bool:
-        return False
-
-    def _tool_inactive(_c: Connection, **_kw: Any) -> bool:
-        return False
+        return _fn
 
     engine = create_sync(store_world.app_env)
     try:
         p, e, h, k = _make_pair(store_world, idempotency_key="hook-check")
-        for hook in (None, _boom, _locked, _not_bool):
+        lock_cases: list[tuple[Any, str]] = [
+            (None, "restore_lock_hook_missing"),
+            (_boom, "restore_lock_check_failed"),
+            (_ret(False), "restore_write_lock_active"),
+            (_ret("yes"), "restore_write_lock_active"),
+            (_ret(1), "restore_write_lock_active"),
+            (_ret(0), "restore_write_lock_active"),
+            (_ret(None), "restore_write_lock_active"),
+            (_ret(object()), "restore_write_lock_active"),
+        ]
+        for hook, expected_reason in lock_cases:
             with engine.begin() as conn:
                 res = authorize_outside_action(
                     conn,
@@ -1575,17 +1687,27 @@ def test_authorize_missing_or_failing_hooks_fail_closed(
                     envelope_sha256=h,
                     envelope_object_key=k,
                     policy_engine=_ALLOW_POLICY,
-                    require_unlocked=hook,  # type: ignore[arg-type]
+                    require_unlocked=hook,
                     tool_checker=_tool_active,
                 )
                 assert res.verdict == PermissionVerdict.refuse
+                assert res.reason == expected_reason
                 assert res.outside_action_id is None
                 count = conn.execute(
                     text("SELECT count(*) FROM outside_actions")
                 ).scalar_one()
                 assert count == 0
 
-        for idx, checker in enumerate((None, _boom, _tool_inactive, _not_bool)):
+        tool_cases: list[tuple[Any, str]] = [
+            (None, "tool_checker_missing"),
+            (_boom, "tool_check_failed"),
+            (_ret(False), "tool_not_active"),
+            (_ret("yes"), "tool_not_active"),
+            (_ret(1), "tool_not_active"),
+            (_ret(None), "tool_not_active"),
+            (_ret(object()), "tool_not_active"),
+        ]
+        for idx, (checker, expected_reason) in enumerate(tool_cases):
             with engine.begin() as conn:
                 pi, ei, hi, ki = _make_pair(store_world, idempotency_key=f"tool-{idx}")
                 res = authorize_outside_action(
@@ -1596,9 +1718,10 @@ def test_authorize_missing_or_failing_hooks_fail_closed(
                     envelope_object_key=ki,
                     policy_engine=_ALLOW_POLICY,
                     require_unlocked=_unlocked,
-                    tool_checker=checker,  # type: ignore[arg-type]
+                    tool_checker=checker,
                 )
                 assert res.verdict == PermissionVerdict.refuse
+                assert res.reason == expected_reason
                 assert res.outside_action_status == "refused"
     finally:
         engine.dispose()
@@ -1626,6 +1749,14 @@ def test_authorize_policy_default_deny_and_ask_flow(
             )
             assert r0.verdict == PermissionVerdict.refuse
             assert r0.outside_action_status == "refused"
+            assert r0.outside_action_id is not None
+            assert (
+                conn.execute(
+                    text("SELECT error_code FROM outside_actions WHERE id = :id"),
+                    {"id": r0.outside_action_id},
+                ).scalar_one()
+                == "policy_denied"
+            )
 
         with engine.begin() as conn:
             p1, e1, h1, k1 = _make_pair(store_world, idempotency_key="pol-deny")
@@ -1640,6 +1771,8 @@ def test_authorize_policy_default_deny_and_ask_flow(
                 tool_checker=_tool_active,
             )
             assert r1.verdict == PermissionVerdict.refuse
+            assert r1.reason == "blocked"
+            assert r1.outside_action_status == "refused"
 
         with engine.begin() as conn:
             p2, e2, h2, k2 = _make_pair(store_world, idempotency_key="pol-ask")
@@ -1656,6 +1789,21 @@ def test_authorize_policy_default_deny_and_ask_flow(
             assert r2.verdict == PermissionVerdict.ask
             assert r2.reason == "policy_ask"
             assert r2.permission_request_id is not None
+
+            # Re-asking while pending reuses the same request row.
+            r2_pending = authorize_outside_action(
+                conn,
+                proposal=p2,
+                envelope=e2,
+                envelope_sha256=h2,
+                envelope_object_key=k2,
+                policy_engine=_ASK_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert r2_pending.verdict == PermissionVerdict.ask
+            assert r2_pending.reason == "policy_ask"
+            assert r2_pending.permission_request_id == r2.permission_request_id
 
             decide_permission_request(
                 conn,
@@ -1675,6 +1823,7 @@ def test_authorize_policy_default_deny_and_ask_flow(
                 tool_checker=_tool_active,
             )
             assert r2_after.verdict == PermissionVerdict.allow
+            assert r2_after.reason == "permission_request_consumed"
             assert r2_after.permission_request_id == r2.permission_request_id
             assert r2_after.replayed is False
     finally:
@@ -1688,33 +1837,48 @@ def test_authorize_strictly_gated_closed_run_binding_area_and_parity_refuse(
     engine = create_sync(store_world.app_env)
     try:
         cases = [
-            _make_pair(
-                store_world,
-                action_class=ActionClass.code_publish,
-                idempotency_key="strict-1",
+            (
+                _make_pair(
+                    store_world,
+                    action_class=ActionClass.code_publish,
+                    idempotency_key="strict-1",
+                ),
+                "strictly_gated_action_class",
             ),
-            _make_pair(
-                store_world,
-                action_class=ActionClass.pr_auto_merge,
-                idempotency_key="strict-2",
+            (
+                _make_pair(
+                    store_world,
+                    action_class=ActionClass.pr_auto_merge,
+                    idempotency_key="strict-2",
+                ),
+                "strictly_gated_action_class",
             ),
-            _make_pair(
-                store_world,
-                run_id=store_world.closed_run_id,
-                idempotency_key="closed-run",
+            (
+                _make_pair(
+                    store_world,
+                    run_id=store_world.closed_run_id,
+                    idempotency_key="closed-run",
+                ),
+                "run_closed",
             ),
-            _make_pair(
-                store_world,
-                run_id=store_world.other_project_run_id,
-                idempotency_key="cross-proj",
+            (
+                _make_pair(
+                    store_world,
+                    run_id=store_world.other_project_run_id,
+                    idempotency_key="cross-proj",
+                ),
+                "run_not_found",
             ),
-            _make_pair(
-                store_world,
-                binding_id=store_world.read_binding_id,
-                idempotency_key="read-only",
+            (
+                _make_pair(
+                    store_world,
+                    binding_id=store_world.read_binding_id,
+                    idempotency_key="read-only",
+                ),
+                "binding_read_only",
             ),
         ]
-        for idx, (p, e, h, k) in enumerate(cases):
+        for (p, e, h, k), expected_reason in cases:
             with engine.begin() as conn:
                 res = authorize_outside_action(
                     conn,
@@ -1726,9 +1890,9 @@ def test_authorize_strictly_gated_closed_run_binding_area_and_parity_refuse(
                     require_unlocked=_unlocked,
                     tool_checker=_tool_active,
                 )
-                assert res.verdict == PermissionVerdict.refuse, (
-                    f"case {idx} did not refuse"
-                )
+                assert res.verdict == PermissionVerdict.refuse
+                assert res.reason == expected_reason
+                assert res.outside_action_id is None
 
         # Simulate a missing project_areas link (defense-in-depth check).
         with connect(migrated_db.superuser, autocommit=False) as sconn:
@@ -2090,6 +2254,8 @@ def test_authorize_request_terminal_mismatch_expired_and_imported(
             assert r_exp.reason == "permission_request_expired"
 
         with engine.begin() as conn:
+            # Tampered arguments on an already-refused idempotency key hit
+            # outside_actions first (idempotency_key_conflict).
             p_m, e_m, _h_m, k_m = _make_pair(
                 store_world,
                 arguments={"job": "tampered"},
@@ -2107,7 +2273,54 @@ def test_authorize_request_terminal_mismatch_expired_and_imported(
                 tool_checker=_tool_active,
             )
             assert r_m.verdict == PermissionVerdict.refuse
+            assert r_m.reason == "idempotency_key_conflict"
             assert r_m.permission_request_id is None
+
+            # Tampered arguments against a pending permission_request (no
+            # outside_actions row yet) hit permission_request_mismatch and
+            # record outside_actions with permission_request_id=NULL.
+            p_p1, e_p1, h_p1, k_p1 = _make_pair(
+                store_world, idempotency_key="pending-mismatch-key"
+            )
+            r_p1 = authorize_outside_action(
+                conn,
+                proposal=p_p1,
+                envelope=e_p1,
+                envelope_sha256=h_p1,
+                envelope_object_key=k_p1,
+                policy_engine=_ASK_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert r_p1.verdict == PermissionVerdict.ask
+            p_p2, e_p2, h_p2, k_p2 = _make_pair(
+                store_world,
+                arguments={"job": "tampered-pending"},
+                idempotency_key="pending-mismatch-key",
+            )
+            r_p2 = authorize_outside_action(
+                conn,
+                proposal=p_p2,
+                envelope=e_p2,
+                envelope_sha256=h_p2,
+                envelope_object_key=k_p2,
+                policy_engine=_ALLOW_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert r_p2.verdict == PermissionVerdict.refuse
+            assert r_p2.reason == "permission_request_mismatch"
+            assert r_p2.permission_request_id is None
+            assert r_p2.outside_action_id is not None
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT permission_request_id FROM outside_actions WHERE id = :id"
+                    ),
+                    {"id": r_p2.outside_action_id},
+                ).scalar_one()
+                is None
+            )
     finally:
         engine.dispose()
 
@@ -2192,6 +2405,7 @@ def test_authorize_idempotency_replay_and_refused_replay(
                 tool_checker=_tool_active,
             )
             assert rr2.verdict == PermissionVerdict.refuse
+            assert rr2.reason == "action_previously_refused"
             assert rr2.replayed is True
             assert rr2.outside_action_status == "refused"
     finally:
@@ -2356,12 +2570,61 @@ def test_authorize_outcome_validation_and_secret_hygiene(
                     outside_action_id=oa_id,
                     status="succeeded",
                 )
+            with pytest.raises(PermissionNotFoundError):
+                record_outside_action_outcome(
+                    conn,
+                    project_id=store_world.other_project_id,
+                    outside_action_id=oa_id,
+                    status="succeeded",
+                )
+            bad_status: Any = "dispatched"
+            with pytest.raises(PermissionValidationError):
+                record_outside_action_outcome(
+                    conn,
+                    project_id=store_world.project_id,
+                    outside_action_id=oa_id,
+                    status=bad_status,
+                )
+
+            # Retrying with the same idempotency_key after outcome_unknown replays
+            # the existing row without consuming a second grant use.
+            replay = authorize_outside_action(
+                conn,
+                proposal=p,
+                envelope=e,
+                envelope_sha256=h,
+                envelope_object_key=k,
+                policy_engine=_ALLOW_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert replay.verdict == PermissionVerdict.allow
+            assert replay.replayed is True
+            assert replay.outside_action_id == oa_id
+            assert replay.outside_action_status == "outcome_unknown"
             assert (
                 conn.execute(
                     text("SELECT count(*) FROM permission_grant_uses")
                 ).scalar_one()
                 == 1
             )
+
+            # Stage 2 refusal on an already-dispatched/terminal key must NOT return
+            # a contradictory refuse + outside_action_status="outcome_unknown".
+            refused_after = authorize_outside_action(
+                conn,
+                proposal=p,
+                envelope=e,
+                envelope_sha256=h,
+                envelope_object_key=k,
+                policy_engine=_DENY_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert refused_after.verdict == PermissionVerdict.refuse
+            assert refused_after.reason == "blocked"
+            assert refused_after.outside_action_id is None
+            assert refused_after.outside_action_status is None
 
             for tbl in ("decisions", "audit_events", "outside_actions"):
                 blob = str(
@@ -2377,10 +2640,78 @@ def test_authorize_outcome_validation_and_secret_hygiene(
 def test_authorize_worker_role_denied_store_writes(
     store_world: StoreWorld,
 ) -> None:
+    app_engine = create_sync(store_world.app_env)
     worker_engine = create_sync(store_world.worker_env)
     try:
+        with app_engine.begin() as aconn:
+            grant = _create_default_grant(aconn, store_world)
+            p_req, e_req, h_req, k_req = _make_pair(
+                store_world, idempotency_key="worker-req"
+            )
+            ask = authorize_outside_action(
+                aconn,
+                proposal=p_req,
+                envelope=e_req,
+                envelope_sha256=h_req,
+                envelope_object_key=k_req,
+                policy_engine=_ASK_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert ask.permission_request_id is not None
+            p_ok, e_ok, h_ok, k_ok = _make_pair(
+                store_world, idempotency_key="worker-oa"
+            )
+            allowed = authorize_outside_action(
+                aconn,
+                proposal=p_ok,
+                envelope=e_ok,
+                envelope_sha256=h_ok,
+                envelope_object_key=k_ok,
+                policy_engine=_ALLOW_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert allowed.outside_action_id is not None
+
         with worker_engine.begin() as conn, pytest.raises(ProgrammingError):
             _create_default_grant(conn, store_world)
+        with worker_engine.begin() as conn, pytest.raises(ProgrammingError):
+            widen_grant(
+                conn,
+                actor=_human_actor(store_world.owner_id),
+                grant_id=grant.id,
+                targets=(_DEFAULT_TARGET,),
+                reason="worker cannot widen",
+            )
+        with worker_engine.begin() as conn, pytest.raises(ProgrammingError):
+            revoke_grant(
+                conn,
+                actor=_human_actor(store_world.owner_id),
+                grant_id=grant.id,
+                reason="worker cannot revoke",
+            )
+        with worker_engine.begin() as conn, pytest.raises(ProgrammingError):
+            decide_permission_request(
+                conn,
+                actor=_human_actor(store_world.owner_id),
+                request_id=ask.permission_request_id,
+                outcome="approved",
+                reason="worker cannot decide",
+            )
+        with worker_engine.begin() as conn, pytest.raises(ProgrammingError):
+            record_outside_action_outcome(
+                conn,
+                project_id=store_world.project_id,
+                outside_action_id=allowed.outside_action_id,
+                status="succeeded",
+            )
+        with worker_engine.begin() as conn, pytest.raises(ProgrammingError):
+            mark_run_tainted(
+                conn,
+                project_id=store_world.project_id,
+                run_id=store_world.open_run_id,
+            )
         with worker_engine.begin() as conn:
             p, e, h, k = _make_pair(store_world, idempotency_key="worker-denied")
             res = authorize_outside_action(
@@ -2396,6 +2727,7 @@ def test_authorize_worker_role_denied_store_writes(
             assert res.verdict == PermissionVerdict.refuse
             assert res.reason == "database_error"
     finally:
+        app_engine.dispose()
         worker_engine.dispose()
 
 
@@ -2452,12 +2784,25 @@ def test_concurrency_single_use_approval_race(store_world: StoreWorld) -> None:
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(_attempt) for _ in range(2)]
-        results = [f.result() for f in futures]
+        results = [f.result(timeout=30) for f in futures]
 
     fresh_allows = [
         r for r in results if r.verdict == PermissionVerdict.allow and not r.replayed
     ]
+    others = [r for r in results if r not in fresh_allows]
     assert len(fresh_allows) == 1
+    assert len(others) == 1
+    winner = fresh_allows[0]
+    loser = others[0]
+    if loser.verdict == PermissionVerdict.allow:
+        assert loser.replayed is True
+        assert loser.outside_action_id == winner.outside_action_id
+    else:
+        assert loser.verdict == PermissionVerdict.refuse
+        assert loser.reason in (
+            "permission_request_consumed",
+            "permission_request_already_consumed",
+        )
     verify_engine = create_sync(store_world.app_env)
     try:
         with verify_engine.begin() as conn:
@@ -2509,7 +2854,8 @@ def test_concurrency_three_try_grant_limit_race(store_world: StoreWorld) -> None
             eng.dispose()
 
     with ThreadPoolExecutor(max_workers=5) as pool:
-        results = list(pool.map(_attempt, range(5)))
+        futures = [pool.submit(_attempt, i) for i in range(5)]
+        results = [f.result(timeout=30) for f in futures]
 
     allows = [r for r in results if r.verdict == PermissionVerdict.allow]
     asks = [r for r in results if r.verdict == PermissionVerdict.ask]
@@ -2585,6 +2931,9 @@ def test_concurrency_revoke_vs_authorize_no_deadlock(store_world: StoreWorld) ->
 
     assert rev_res.revoked_at is not None
     assert auth_res.verdict in (PermissionVerdict.allow, PermissionVerdict.ask)
+    if auth_res.verdict == PermissionVerdict.ask:
+        assert auth_res.reason == "no_matching_grant"
+        assert auth_res.permission_request_id is not None
 
     verify_engine = create_sync(store_world.app_env)
     try:
@@ -2614,3 +2963,454 @@ def test_concurrency_revoke_vs_authorize_no_deadlock(store_world: StoreWorld) ->
             assert r_after.reason == "no_matching_grant"
     finally:
         verify_engine.dispose()
+
+
+def test_authorize_subject_kind_run_anti_spoofing(store_world: StoreWorld) -> None:
+    engine = create_sync(store_world.app_env)
+    try:
+        with engine.begin() as conn:
+            _create_default_grant(
+                conn,
+                store_world,
+                limits=GrantLimits(
+                    per_subject_max=1,
+                    per_subject_kind=SubjectKind.run,
+                ),
+            )
+            p1, e1, h1, k1 = _make_pair(store_world, idempotency_key="run-subj-1")
+            r1 = authorize_outside_action(
+                conn,
+                proposal=p1,
+                envelope=e1,
+                envelope_sha256=h1,
+                envelope_object_key=k1,
+                policy_engine=_ALLOW_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+                subject_ids={"run_id": make_id("run")},
+            )
+            assert r1.verdict == PermissionVerdict.allow
+
+            # Spoofing a different run_id in subject_ids must still hit the 1-use
+            # per-run limit because SubjectKind.run overrides run_id from proposal.
+            p2, e2, h2, k2 = _make_pair(store_world, idempotency_key="run-subj-2")
+            r2 = authorize_outside_action(
+                conn,
+                proposal=p2,
+                envelope=e2,
+                envelope_sha256=h2,
+                envelope_object_key=k2,
+                policy_engine=_ALLOW_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+                subject_ids={"run_id": make_id("run")},
+            )
+            assert r2.verdict == PermissionVerdict.ask
+            assert r2.reason == "grant_limit_reached"
+    finally:
+        engine.dispose()
+
+
+def test_authorize_total_max_and_window_rollover(
+    store_world: StoreWorld,
+    migrated_db: DbEnv,
+) -> None:
+    engine = create_sync(store_world.app_env)
+    try:
+        # 1. Window limit rolls over once aged uses fall outside window_seconds,
+        # while total_max=3 still blocks the 4th total use.
+        with engine.begin() as conn:
+            grant = _create_default_grant(
+                conn,
+                store_world,
+                limits=GrantLimits(
+                    per_window_max=2,
+                    window_seconds=60,
+                    total_max=3,
+                ),
+            )
+            for idx in range(2):
+                p, e, h, k = _make_pair(store_world, idempotency_key=f"win-{idx}")
+                r = authorize_outside_action(
+                    conn,
+                    proposal=p,
+                    envelope=e,
+                    envelope_sha256=h,
+                    envelope_object_key=k,
+                    policy_engine=_ALLOW_POLICY,
+                    require_unlocked=_unlocked,
+                    tool_checker=_tool_active,
+                )
+                assert r.verdict == PermissionVerdict.allow
+
+            p_blk, e_blk, h_blk, k_blk = _make_pair(
+                store_world, idempotency_key="win-blocked"
+            )
+            r_blk = authorize_outside_action(
+                conn,
+                proposal=p_blk,
+                envelope=e_blk,
+                envelope_sha256=h_blk,
+                envelope_object_key=k_blk,
+                policy_engine=_ALLOW_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert r_blk.verdict == PermissionVerdict.ask
+            assert r_blk.reason == "grant_limit_reached"
+
+        # Age existing uses beyond the 60s window so window_count drops to 0.
+        with connect(migrated_db.superuser, autocommit=False) as sconn:
+            run_sql(sconn, "SET LOCAL session_replication_role = 'replica'")
+            run_sql(
+                sconn,
+                "UPDATE public.permission_grant_uses"
+                " SET used_at = now() - interval '120 seconds'"
+                " WHERE grant_id = %s",
+                [grant.id],
+            )
+            sconn.commit()
+
+        with engine.begin() as conn:
+            p3, e3, h3, k3 = _make_pair(store_world, idempotency_key="win-after-roll")
+            r3 = authorize_outside_action(
+                conn,
+                proposal=p3,
+                envelope=e3,
+                envelope_sha256=h3,
+                envelope_object_key=k3,
+                policy_engine=_ALLOW_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert r3.verdict == PermissionVerdict.allow
+
+            # Now window_count == 1 (< 2) but total_count == 3 (== total_max).
+            p4, e4, h4, k4 = _make_pair(store_world, idempotency_key="total-max-hit")
+            r4 = authorize_outside_action(
+                conn,
+                proposal=p4,
+                envelope=e4,
+                envelope_sha256=h4,
+                envelope_object_key=k4,
+                policy_engine=_ALLOW_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert r4.verdict == PermissionVerdict.ask
+            assert r4.reason == "grant_limit_reached"
+    finally:
+        engine.dispose()
+
+
+def test_authorize_cross_run_request_isolation(store_world: StoreWorld) -> None:
+    app_engine = create_sync(store_world.app_env)
+    worker_engine = create_sync(store_world.worker_env)
+    try:
+        second_run_id = make_id("run")
+        with worker_engine.begin() as wconn:
+            wconn.execute(
+                text(
+                    "INSERT INTO runs "
+                    "(id, owner_id, project_id, temporal_workflow_id, temporal_run_id, status) "
+                    "VALUES (:id, :owner_id, :project_id, 'wf-run-b', 'tr-run-b', 'running')"
+                ),
+                {
+                    "id": second_run_id,
+                    "owner_id": store_world.owner_id,
+                    "project_id": store_world.project_id,
+                },
+            )
+
+        with app_engine.begin() as conn:
+            p_a, e_a, h_a, k_a = _make_pair(
+                store_world, run_id=store_world.open_run_id, idempotency_key="shared-ik"
+            )
+            ask_a = authorize_outside_action(
+                conn,
+                proposal=p_a,
+                envelope=e_a,
+                envelope_sha256=h_a,
+                envelope_object_key=k_a,
+                policy_engine=_ALLOW_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert ask_a.permission_request_id is not None
+            decide_permission_request(
+                conn,
+                actor=_human_actor(store_world.owner_id),
+                request_id=ask_a.permission_request_id,
+                outcome="approved",
+                reason="approved for run A only",
+            )
+
+            # Run B in the same project with the same idempotency_key must NOT
+            # consume Run A's approval.
+            p_b, e_b, h_b, k_b = _make_pair(
+                store_world, run_id=second_run_id, idempotency_key="shared-ik"
+            )
+            res_b = authorize_outside_action(
+                conn,
+                proposal=p_b,
+                envelope=e_b,
+                envelope_sha256=h_b,
+                envelope_object_key=k_b,
+                policy_engine=_ALLOW_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert res_b.verdict == PermissionVerdict.ask
+            assert res_b.reason == "no_matching_grant"
+            assert res_b.permission_request_id is not None
+            assert res_b.permission_request_id != ask_a.permission_request_id
+
+            status_a = conn.execute(
+                text("SELECT status FROM permission_requests WHERE id = :id"),
+                {"id": ask_a.permission_request_id},
+            ).scalar_one()
+            assert status_a == "approved"
+    finally:
+        app_engine.dispose()
+        worker_engine.dispose()
+
+
+def test_authorize_input_validation_policy_edge_cases_and_model_construct(
+    store_world: StoreWorld,
+    migrated_db: DbEnv,
+) -> None:
+    class _RaisingPolicy:
+        def evaluate(self, request: Any, *, tainted: bool) -> Any:
+            raise RuntimeError("policy crash")
+
+        def validate_toml(self, toml_source: str) -> Any:
+            return PolicyValidationResult(valid=True)
+
+    class _BadVerdictPolicy:
+        def __init__(self, verdict: Any) -> None:
+            self._verdict = verdict
+
+        def evaluate(self, request: Any, *, tainted: bool) -> Any:
+            return self._verdict
+
+        def validate_toml(self, toml_source: str) -> Any:
+            return PolicyValidationResult(valid=True)
+
+    engine = create_sync(store_world.app_env)
+    try:
+        with engine.begin() as conn:
+            p, e, h, k = _make_pair(store_world, idempotency_key="edge-valid")
+
+            # Invalid request_ttl, sha256, object key, proposal/envelope mismatch.
+            bad_input_cases: list[tuple[dict[str, Any], str]] = [
+                ({"request_ttl": timedelta(seconds=0)}, "invalid_request_ttl"),
+                ({"request_ttl": timedelta(days=31)}, "invalid_request_ttl"),
+                ({"envelope_sha256": "not-a-sha"}, "invalid_envelope_sha256"),
+                (
+                    {"envelope_object_key": "envelopes/wrong/../x"},
+                    "invalid_envelope_object_key",
+                ),
+            ]
+            for kwargs, expected_reason in bad_input_cases:
+                res = authorize_outside_action(
+                    conn,
+                    proposal=p,
+                    envelope=e,
+                    envelope_sha256=kwargs.get("envelope_sha256", h),
+                    envelope_object_key=kwargs.get("envelope_object_key", k),
+                    policy_engine=_ALLOW_POLICY,
+                    require_unlocked=_unlocked,
+                    tool_checker=_tool_active,
+                    request_ttl=kwargs.get("request_ttl", perm_mod.DEFAULT_REQUEST_TTL),
+                )
+                assert res.verdict == PermissionVerdict.refuse
+                assert res.reason == expected_reason
+
+            # model_construct bypass fails closed instead of raising.
+            bad_proposal = ActionProposal.model_construct(
+                project_id="not-a-project-id",
+                run_id=store_world.open_run_id,
+                binding_id=store_world.bot_binding_id,
+                caller_kind=p.caller_kind,
+                action_class=ActionClass.ci_rerun,
+                tool_ref="github.rerun",
+                target=_DEFAULT_TARGET,
+                arguments={"k": "v"},
+                idempotency_key="bad-construct",
+            )
+            r_mc = authorize_outside_action(
+                conn,
+                proposal=bad_proposal,
+                envelope=e,
+                envelope_sha256=h,
+                envelope_object_key=k,
+                policy_engine=_ALLOW_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert r_mc.verdict == PermissionVerdict.refuse
+            assert r_mc.reason == "invalid_proposal_or_envelope"
+
+            # Display label difference between proposal and envelope refuses.
+            diff_label_target = TargetRef(
+                provider=_DEFAULT_TARGET.provider,
+                resource_kind=_DEFAULT_TARGET.resource_kind,
+                external_resource_id=_DEFAULT_TARGET.external_resource_id,
+                display_label="Different Label",
+            )
+            p_lbl, _e_lbl, _h_lbl, _k_lbl = _make_pair(
+                store_world, target=diff_label_target, idempotency_key="label-mismatch"
+            )
+            r_lbl = authorize_outside_action(
+                conn,
+                proposal=p_lbl,
+                envelope=e,
+                envelope_sha256=h,
+                envelope_object_key=k,
+                policy_engine=_ALLOW_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert r_lbl.verdict == PermissionVerdict.refuse
+            assert r_lbl.reason == "proposal_envelope_mismatch"
+
+            # Policy engine exception, invalid verdict, and contradictory
+            # taint_downgraded=True + allow all fail closed.
+            for idx, (pol, expected_reason) in enumerate(
+                [
+                    (_RaisingPolicy(), "policy_engine_error"),
+                    (_BadVerdictPolicy("not-a-verdict"), "invalid_policy_verdict"),
+                    (
+                        _BadVerdictPolicy(
+                            PolicyVerdict(
+                                decision=PolicyDecision.allow,
+                                reason="contradictory",
+                                taint_downgraded=True,
+                            )
+                        ),
+                        "invalid_policy_verdict",
+                    ),
+                ]
+            ):
+                pi, ei, hi, ki = _make_pair(
+                    store_world, idempotency_key=f"pol-err-{idx}"
+                )
+                r_pol = authorize_outside_action(
+                    conn,
+                    proposal=pi,
+                    envelope=ei,
+                    envelope_sha256=hi,
+                    envelope_object_key=ki,
+                    policy_engine=pol,
+                    require_unlocked=_unlocked,
+                    tool_checker=_tool_active,
+                )
+                assert r_pol.verdict == PermissionVerdict.refuse
+                assert r_pol.reason == expected_reason
+
+            # Imported outside_actions row must refuse replay rather than returning allow.
+            p_imp, e_imp, h_imp, k_imp = _make_pair(
+                store_world, idempotency_key="imported-oa-replay"
+            )
+        with connect(migrated_db.superuser, autocommit=False) as sconn:
+            run_sql(
+                sconn,
+                "INSERT INTO public.outside_actions "
+                "(id, owner_id, project_id, run_id, step_key, idempotency_key, caller_kind, "
+                "action_class, tool_ref, binding_id, account_id, credential_id, "
+                "envelope_sha256, envelope_object_key, grant_use_id, status, origin, "
+                "import_batch_id, imported_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'dispatched', 'import', %s, %s)",
+                [
+                    make_id("outact"),
+                    store_world.owner_id,
+                    store_world.project_id,
+                    store_world.open_run_id,
+                    p_imp.step_key,
+                    "imported-oa-replay",
+                    p_imp.caller_kind.value,
+                    p_imp.action_class.value,
+                    p_imp.tool_ref,
+                    p_imp.binding_id,
+                    store_world.bot_account_id,
+                    store_world.credential_id,
+                    h_imp,
+                    k_imp,
+                    make_id("guse"),
+                    make_id("import"),
+                    datetime.now(UTC),
+                ],
+            )
+            sconn.commit()
+        with engine.begin() as conn:
+            r_imp = authorize_outside_action(
+                conn,
+                proposal=p_imp,
+                envelope=e_imp,
+                envelope_sha256=h_imp,
+                envelope_object_key=k_imp,
+                policy_engine=_ALLOW_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert r_imp.verdict == PermissionVerdict.refuse
+            assert r_imp.reason == "outside_action_imported"
+            assert r_imp.replayed is False
+    finally:
+        engine.dispose()
+
+
+def test_concurrency_taint_vs_authorize_serialized_by_run_lock(
+    store_world: StoreWorld,
+) -> None:
+    setup_engine = create_sync(store_world.app_env)
+    try:
+        with setup_engine.begin() as conn:
+            _create_default_grant(conn, store_world, allow_when_tainted=False)
+    finally:
+        setup_engine.dispose()
+
+    barrier = threading.Barrier(2)
+
+    def _taint() -> datetime:
+        eng = create_sync(store_world.app_env)
+        try:
+            with eng.begin() as conn:
+                barrier.wait(timeout=15)
+                return mark_run_tainted(
+                    conn,
+                    project_id=store_world.project_id,
+                    run_id=store_world.open_run_id,
+                )
+        finally:
+            eng.dispose()
+
+    def _authorize() -> perm_mod.AuthorizationResult:
+        eng = create_sync(store_world.app_env)
+        try:
+            p, e, h, k = _make_pair(store_world, idempotency_key="race-taint-auth")
+            with eng.begin() as conn:
+                barrier.wait(timeout=15)
+                return authorize_outside_action(
+                    conn,
+                    proposal=p,
+                    envelope=e,
+                    envelope_sha256=h,
+                    envelope_object_key=k,
+                    policy_engine=_ALLOW_POLICY,
+                    require_unlocked=_unlocked,
+                    tool_checker=_tool_active,
+                )
+        finally:
+            eng.dispose()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_taint = pool.submit(_taint)
+        f_auth = pool.submit(_authorize)
+        tainted_at = f_taint.result(timeout=30)
+        auth_res = f_auth.result(timeout=30)
+
+    assert tainted_at is not None
+    assert auth_res.verdict in (PermissionVerdict.allow, PermissionVerdict.ask)
+    if auth_res.verdict == PermissionVerdict.ask:
+        assert auth_res.reason == "tainted_session"
