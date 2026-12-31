@@ -543,8 +543,9 @@ def export_records(
     for kind in RECORD_KINDS:
         splitter = _Splitter(kind, sink, dumper, totals, files)
         for row, nested in _stream(connection, kind, selection):
+            rendered = render_record(kind, row, nested, snapshot)
             _check_export_row(kind, row, nested)
-            splitter.add(render_record(kind, row, nested, snapshot))
+            splitter.add(rendered)
         splitter.finish()
     return files
 
