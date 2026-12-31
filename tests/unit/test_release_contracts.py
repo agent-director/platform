@@ -1757,6 +1757,8 @@ def test_integration_local_source_runs_the_same_commands_as_build_images_false(
         harness.env["FAIL_STAGE"] = "pytest"
         if image_source is not None:
             harness.env["IMAGE_SOURCE"] = image_source
+        else:
+            harness.env.pop("IMAGE_SOURCE", None)
         result = harness.run("test-integration.sh", "owned-unit")
         # The fake pytest's own status: a run that stops earlier has no full list.
         assert result.returncode == 50, result.stderr

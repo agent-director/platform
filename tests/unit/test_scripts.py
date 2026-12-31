@@ -1528,11 +1528,9 @@ def integration_run_owned_leftovers(harness: ScriptHarness) -> list[Path]:
     return list((harness.root / ".cache/integration").glob("run-owned.*"))
 
 
-def write_fake_perl(
-    harness: ScriptHarness, body: str, *, shebang: str = "/bin/sh"
-) -> None:
+def write_fake_perl(harness: ScriptHarness, body: str) -> None:
     fake_perl = harness.root / "bin" / "perl"
-    fake_perl.write_text(f"#!{shebang}\n{body}", encoding="utf-8")
+    fake_perl.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
     fake_perl.chmod(0o755)
 
 
@@ -1812,34 +1810,49 @@ def test_integration_run_owned_propagates_exec_failure_exit_codes(
     assert not integration_run_owned_leftovers(harness)
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected_code"),
+    [
+        ("split-write", 50),
+        ("unterminated-line", 1),
+    ],
+)
 def test_integration_run_owned_survives_a_timeout_inside_the_handshake(
     harness: ScriptHarness,
+    mode: str,
+    expected_code: int,
 ) -> None:
-    """A read that times out drops the bytes it already took from the FIFO."""
+    """A split handshake write recovers cleanly; an unterminated line is never accepted."""
     real_perl = shutil.which("perl")
     assert real_perl is not None
     harness.stub_deploy()
     harness.env["FAIL_STAGE"] = "pytest"
     marker = harness.root / "handshake-split.done"
-    # Split the first run_owned child's handshake write across a 1.5s gap so
-    # bash's `read -t 1` times out mid-line and drops the first byte it took.
+    # split-write pauses 1.5s mid-PID (which broke bash 3.2 `read -t 1` on a FIFO);
+    # unterminated-line writes the exact PID without a trailing newline and exits,
+    # proving partial values are never accepted even on bash 5.2+.
     wrapper = f"""\
 import os, re, sys
 from pathlib import Path
 
 args = list(sys.argv[1:])
 marker = Path({str(marker)!r})
+mode = {mode!r}
 if "-e" in args and not marker.exists():
     idx = args.index("-e")
     if idx + 1 >= len(args):
         raise SystemExit("missing -e script argument")
-    updated, count = re.subn(
-        r'print \\$fh "\\$\\$\\\\n([^"]*)"',
-        lambda m: (
+    if mode == "split-write":
+        replacement = (
             'syswrite($fh, substr("$$", 0, 1)); '
             'select(undef, undef, undef, 1.5); '
-            f'syswrite($fh, substr("$$", 1) . "\\\\n{{m.group(1)}}")'
-        ),
+            'syswrite($fh, substr("$$", 1) . "\\n")'
+        )
+    else:
+        replacement = 'syswrite($fh, "$$"); close($fh); exit 0'
+    updated, count = re.subn(
+        r'print \\$fh "\\$\\$\\\\n[^"]*"',
+        lambda _m: replacement,
         args[idx + 1],
         count=1,
     )
@@ -1849,10 +1862,17 @@ if "-e" in args and not marker.exists():
     marker.write_text("1", encoding="utf-8")
 os.execv({real_perl!r}, [{real_perl!r}, *args])
 """
-    write_fake_perl(harness, wrapper, shebang=sys.executable)
+    script = harness.root / "bin" / "fake_perl.py"
+    script.write_text(wrapper, encoding="utf-8")
+    write_fake_perl(
+        harness,
+        f'exec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n',
+    )
     result = harness.run("test-integration.sh", "owned-unit")
     assert marker.exists(), "perl wrapper never rewrote the handshake"
-    assert result.returncode == 50, result.stderr
+    assert result.returncode == expected_code, result.stderr
+    if expected_code == 1:
+        assert "Operational child was not isolated in its own group." in result.stderr
     assert not integration_run_owned_leftovers(harness)
 
 
