@@ -10,9 +10,9 @@ set -euo pipefail
 
 # Release tag and SHA-256 of the archive for each platform. The three tags of one tool
 # are always the same.
-BETTERLEAKS_DARWIN_ARM64="v1.10.1 ca91eb3b006f15478411f235b5e2712fb15cea74f6701ebadc2364efe0af1403" # betterleaks/betterleaks
-BETTERLEAKS_LINUX_X64="v1.10.1 c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e" # betterleaks/betterleaks
-BETTERLEAKS_LINUX_ARM64="v1.10.1 62a63199f9f61a6b5e5a6f58f048493db20fbc8c770014f4d903a4d97886e1bf" # betterleaks/betterleaks
+BETTERLEAKS_DARWIN_ARM64="v2.0.2 cc5d5729f1e36ea7646854a19cf48257f56b4905af91410991144cf71d8ffb89" # betterleaks/betterleaks
+BETTERLEAKS_LINUX_X64="v2.0.2 881659245b702fb12b56ebc7feaac00be47db328e532804f7cc4ebd59c1ca68a" # betterleaks/betterleaks
+BETTERLEAKS_LINUX_ARM64="v2.0.2 7176fc928c202e9073caebe390f36f69e868405752d9fa97fc09271f7f5149f3" # betterleaks/betterleaks
 PREK_DARWIN_ARM64="v0.6.1 eb5fbb30a3e66f0c574dc2aa2459151809a47c5263f9979f20a9a991036441e8" # j178/prek
 PREK_LINUX_X64="v0.6.1 4b227c3b6c6d0cba663971b1e0ad5a9c10eae0cc40bf5690778201e08be5c9b5" # j178/prek
 PREK_LINUX_ARM64="v0.6.1 482ae200b8da48dc75ce96cc139b70e67e3a0f8e3112c6e242cc0681906497ec" # j178/prek
