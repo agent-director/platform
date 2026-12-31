@@ -154,7 +154,6 @@ spec:
       ports:
         - protocol: TCP
           port: {{ include "platform.temporalPort" . }}
-    # Workers have no egress to unified-api; reopened by the internal listener, not before.
     {{- range $component := list "litellm" "langfuse" }}
     {{- if (index $.Values $component).enabled }}
     - to:

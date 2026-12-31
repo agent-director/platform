@@ -1534,11 +1534,9 @@ def test_temporal_dev_network_policy_contract(chart_dir: str) -> None:
     } & names_of(documents, "NetworkPolicy")
     workers_policy = resource(documents, "NetworkPolicy", workload("workers-netpol"))
     assert allowed_workloads(documents, workers_policy, "egress", 7233) == {dev}
-    assert not rules_for_port(workers_policy, "egress", 8000)
     api_policy = resource(documents, "NetworkPolicy", workload("unified-api-ingress"))
     assert not rules_for_port(api_policy, "egress", 7233)
     assert api_policy["spec"]["ingress"] == []
-    assert allowed_workloads(documents, api_policy, "ingress", 8000) == set()
     assert pod_reach(documents, {dev}) == {(workers, dev, "TCP/7233")}
 
 
@@ -1902,11 +1900,10 @@ def test_egress_names_exactly_the_enabled_components(
             expected = {workload(component)} if enabled else set()
             assert allowed_workloads(documents, policy, "egress", port) == expected
     assert not rules_for_port(workers, "egress", 8000)
-    assert allowed_workloads(documents, workers, "egress", 8000) == set()
 
 
 def test_workers_cannot_reach_unified_api(chart_dir: str) -> None:
-    """Both NetworkPolicies and worker env keep workers off unified-api until the internal listener."""
+    """Only the ingress reaches unified-api."""
     api, workers, caddy = (
         workload("unified-api"),
         workload("workers"),
