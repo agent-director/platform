@@ -1525,6 +1525,27 @@ def test_integration_tool_row_validator() -> None:
         )
     assert "fingerprint" not in str(exc_info.value)
 
+    secret_output_fp = tool_fingerprint(
+        DiscoveredTool.model_construct(
+            name=good["name"],
+            title=good["title"],
+            description=good["description"],
+            input_schema=good["input_schema"],
+            output_schema=secret_schema,
+            annotations=good["annotations"],
+            version=good["version"],
+        )
+    )
+    with pytest.raises(ValidationError, match=r"credential|secret") as exc_info:
+        IntegrationToolRow.model_validate(
+            {
+                **good,
+                "output_schema": secret_schema,
+                "fingerprint": secret_output_fp,
+            }
+        )
+    assert "fingerprint" not in str(exc_info.value)
+
     secret_annotations: dict[str, Any] = {"note": SECRET_VALUE}
     secret_annotations_fp = tool_fingerprint(
         DiscoveredTool.model_construct(
