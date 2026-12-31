@@ -491,6 +491,32 @@ def _stream(
         yield current, nested
 
 
+def _check_export_row(kind: RecordKind, row: Row, nested: Sequence[Row]) -> None:
+    """Refuse to export a record row that import's write-time validation would reject."""
+    try:
+        validate_row(kind.model, dict(row))
+    except RowValidationError as error:
+        raise ExportRefused(
+            f"{kind.name} holds a row that import would refuse ({error}); "
+            "use pg_dump to copy this database"
+        ) from None
+    for child in kind.children:
+        for item in nested:
+            child_values = {
+                child.parent_column: row["id"],
+                "owner_id": row["owner_id"],
+                "project_id": row["project_id"],
+                **item,
+            }
+            try:
+                validate_row(child.model, child_values)
+            except RowValidationError as error:
+                raise ExportRefused(
+                    f"{kind.name}.{child.field} holds a row that import would refuse ({error}); "
+                    "use pg_dump to copy this database"
+                ) from None
+
+
 def export_records(
     connection: Connection,
     snapshot: Snapshot,
@@ -521,7 +547,9 @@ def export_records(
     for kind in RECORD_KINDS:
         splitter = _Splitter(kind, sink, dumper, totals, files)
         for row, nested in _stream(connection, kind, selection):
-            splitter.add(render_record(kind, row, nested, snapshot))
+            rendered = render_record(kind, row, nested, snapshot)
+            _check_export_row(kind, row, nested)
+            splitter.add(rendered)
         splitter.finish()
     return files
 
