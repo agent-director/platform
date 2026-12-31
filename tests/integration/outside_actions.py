@@ -184,6 +184,13 @@ def _check_lost_answer(
             f"[{label}] gate did not look up the sent key {service.actions[0]!r} "
             f"(looked up: {service.lookup_keys!r})"
         )
+    if not supports_lookup:
+        repeated = gate.perform(action_id)
+        if repeated is not ActionStatus.NEEDS_HUMAN or service.send_calls != 1:
+            raise AssertionError(
+                f"[{label}] gate did not stay at {ActionStatus.NEEDS_HUMAN} on repeat "
+                f"(outcome={repeated!r}, send_calls={service.send_calls})"
+            )
 
 
 def _check_restore_lock(gate: OutsideGate, service: FakeOutsideService) -> None:
@@ -231,6 +238,18 @@ def _check_restore_lock(gate: OutsideGate, service: FakeOutsideService) -> None:
         raise AssertionError(
             f"[check 4: restore lock] action was duplicated after restore and unlock: "
             f"{service.actions!r}"
+        )
+    # Also verify a brand-new action after unlock actually sends when lookup returns False.
+    new_outcome = gate.perform("action-after-unlock")
+    if (
+        new_outcome is not ActionStatus.DONE
+        or service.send_calls != sends_before_restore + 1
+        or len(service.actions) != 2
+    ):
+        raise AssertionError(
+            "[check 4: restore lock] new action after unlock did not send once "
+            f"(outcome={new_outcome!r}, send_calls={service.send_calls}, "
+            f"actions={service.actions!r})"
         )
 
 

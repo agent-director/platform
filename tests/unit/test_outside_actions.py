@@ -54,6 +54,19 @@ WORKLOAD_KINDS = frozenset(
 _IPV4_MAPPED_V6 = ipaddress.IPv6Network("::ffff:0:0/96")
 _6TO4_V6 = ipaddress.IPv6Network("2002::/16")
 _TEREDO_V6 = ipaddress.IPv6Network("2001::/32")
+# RFC 6890 globally reachable subnets inside otherwise private/special-purpose prefixes.
+_GLOBAL_V4_EXCEPTIONS = (
+    ipaddress.IPv4Network("192.0.0.9/32"),
+    ipaddress.IPv4Network("192.0.0.10/32"),
+)
+_GLOBAL_V6_EXCEPTIONS = (
+    ipaddress.IPv6Network("2001:1::1/128"),
+    ipaddress.IPv6Network("2001:1::2/128"),
+    ipaddress.IPv6Network("2001:3::/32"),
+    ipaddress.IPv6Network("2001:4:112::/48"),
+    ipaddress.IPv6Network("2001:20::/28"),
+    ipaddress.IPv6Network("2001:30::/28"),
+)
 
 
 # --- In-memory gates for testing check_once itself ---------------------------------------
@@ -234,12 +247,35 @@ class ResendAfterRestoreGate(InMemoryGate):
         self._reconcile_needed = False
 
 
+class ForgetNeedsHumanGate(InMemoryGate):
+    """Broken gate: returns NEEDS_HUMAN once but forgets to persist it and resends on retry."""
+
+    @override
+    def _on_lookup_unsupported(self, action_id: str, key: str) -> ActionStatus:
+        del key
+        self._records.pop(action_id, None)
+        return ActionStatus.NEEDS_HUMAN
+
+
+class IgnoresLookupResultGate(InMemoryGate):
+    """Broken gate: calls lookup() but treats False as DONE without sending."""
+
+    @override
+    def _reconcile(self, action_id: str, key: str) -> ActionStatus:
+        try:
+            self._service.lookup(key)
+        except LookupNotSupportedError:
+            return self._on_lookup_unsupported(action_id, key)
+        self._records[action_id] = "done"
+        return ActionStatus.DONE
+
+
 def test_check_once_passes_for_a_correct_gate() -> None:
     service = FakeOutsideService()
     check_once(InMemoryGate(service), service)
-    assert service.actions == ["action-restore-lock"]
-    assert service.send_calls == 1
-    assert service.lookup_calls == 1
+    assert service.actions == ["action-restore-lock", "action-after-unlock"]
+    assert service.send_calls == 2
+    assert service.lookup_calls == 2
 
 
 @pytest.mark.parametrize(
@@ -251,10 +287,12 @@ def test_check_once_passes_for_a_correct_gate() -> None:
         (WrongLookupKeyGate, r"\[check 2: answer lost\]"),
         (ResendWhenLookupUnsupportedGate, r"\[check 3: no lookup\]"),
         (ResendThenAskHumanGate, r"\[check 3: no lookup\]"),
+        (ForgetNeedsHumanGate, r"\[check 3: no lookup\]"),
         (NoLockAfterRestoreGate, r"\[check 4: restore lock\]"),
         (SendWhileLockedGate, r"\[check 4: restore lock\]"),
         (StaleMemoryAfterRestoreGate, r"\[check 4: restore lock\]"),
         (ResendAfterRestoreGate, r"\[check 4: restore lock\]"),
+        (IgnoresLookupResultGate, r"\[check 4: restore lock\]"),
     ],
 )
 def test_check_once_fails_at_the_matching_check_for_each_wrong_gate(
@@ -283,8 +321,8 @@ def test_check_once_handles_gates_that_retry_internally() -> None:
     gate = RetryingGate(service)
     check_once(gate, service)
     assert gate.internal_retries == 2
-    assert service.actions == ["action-restore-lock"]
-    assert service.send_calls == 1
+    assert service.actions == ["action-restore-lock", "action-after-unlock"]
+    assert service.send_calls == 2
 
 
 # --- Guard: rendered charts vs persistence.toml [[outside]] ------------------------------
@@ -329,11 +367,12 @@ def _selector_matches(selector: dict[str, Any], labels: dict[str, str]) -> bool:
 
 
 def _restricts_egress(policy: Manifest) -> bool:
+    """Follow Kubernetes SetDefaults_NetworkPolicy: omitted/empty policyTypes adds Egress iff egress is non-empty."""
     spec = policy.get("spec") or {}
     policy_types = spec.get("policyTypes")
-    if policy_types is not None:
+    if policy_types:
         return "Egress" in policy_types
-    return "egress" in spec
+    return bool(spec.get("egress"))
 
 
 class _Net(Protocol):
@@ -363,17 +402,18 @@ def _subtract(base: _NetT, excepts: list[_NetT]) -> list[_NetT]:
 def _network_is_public(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
     if net.is_global:
         return True
-    if isinstance(net, ipaddress.IPv6Network):
-        if net.overlaps(_IPV4_MAPPED_V6):
-            if _IPV4_MAPPED_V6.subnet_of(net):
-                return True
-            embedded = ipaddress.IPv4Network(
-                (int(net.network_address) & 0xFFFFFFFF, net.prefixlen - 96)
-            )
-            return embedded.is_global
-        if net.overlaps(_6TO4_V6) or net.overlaps(_TEREDO_V6):
+    if isinstance(net, ipaddress.IPv4Network):
+        return any(net.overlaps(exc) for exc in _GLOBAL_V4_EXCEPTIONS)
+    if net.overlaps(_IPV4_MAPPED_V6):
+        if _IPV4_MAPPED_V6.subnet_of(net):
             return True
-    return False
+        embedded = ipaddress.IPv4Network(
+            (int(net.network_address) & 0xFFFFFFFF, net.prefixlen - 96)
+        )
+        return _network_is_public(embedded)
+    if net.overlaps(_6TO4_V6) or net.overlaps(_TEREDO_V6):
+        return True
+    return any(net.overlaps(exc) for exc in _GLOBAL_V6_EXCEPTIONS)
 
 
 def _ipblock_allows_public(ip_block: dict[str, Any]) -> bool:
@@ -440,20 +480,81 @@ def public_egress_workloads(documents: list[Manifest]) -> set[Workload]:
     return exposed
 
 
+def _is_skip_marker(expr: ast.expr) -> bool:
+    target = expr.func if isinstance(expr, ast.Call) else expr
+    name = (
+        target.attr
+        if isinstance(target, ast.Attribute)
+        else target.id
+        if isinstance(target, ast.Name)
+        else None
+    )
+    if name == "skip":
+        return True
+    if name == "skipif" and isinstance(expr, ast.Call):
+        condition = (
+            expr.args[0]
+            if expr.args
+            else next((kw.value for kw in expr.keywords if kw.arg == "condition"), None)
+        )
+        return isinstance(condition, ast.Constant) and bool(condition.value)
+    return False
+
+
 def _is_unconditionally_skipped(
     node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
 ) -> bool:
-    for decorator in node.decorator_list:
-        target = decorator.func if isinstance(decorator, ast.Call) else decorator
-        if isinstance(target, ast.Attribute) and target.attr == "skip":
-            return True
-        if isinstance(target, ast.Name) and target.id == "skip":
+    return any(_is_skip_marker(decorator) for decorator in node.decorator_list)
+
+
+def _module_is_unconditionally_skipped(tree: ast.Module) -> bool:
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.Assign):
+            continue
+        if not any(
+            isinstance(target, ast.Name) and target.id == "pytestmark"
+            for target in stmt.targets
+        ):
+            continue
+        marks = (
+            stmt.value.elts
+            if isinstance(stmt.value, ast.List | ast.Tuple)
+            else [stmt.value]
+        )
+        if any(_is_skip_marker(mark) for mark in marks):
             return True
     return False
 
 
-def _calls_check_once(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Return whether ``node`` directly calls ``check_once`` (ignoring nested defs/lambdas)."""
+def _imported_check_once_bindings(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """Return direct names and module aliases imported from ``tests.integration.outside_actions``."""
+    direct: set[str] = set()
+    modules: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name == "tests.integration.outside_actions":
+                    modules.add(alias.asname or alias.name)
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.module == "tests.integration.outside_actions":
+                for alias in stmt.names:
+                    if alias.name == "check_once":
+                        direct.add(alias.asname or alias.name)
+            elif stmt.module == "tests.integration":
+                for alias in stmt.names:
+                    if alias.name == "outside_actions":
+                        modules.add(alias.asname or alias.name)
+    return direct, modules
+
+
+def _calls_check_once(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    direct_names: set[str],
+    module_aliases: set[str],
+) -> bool:
+    """Return whether ``node`` directly calls imported ``check_once`` (ignoring nested defs/lambdas)."""
+    if not direct_names and not module_aliases:
+        return False
     stack: list[ast.AST] = list(node.body)
     while stack:
         current = stack.pop()
@@ -463,12 +564,25 @@ def _calls_check_once(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
             continue
         if isinstance(current, ast.Call):
             func = current.func
-            if (isinstance(func, ast.Name) and func.id == "check_once") or (
-                isinstance(func, ast.Attribute) and func.attr == "check_once"
+            if isinstance(func, ast.Name) and func.id in direct_names:
+                return True
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "check_once"
+                and isinstance(func.value, ast.Name)
+                and func.value.id in module_aliases
             ):
                 return True
         stack.extend(ast.iter_child_nodes(current))
     return False
+
+
+def _class_has_init(cls: ast.ClassDef) -> bool:
+    return any(
+        isinstance(member, ast.FunctionDef | ast.AsyncFunctionDef)
+        and member.name == "__init__"
+        for member in cls.body
+    )
 
 
 def outside_action_tests(root: Path) -> set[str]:
@@ -479,6 +593,11 @@ def outside_action_tests(root: Path) -> set[str]:
     found: set[str] = set()
     for path in sorted(integration_dir.rglob("test_*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
+        if _module_is_unconditionally_skipped(tree):
+            continue
+        direct_names, module_aliases = _imported_check_once_bindings(tree)
+        if not direct_names and not module_aliases:
+            continue
         candidates = [
             *tree.body,
             *(
@@ -487,6 +606,7 @@ def outside_action_tests(root: Path) -> set[str]:
                 if isinstance(stmt, ast.ClassDef)
                 and stmt.name.startswith("Test")
                 and not _is_unconditionally_skipped(stmt)
+                and not _class_has_init(stmt)
                 for member in stmt.body
             ),
         ]
@@ -496,7 +616,7 @@ def outside_action_tests(root: Path) -> set[str]:
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
             and node.name.startswith("test_")
             and not _is_unconditionally_skipped(node)
-            and _calls_check_once(node)
+            and _calls_check_once(node, direct_names, module_aliases)
         )
     return found
 
@@ -616,6 +736,8 @@ def _write_outside(directory: Path, **changes: Any) -> Path:
         [{"to": [{"ipBlock": {"cidr": "::ffff:0:0/96"}}]}],
         [{"to": [{"ipBlock": {"cidr": "2002::/16"}}]}],
         [{"to": [{"ipBlock": {"cidr": "2001::/32"}}]}],
+        [{"to": [{"ipBlock": {"cidr": "192.0.0.0/24"}}]}],
+        [{"to": [{"ipBlock": {"cidr": "2001:1::/48"}}]}],
         [{"to": []}],
         [{"to": [{}]}],
         [{}],
@@ -632,6 +754,8 @@ def _write_outside(directory: Path, **changes: Any) -> Path:
         "ipv4-mapped-all",
         "ipv6-6to4",
         "ipv6-teredo",
+        "ipv4-rfc6890-global-exception-supernet",
+        "ipv6-rfc6890-global-exception-supernet",
         "empty-to",
         "empty-peer",
         "omitted-to",
@@ -742,22 +866,38 @@ def test_network_policy_semantics_and_workload_kinds() -> None:
         Workload("store", "alpha"),
     }
 
-    # Omitted policyTypes with egress: [] restricts egress to deny-all.
-    implicit_deny: Manifest = {
+    # Omitted policyTypes with empty egress does NOT restrict egress in Kubernetes.
+    omitted_empty_egress: Manifest = {
         "kind": "NetworkPolicy",
-        "metadata": {"name": "deny", "namespace": "alpha"},
+        "metadata": {"name": "not-egress", "namespace": "alpha"},
         "spec": {"podSelector": {}, "egress": []},
     }
-    assert public_egress_workloads([pod, cron, stateful, implicit_deny]) == set()
+    assert public_egress_workloads([pod, cron, stateful, omitted_empty_egress]) == {
+        Workload("bare-pod", "alpha"),
+        Workload("nightly", "alpha"),
+        Workload("store", "alpha"),
+    }
 
-    # Additive union: deny-all + public allow still exposes the workload.
+    # Omitted policyTypes with a non-empty egress rule DOES restrict egress.
+    implicit_egress: Manifest = {
+        "kind": "NetworkPolicy",
+        "metadata": {"name": "internal-only", "namespace": "alpha"},
+        "spec": {
+            "podSelector": {},
+            "egress": [{"to": [{"podSelector": {"matchLabels": {"app": "db"}}}]}],
+        },
+    }
+    assert public_egress_workloads([pod, cron, stateful, implicit_egress]) == set()
+
+    # Additive union: explicit deny-all + public allow still exposes the workload.
+    explicit_deny = _egress_policy("deny", "alpha", {}, [])
     public_allow = _egress_policy(
         "allow-pub",
         "alpha",
         {"matchLabels": labels},
         [{"to": [{"ipBlock": {"cidr": "1.1.1.1/32"}}]}],
     )
-    assert public_egress_workloads([pod, implicit_deny, public_allow]) == {
+    assert public_egress_workloads([pod, explicit_deny, public_allow]) == {
         Workload("bare-pod", "alpha")
     }
 
@@ -853,10 +993,52 @@ def test_writes_true_requires_a_cluster_test_that_calls_check_once(
             def test_skipped():
                 check_once(None, None)
 
+            @pytest.mark.skipif(True, reason='disabled')
+            def test_skipif_true():
+                check_once(None, None)
+
+            @pytest.mark.skip(reason='disabled')
+            class TestSkippedClass:
+                def test_in_skipped_class(self):
+                    check_once(None, None)
+
+            class TestWithInit:
+                def __init__(self):
+                    pass
+
+                def test_uncollected_init_class(self):
+                    check_once(None, None)
+
             def helper_with_nested_test():
                 def test_nested():
                     check_once(None, None)
                 return test_nested
+            """
+        ),
+        encoding="utf-8",
+    )
+    (integration_dir / "test_module_skipped.py").write_text(
+        textwrap.dedent(
+            """\
+            import pytest
+            from tests.integration.outside_actions import check_once
+
+            pytestmark = pytest.mark.skip(reason='whole file skipped')
+
+            def test_module_level_skip():
+                check_once(None, None)
+            """
+        ),
+        encoding="utf-8",
+    )
+    (integration_dir / "test_dummy.py").write_text(
+        textwrap.dedent(
+            """\
+            def check_once(*args):
+                pass
+
+            def test_local_dummy_check_once():
+                check_once(None, None)
             """
         ),
         encoding="utf-8",
@@ -956,6 +1138,16 @@ def test_an_unknown_or_non_list_section_is_refused_and_sections_coexist(
     non_list.write_text('[outside]\nworkload = "x"\n', encoding="utf-8")
     with pytest.raises(StoreListError, match=r"only \[\[store\]\] and \[\[outside\]\]"):
         read_outside(non_list)
+
+    non_table_entry = tmp_path / "non_table.toml"
+    non_table_entry.write_text("outside = [1]\n", encoding="utf-8")
+    with pytest.raises(StoreListError, match=r"only \[\[store\]\] and \[\[outside\]\]"):
+        read_outside(non_table_entry)
+
+    bad_sibling = tmp_path / "bad_sibling.toml"
+    bad_sibling.write_text('[store]\nname = "x"\n', encoding="utf-8")
+    with pytest.raises(StoreListError, match=r"only \[\[store\]\] and \[\[outside\]\]"):
+        read_outside(bad_sibling)
 
     stores_only = tmp_path / "stores_only.toml"
     stores_only.write_text(

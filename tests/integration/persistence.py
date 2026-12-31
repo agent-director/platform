@@ -122,11 +122,14 @@ def _read_section(
     duplicate_noun: str,
 ) -> list[_EntryT]:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
-    items = data.get(section, [])
-    if set(data) - ALLOWED_SECTIONS or not isinstance(items, list):
+    if set(data) - ALLOWED_SECTIONS or any(
+        not isinstance(value, list) or not all(isinstance(item, dict) for item in value)
+        for value in data.values()
+    ):
         raise StoreListError(
             f"{path.name}: only [[store]] and [[outside]] entries are allowed"
         )
+    items: list[dict[str, Any]] = data.get(section, [])
     entries = [
         parse(
             f"{path.name}: [[{section}]] #{index} ({item.get(label_field, f'no {label_field}')})",
