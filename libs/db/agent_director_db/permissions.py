@@ -389,6 +389,8 @@ def _revalidate_model(model_cls: type[_ModelT], value: object) -> _ModelT | None
     try:
         if value.__pydantic_extra__:
             return None
+        if set(value.__dict__) - set(model_cls.model_fields):
+            return None
         return model_cls.model_validate(value.model_dump(mode="python"))
     except (ValidationError, ValueError, TypeError, AttributeError):
         return None
@@ -1817,12 +1819,9 @@ def decide_permission_request(
     resolved_grant_class: ActionClass | None = None
     if validated_spec is not None:
         resolved_grant_class = _validate_grantable_action_class(initial["action_class"])
-        if validated_spec.allow_when_tainted and not may_opt_in_when_tainted(
-            resolved_grant_class
-        ):
-            raise PermissionValidationError(
-                "action class does not allow allow_when_tainted"
-            )
+        _validate_allow_when_tainted(
+            validated_spec.allow_when_tainted, resolved_grant_class
+        )
 
     owner_id = initial["owner_id"]
     project_id = initial["project_id"]
@@ -2087,35 +2086,64 @@ def inherit_parent_taint(
         raise PermissionValidationError("child run cannot inherit taint from itself")
 
     runs_t = _table(Run)
-    # Lock parent FOR SHARE before child FOR UPDATE, matching runs_inherit_parent_taint.
-    parent_row = (
-        conn.execute(
-            select(runs_t.c.id, runs_t.c.tainted_at)
-            .where(runs_t.c.project_id == project_id, runs_t.c.id == parent_run_id)
-            .with_for_update(read=True)
-        )
-        .mappings()
-        .first()
-    )
-    if parent_row is None:
-        raise PermissionNotFoundError("parent run not found in project")
-
-    child_row = (
-        conn.execute(
-            select(
-                runs_t.c.id,
-                runs_t.c.owner_id,
-                runs_t.c.parent_run_id,
-                runs_t.c.tainted_at,
+    # Lock parent (FOR SHARE) and child (FOR UPDATE) in ascending id order to avoid
+    # AB-BA deadlocks with run_store.interrupt_open_runs (ORDER BY runs.id FOR UPDATE).
+    if parent_run_id < child_run_id:
+        parent_row = (
+            conn.execute(
+                select(runs_t.c.id, runs_t.c.tainted_at)
+                .where(runs_t.c.project_id == project_id, runs_t.c.id == parent_run_id)
+                .with_for_update(read=True)
             )
-            .where(runs_t.c.project_id == project_id, runs_t.c.id == child_run_id)
-            .with_for_update()
+            .mappings()
+            .first()
         )
-        .mappings()
-        .first()
-    )
-    if child_row is None:
-        raise PermissionNotFoundError("child run not found in project")
+        if parent_row is None:
+            raise PermissionNotFoundError("parent run not found in project")
+        child_row = (
+            conn.execute(
+                select(
+                    runs_t.c.id,
+                    runs_t.c.owner_id,
+                    runs_t.c.parent_run_id,
+                    runs_t.c.tainted_at,
+                )
+                .where(runs_t.c.project_id == project_id, runs_t.c.id == child_run_id)
+                .with_for_update()
+            )
+            .mappings()
+            .first()
+        )
+        if child_row is None:
+            raise PermissionNotFoundError("child run not found in project")
+    else:
+        child_row = (
+            conn.execute(
+                select(
+                    runs_t.c.id,
+                    runs_t.c.owner_id,
+                    runs_t.c.parent_run_id,
+                    runs_t.c.tainted_at,
+                )
+                .where(runs_t.c.project_id == project_id, runs_t.c.id == child_run_id)
+                .with_for_update()
+            )
+            .mappings()
+            .first()
+        )
+        if child_row is None:
+            raise PermissionNotFoundError("child run not found in project")
+        parent_row = (
+            conn.execute(
+                select(runs_t.c.id, runs_t.c.tainted_at)
+                .where(runs_t.c.project_id == project_id, runs_t.c.id == parent_run_id)
+                .with_for_update(read=True)
+            )
+            .mappings()
+            .first()
+        )
+        if parent_row is None:
+            raise PermissionNotFoundError("parent run not found in project")
     if child_row["parent_run_id"] != parent_run_id:
         raise PermissionValidationError("child run does not descend from parent run")
 
@@ -2320,7 +2348,12 @@ def _record_refused_outside_action(
         run_id=ctx.proposal.run_id,
         idempotency_key=ctx.proposal.idempotency_key,
     )
-    if existing is None or existing["status"] != "refused":
+    if (
+        existing is None
+        or existing["status"] != "refused"
+        or existing["origin"] != "native"
+        or not _outside_action_matches(existing, ctx)
+    ):
         return (None, None, None)
     return (
         cast("str", existing["id"]),
@@ -2694,9 +2727,18 @@ def _create_or_load_permission_request(
             error_code="invalid_request_reason",
             policy_remedy_notice=policy_remedy_notice,
         )
-    target_json, suggested_json = _serialize_request_jsonb(
-        ctx.proposal.target, ctx.proposal.suggested_grant
-    )
+    try:
+        target_json, suggested_json = _serialize_request_jsonb(
+            ctx.proposal.target, ctx.proposal.suggested_grant
+        )
+    except PermissionValidationError:
+        return _refuse_with_record(
+            conn,
+            ctx,
+            reason="invalid_request_payload",
+            error_code="invalid_request_payload",
+            policy_remedy_notice=policy_remedy_notice,
+        )
     pr_t = _table(PermissionRequest)
     req_id = make_id("permreq")
     inserted_id = conn.execute(
