@@ -53,7 +53,10 @@ class FakeOutsideService:
     actions: list[str] = field(default_factory=list)
     lookup_keys: list[str] = field(default_factory=list)
     send_calls: int = 0
-    lookup_calls: int = 0
+
+    @property
+    def lookup_calls(self) -> int:
+        return len(self.lookup_keys)
 
     def reset_for_check(
         self, *, supports_lookup: bool = True, lose_next_answer: bool = False
@@ -63,7 +66,6 @@ class FakeOutsideService:
         self.actions.clear()
         self.lookup_keys.clear()
         self.send_calls = 0
-        self.lookup_calls = 0
 
     def send(self, key: str) -> str:
         """Accept an outside action keyed by ``key``.
@@ -81,7 +83,6 @@ class FakeOutsideService:
 
     def lookup(self, key: str) -> bool:
         """Return whether ``key`` was already accepted by the service."""
-        self.lookup_calls += 1
         self.lookup_keys.append(key)
         if not self.supports_lookup:
             raise LookupNotSupportedError("service does not offer lookup")

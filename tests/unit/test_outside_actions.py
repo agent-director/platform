@@ -11,6 +11,7 @@
 import ast
 import copy
 import ipaddress
+import textwrap
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Protocol, Self, TypeVar, override
@@ -382,14 +383,18 @@ def _ipblock_allows_public(ip_block: dict[str, Any]) -> bool:
         for item in (ip_block.get("except") or [])
     ]
     if isinstance(cidr, ipaddress.IPv4Network):
-        same_family = [
-            item for item in excepts if isinstance(item, ipaddress.IPv4Network)
-        ]
-        return any(_network_is_public(net) for net in _subtract(cidr, same_family))
-    same_family_v6 = [
-        item for item in excepts if isinstance(item, ipaddress.IPv6Network)
-    ]
-    return any(_network_is_public(net) for net in _subtract(cidr, same_family_v6))
+        remaining: list[ipaddress.IPv4Network] | list[ipaddress.IPv6Network] = (
+            _subtract(
+                cidr,
+                [item for item in excepts if isinstance(item, ipaddress.IPv4Network)],
+            )
+        )
+    else:
+        remaining = _subtract(
+            cidr,
+            [item for item in excepts if isinstance(item, ipaddress.IPv6Network)],
+        )
+    return any(_network_is_public(net) for net in remaining)
 
 
 def _egress_rule_allows_public(rule: dict[str, Any]) -> bool:
@@ -474,27 +479,25 @@ def outside_action_tests(root: Path) -> set[str]:
     found: set[str] = set()
     for path in sorted(integration_dir.rglob("test_*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        for stmt in tree.body:
-            if (
-                isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef)
-                and stmt.name.startswith("test_")
-                and not _is_unconditionally_skipped(stmt)
-                and _calls_check_once(stmt)
-            ):
-                found.add(stmt.name)
-            elif (
-                isinstance(stmt, ast.ClassDef)
+        candidates = [
+            *tree.body,
+            *(
+                member
+                for stmt in tree.body
+                if isinstance(stmt, ast.ClassDef)
                 and stmt.name.startswith("Test")
                 and not _is_unconditionally_skipped(stmt)
-            ):
-                for member in stmt.body:
-                    if (
-                        isinstance(member, ast.FunctionDef | ast.AsyncFunctionDef)
-                        and member.name.startswith("test_")
-                        and not _is_unconditionally_skipped(member)
-                        and _calls_check_once(member)
-                    ):
-                        found.add(member.name)
+                for member in stmt.body
+            ),
+        ]
+        found.update(
+            node.name
+            for node in candidates
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+            and node.name.startswith("test_")
+            and not _is_unconditionally_skipped(node)
+            and _calls_check_once(node)
+        )
     return found
 
 
@@ -818,32 +821,44 @@ def test_writes_true_requires_a_cluster_test_that_calls_check_once(
     integration_dir = tmp_path / OUTSIDE_TEST_DIRECTORY / "sub"
     integration_dir.mkdir(parents=True)
     (integration_dir / "test_notifier.py").write_text(
-        "import pytest\n"
-        "from tests.integration import outside_actions\n"
-        "from tests.integration.outside_actions import check_once\n\n"
-        "def test_calls_directly():\n"
-        "    check_once(None, None)\n\n"
-        "def test_calls_via_module():\n"
-        "    outside_actions.check_once(None, None)\n\n"
-        "class TestNotifier:\n"
-        "    def test_in_test_class(self):\n"
-        "        check_once(None, None)\n\n"
-        "class HelperClass:\n"
-        "    def test_in_non_test_class(self):\n"
-        "        check_once(None, None)\n\n"
-        "def test_only_mentions_name():\n"
-        "    return 'check_once'\n\n"
-        "def test_only_in_uncalled_inner():\n"
-        "    def unused():\n"
-        "        check_once(None, None)\n"
-        "    return unused\n\n"
-        "@pytest.mark.skip(reason='disabled')\n"
-        "def test_skipped():\n"
-        "    check_once(None, None)\n\n"
-        "def helper_with_nested_test():\n"
-        "    def test_nested():\n"
-        "        check_once(None, None)\n"
-        "    return test_nested\n",
+        textwrap.dedent(
+            """\
+            import pytest
+            from tests.integration import outside_actions
+            from tests.integration.outside_actions import check_once
+
+            def test_calls_directly():
+                check_once(None, None)
+
+            def test_calls_via_module():
+                outside_actions.check_once(None, None)
+
+            class TestNotifier:
+                def test_in_test_class(self):
+                    check_once(None, None)
+
+            class HelperClass:
+                def test_in_non_test_class(self):
+                    check_once(None, None)
+
+            def test_only_mentions_name():
+                return 'check_once'
+
+            def test_only_in_uncalled_inner():
+                def unused():
+                    check_once(None, None)
+                return unused
+
+            @pytest.mark.skip(reason='disabled')
+            def test_skipped():
+                check_once(None, None)
+
+            def helper_with_nested_test():
+                def test_nested():
+                    check_once(None, None)
+                return test_nested
+            """
+        ),
         encoding="utf-8",
     )
     discovered = outside_action_tests(tmp_path)
