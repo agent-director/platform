@@ -328,17 +328,18 @@ def test_check_once_handles_gates_that_retry_internally() -> None:
 # --- Guard: rendered charts vs persistence.toml [[outside]] ------------------------------
 
 
-def _workload_pod_labels(document: Manifest) -> dict[str, str] | None:
+def _workload_pod_template(document: Manifest) -> Manifest | None:
     kind = document["kind"]
     if kind not in WORKLOAD_KINDS:
         return None
     if kind == "Pod":
-        return dict(document.get("metadata", {}).get("labels") or {})
+        return {
+            "metadata": document.get("metadata") or {},
+            "spec": document.get("spec") or {},
+        }
     if kind == "CronJob":
-        template = document["spec"]["jobTemplate"]["spec"]["template"]
-    else:
-        template = document["spec"]["template"]
-    return dict(template.get("metadata", {}).get("labels") or {})
+        return document["spec"]["jobTemplate"]["spec"]["template"]
+    return document["spec"]["template"]
 
 
 def _selector_matches(selector: dict[str, Any], labels: dict[str, str]) -> bool:
@@ -459,11 +460,16 @@ def public_egress_workloads(documents: list[Manifest]) -> set[Workload]:
 
     exposed: set[Workload] = set()
     for document in documents:
-        labels = _workload_pod_labels(document)
-        if labels is None:
+        template = _workload_pod_template(document)
+        if template is None:
             continue
         namespace = document["metadata"]["namespace"]
         name = document["metadata"]["name"]
+        # NetworkPolicies do not restrict pods running in the host network namespace.
+        if (template.get("spec") or {}).get("hostNetwork"):
+            exposed.add(Workload(name, namespace))
+            continue
+        labels = dict((template.get("metadata") or {}).get("labels") or {})
         matching = [
             policy
             for policy in egress_policies.get(namespace, [])
@@ -507,23 +513,40 @@ def _is_unconditionally_skipped(
     return any(_is_skip_marker(decorator) for decorator in node.decorator_list)
 
 
-def _module_is_unconditionally_skipped(tree: ast.Module) -> bool:
-    for stmt in tree.body:
-        if not isinstance(stmt, ast.Assign):
-            continue
-        if not any(
-            isinstance(target, ast.Name) and target.id == "pytestmark"
-            for target in stmt.targets
+def _body_is_unconditionally_skipped(body: list[ast.stmt]) -> bool:
+    for stmt in body:
+        value: ast.expr | None = None
+        if (
+            isinstance(stmt, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "pytestmark"
+                for target in stmt.targets
+            )
+            or (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "pytestmark"
+            )
         ):
+            value = stmt.value
+        if value is None:
             continue
-        marks = (
-            stmt.value.elts
-            if isinstance(stmt.value, ast.List | ast.Tuple)
-            else [stmt.value]
-        )
+        marks = value.elts if isinstance(value, ast.List | ast.Tuple) else [value]
         if any(_is_skip_marker(mark) for mark in marks):
             return True
     return False
+
+
+def _dotted_name(expr: ast.expr) -> str | None:
+    parts: list[str] = []
+    current: ast.expr = expr
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if not isinstance(current, ast.Name):
+        return None
+    parts.append(current.id)
+    return ".".join(reversed(parts))
 
 
 def _imported_check_once_bindings(tree: ast.Module) -> tuple[set[str], set[str]]:
@@ -553,8 +576,6 @@ def _calls_check_once(
     module_aliases: set[str],
 ) -> bool:
     """Return whether ``node`` directly calls imported ``check_once`` (ignoring nested defs/lambdas)."""
-    if not direct_names and not module_aliases:
-        return False
     stack: list[ast.AST] = list(node.body)
     while stack:
         current = stack.pop()
@@ -569,20 +590,37 @@ def _calls_check_once(
             if (
                 isinstance(func, ast.Attribute)
                 and func.attr == "check_once"
-                and isinstance(func.value, ast.Name)
-                and func.value.id in module_aliases
+                and _dotted_name(func.value) in module_aliases
             ):
                 return True
         stack.extend(ast.iter_child_nodes(current))
     return False
 
 
-def _class_has_init(cls: ast.ClassDef) -> bool:
-    return any(
-        isinstance(member, ast.FunctionDef | ast.AsyncFunctionDef)
-        and member.name == "__init__"
-        for member in cls.body
-    )
+def _class_is_collectable(cls: ast.ClassDef) -> bool:
+    if (
+        not cls.name.startswith("Test")
+        or _is_unconditionally_skipped(cls)
+        or _body_is_unconditionally_skipped(cls.body)
+    ):
+        return False
+    for member in cls.body:
+        if (
+            isinstance(member, ast.FunctionDef | ast.AsyncFunctionDef)
+            and member.name == "__init__"
+        ):
+            return False
+        if (
+            isinstance(member, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "__test__"
+                for target in member.targets
+            )
+            and isinstance(member.value, ast.Constant)
+            and member.value.value is False
+        ):
+            return False
+    return True
 
 
 def outside_action_tests(root: Path) -> set[str]:
@@ -593,7 +631,7 @@ def outside_action_tests(root: Path) -> set[str]:
     found: set[str] = set()
     for path in sorted(integration_dir.rglob("test_*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
-        if _module_is_unconditionally_skipped(tree):
+        if _body_is_unconditionally_skipped(tree.body):
             continue
         direct_names, module_aliases = _imported_check_once_bindings(tree)
         if not direct_names and not module_aliases:
@@ -603,10 +641,7 @@ def outside_action_tests(root: Path) -> set[str]:
             *(
                 member
                 for stmt in tree.body
-                if isinstance(stmt, ast.ClassDef)
-                and stmt.name.startswith("Test")
-                and not _is_unconditionally_skipped(stmt)
-                and not _class_has_init(stmt)
+                if isinstance(stmt, ast.ClassDef) and _class_is_collectable(stmt)
                 for member in stmt.body
             ),
         ]
@@ -901,6 +936,21 @@ def test_network_policy_semantics_and_workload_kinds() -> None:
         Workload("bare-pod", "alpha")
     }
 
+    # hostNetwork pods bypass NetworkPolicy even when a deny-all policy matches.
+    host_net: Manifest = {
+        "kind": "Deployment",
+        "metadata": {"name": "host-agent", "namespace": "alpha"},
+        "spec": {
+            "template": {
+                "metadata": {"labels": labels},
+                "spec": {"hostNetwork": True, "containers": []},
+            }
+        },
+    }
+    assert public_egress_workloads([host_net, explicit_deny]) == {
+        Workload("host-agent", "alpha")
+    }
+
 
 def test_network_policy_is_scoped_to_its_namespace_and_handles_match_expressions() -> (
     None
@@ -964,6 +1014,7 @@ def test_writes_true_requires_a_cluster_test_that_calls_check_once(
         textwrap.dedent(
             """\
             import pytest
+            import tests.integration.outside_actions
             from tests.integration import outside_actions
             from tests.integration.outside_actions import check_once
 
@@ -972,6 +1023,9 @@ def test_writes_true_requires_a_cluster_test_that_calls_check_once(
 
             def test_calls_via_module():
                 outside_actions.check_once(None, None)
+
+            def test_calls_via_dotted_module():
+                tests.integration.outside_actions.check_once(None, None)
 
             class TestNotifier:
                 def test_in_test_class(self):
@@ -1002,6 +1056,18 @@ def test_writes_true_requires_a_cluster_test_that_calls_check_once(
                 def test_in_skipped_class(self):
                     check_once(None, None)
 
+            class TestClassPytestmarkSkipped:
+                pytestmark = pytest.mark.skip(reason='disabled')
+
+                def test_in_class_pytestmark_skipped(self):
+                    check_once(None, None)
+
+            class TestOptOut:
+                __test__ = False
+
+                def test_opted_out_class(self):
+                    check_once(None, None)
+
             class TestWithInit:
                 def __init__(self):
                     pass
@@ -1023,7 +1089,7 @@ def test_writes_true_requires_a_cluster_test_that_calls_check_once(
             import pytest
             from tests.integration.outside_actions import check_once
 
-            pytestmark = pytest.mark.skip(reason='whole file skipped')
+            pytestmark: object = pytest.mark.skip(reason='whole file skipped')
 
             def test_module_level_skip():
                 check_once(None, None)
@@ -1047,6 +1113,7 @@ def test_writes_true_requires_a_cluster_test_that_calls_check_once(
     assert discovered == {
         "test_calls_directly",
         "test_calls_via_module",
+        "test_calls_via_dotted_module",
         "test_in_test_class",
     }
 
