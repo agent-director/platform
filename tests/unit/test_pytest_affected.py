@@ -9,6 +9,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -688,18 +689,107 @@ def test_nx_get_files_using_base_and_head_ignores_dirty_and_tracks_renames_delet
     assert "untracked.txt" not in files
 
 
+def _iter_module_level_stmts(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    """Flatten top-level statements while skipping function and class bodies."""
+    result: list[ast.stmt] = []
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        result.append(stmt)
+        if isinstance(stmt, ast.If):
+            result.extend(_iter_module_level_stmts(stmt.body))
+            result.extend(_iter_module_level_stmts(stmt.orelse))
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            result.extend(_iter_module_level_stmts(stmt.body))
+            result.extend(_iter_module_level_stmts(stmt.orelse))
+            result.extend(_iter_module_level_stmts(stmt.finalbody))
+            for handler in stmt.handlers:
+                result.extend(_iter_module_level_stmts(handler.body))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            result.extend(_iter_module_level_stmts(stmt.body))
+    return result
+
+
+def _eval_path_file_expr(node: ast.expr, current: Path) -> Path | None:
+    """Resolve `Path(__file__)` / `.resolve()` / `.parent` / `.parents[N]` / `/` chains."""
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "Path"
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == "__file__"
+    ):
+        return current
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "resolve"
+        and not node.args
+    ):
+        base = _eval_path_file_expr(node.func.value, current)
+        return base.resolve() if base is not None else None
+    if isinstance(node, ast.Attribute) and node.attr == "parent":
+        base = _eval_path_file_expr(node.value, current)
+        return base.parent if base is not None else None
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "parents"
+        and isinstance(node.slice, ast.Constant)
+        and isinstance(node.slice.value, int)
+    ):
+        base = _eval_path_file_expr(node.value.value, current)
+        if base is not None and 0 <= node.slice.value < len(base.parents):
+            return base.parents[node.slice.value]
+    if (
+        isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.Div)
+        and isinstance(node.right, ast.Constant)
+        and isinstance(node.right.value, str)
+    ):
+        base = _eval_path_file_expr(node.left, current)
+        return base / node.right.value if base is not None else None
+    return None
+
+
 def _discover_root_conftest_shared_inputs() -> set[str]:
     """Derive every repo file loaded at import time by root `conftest.py` and its plugins."""
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    raw_pythonpath = (
+        pyproject.get("tool", {})
+        .get("pytest", {})
+        .get("ini_options", {})
+        .get("pythonpath", ["."])
+    )
+    search_roots = [(ROOT / entry).resolve() for entry in raw_pythonpath]
+
     discovered: set[str] = {"conftest.py"}
     queue: list[Path] = [ROOT / "conftest.py"]
     visited: set[Path] = set()
 
-    def _module_to_path(module_name: str) -> Path | None:
-        rel = Path(*module_name.split("."))
-        for candidate in (ROOT / f"{rel}.py", ROOT / rel / "__init__.py"):
-            if candidate.is_file():
-                return candidate
-        return None
+    def _resolve_module(module_name: str, base_dirs: list[Path]) -> list[Path]:
+        parts = [p for p in module_name.split(".") if p]
+        if not parts:
+            return []
+        for root_dir in base_dirs:
+            found: list[Path] = []
+            for depth in range(1, len(parts)):
+                pkg_init = root_dir.joinpath(*parts[:depth], "__init__.py")
+                if pkg_init.is_file() and pkg_init.is_relative_to(ROOT):
+                    found.append(pkg_init)
+            leaf_py = root_dir.joinpath(*parts).with_suffix(".py")
+            leaf_init = root_dir.joinpath(*parts, "__init__.py")
+            for leaf in (leaf_py, leaf_init):
+                if leaf.is_file() and leaf.is_relative_to(ROOT):
+                    found.append(leaf)
+                    return found
+        return []
+
+    def _record(paths: list[Path]) -> None:
+        for target in paths:
+            discovered.add(target.relative_to(ROOT).as_posix())
+            queue.append(target)
 
     while queue:
         current = queue.pop()
@@ -707,47 +797,49 @@ def _discover_root_conftest_shared_inputs() -> set[str]:
             continue
         visited.add(current)
         tree = ast.parse(current.read_text(encoding="utf-8"), filename=str(current))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    target = _module_to_path(alias.name)
-                    if target is not None:
-                        discovered.add(target.relative_to(ROOT).as_posix())
-                        queue.append(target)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                target = _module_to_path(node.module)
-                if target is not None:
-                    discovered.add(target.relative_to(ROOT).as_posix())
-                    queue.append(target)
-            elif isinstance(node, ast.Assign):
-                for lhs in node.targets:
+        for stmt in _iter_module_level_stmts(tree.body):
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    _record(_resolve_module(alias.name, search_roots))
+            elif isinstance(stmt, ast.ImportFrom):
+                if stmt.level > 0:
+                    rel_base = current.parent
+                    for _ in range(stmt.level - 1):
+                        rel_base = rel_base.parent
+                    bases = [rel_base]
+                else:
+                    bases = search_roots
+                mod = stmt.module or ""
+                if mod:
+                    _record(_resolve_module(mod, bases))
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        continue
+                    sub = f"{mod}.{alias.name}" if mod else alias.name
+                    _record(_resolve_module(sub, bases))
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                targets = (
+                    stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                )
+                is_plugins = any(
+                    isinstance(t, ast.Name) and t.id == "pytest_plugins"
+                    for t in targets
+                )
+                val = stmt.value
+                if is_plugins and val is not None:
+                    elts = val.elts if isinstance(val, (ast.List, ast.Tuple)) else [val]
+                    for elt in elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            _record(_resolve_module(elt.value, search_roots))
+            for subnode in ast.walk(stmt):
+                if isinstance(subnode, ast.BinOp) and isinstance(subnode.op, ast.Div):
+                    resolved = _eval_path_file_expr(subnode, current)
                     if (
-                        isinstance(lhs, ast.Name)
-                        and lhs.id == "pytest_plugins"
-                        and isinstance(node.value, (ast.List, ast.Tuple))
+                        resolved is not None
+                        and resolved.is_file()
+                        and resolved.is_relative_to(ROOT)
                     ):
-                        for elt in node.value.elts:
-                            if isinstance(elt, ast.Constant) and isinstance(
-                                elt.value, str
-                            ):
-                                target = _module_to_path(elt.value)
-                                if target is not None:
-                                    discovered.add(target.relative_to(ROOT).as_posix())
-                                    queue.append(target)
-            elif (
-                isinstance(node, ast.BinOp)
-                and isinstance(node.op, ast.Div)
-                and isinstance(node.right, ast.Constant)
-                and isinstance(node.right.value, str)
-            ):
-                # Capture module-level `Path(__file__).resolve().parents[N] / "file"` reads.
-                for parent in current.parents:
-                    if parent == ROOT.parent:
-                        break
-                    candidate = parent / node.right.value
-                    if candidate.is_file() and candidate.is_relative_to(ROOT):
-                        discovered.add(candidate.relative_to(ROOT).as_posix())
-                        break
+                        discovered.add(resolved.relative_to(ROOT).as_posix())
     return discovered
 
 
