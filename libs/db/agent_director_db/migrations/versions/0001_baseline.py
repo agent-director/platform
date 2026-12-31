@@ -633,6 +633,13 @@ def _provider_checks(table: str) -> list[sa.CheckConstraint]:
     ]
 
 
+_IMAGE_REPOSITORY_SQL = (
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+"
+    r"(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)+$"
+)
+
+
 def _catalogue() -> None:
     # The command function body is a frozen literal as well. A change to any
     # literal fails test_catalog_matches_models until this revision matches the
@@ -851,12 +858,9 @@ END
         ),
         sa.CheckConstraint(
             "(transport ->> 'image') IS NULL OR ("
-            "transport ->> 'kind' = 'stdio' AND "
+            "(transport ->> 'kind') IS NOT DISTINCT FROM 'stdio' AND "
             "(char_length((transport ->> 'image')) <= 255 AND "
-            "(transport ->> 'image') ~ "
-            "'^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
-            "(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+"
-            "(?:/[a-z0-9]+(?:(?:\\.|_|__|-+)[a-z0-9]+)*)+$'))",
+            f"(transport ->> 'image') ~ '{_IMAGE_REPOSITORY_SQL}'))",
             name=op.f("ck_integrations_transport_image"),
         ),
         sa.CheckConstraint(
@@ -5484,11 +5488,6 @@ def _tool_actor_checks(table: str) -> list[sa.CheckConstraint]:
 
 
 _TOOL_SHA256_SQL = r"^[0-9a-f]{64}$"
-_TOOL_IMAGE_REPOSITORY_SQL = (
-    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
-    r"(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+"
-    r"(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)+$"
-)
 
 
 def _create_integration_revisions() -> None:
@@ -5551,8 +5550,13 @@ def _create_integration_revisions() -> None:
         ),
         sa.CheckConstraint(
             f"(char_length(image_repository) <= 255"
-            f" AND image_repository ~ '{_TOOL_IMAGE_REPOSITORY_SQL}')",
+            f" AND image_repository ~ '{_IMAGE_REPOSITORY_SQL}')",
             name=op.f(f"ck_{table}_image_repository_format"),
+        ),
+        sa.CheckConstraint(
+            "(definition -> 'transport' ->> 'image')"
+            " IS NOT DISTINCT FROM image_repository",
+            name=op.f(f"ck_{table}_image_matches_definition"),
         ),
         sa.CheckConstraint(
             r"image_digest ~ '^sha256:[0-9a-f]{64}$'",
@@ -5576,6 +5580,11 @@ def _create_integration_revisions() -> None:
             r" AND signer_workflow ~ '^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$'"
             r" AND signer_workflow !~ '/\.{1,2}/\.github/workflows/')",
             name=op.f(f"ck_{table}_signer_workflow_format"),
+        ),
+        sa.CheckConstraint(
+            "signer_workflow IS NULL OR starts_with("
+            "signer_workflow, source_repository || '/.github/workflows/')",
+            name=op.f(f"ck_{table}_signer_workflow_matches_repo"),
         ),
         sa.CheckConstraint(
             "source_ref IS NULL OR (char_length(source_ref) <= 256"
@@ -5694,7 +5703,7 @@ def _create_integration_tools() -> None:
         sa.ForeignKeyConstraint(
             ["owner_id", "integration_revision_id"],
             ["integration_revisions.owner_id", "integration_revisions.id"],
-            name="fk_integration_tools_owner_revision_id",
+            name=op.f("fk_integration_tools_owner_revision_id"),
             ondelete="RESTRICT",
         ),
         _owner_fk(table),
@@ -5805,7 +5814,7 @@ def _create_integration_tool_approvals() -> None:
                 "integration_tools.id",
                 "integration_tools.fingerprint",
             ],
-            name="fk_integration_tool_approvals_owner_tool_fingerprint",
+            name=op.f("fk_integration_tool_approvals_owner_tool_fingerprint"),
             ondelete="RESTRICT",
         ),
         _user_fk(table, "actor_user_id"),
@@ -5855,13 +5864,13 @@ def _create_integration_activations() -> None:
         sa.ForeignKeyConstraint(
             ["owner_id", "integration_revision_id"],
             ["integration_revisions.owner_id", "integration_revisions.id"],
-            name="fk_integration_activations_owner_revision_id",
+            name=op.f("fk_integration_activations_owner_revision_id"),
             ondelete="RESTRICT",
         ),
         sa.ForeignKeyConstraint(
             ["integration_id", "integration_revision_id"],
             ["integration_revisions.integration_id", "integration_revisions.id"],
-            name="fk_integration_activations_integ_revision_id",
+            name=op.f("fk_integration_activations_integ_revision_id"),
             ondelete="RESTRICT",
         ),
         _user_fk(table, "actor_user_id"),

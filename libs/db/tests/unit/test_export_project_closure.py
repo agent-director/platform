@@ -569,16 +569,68 @@ def test_a_row_of_another_owner_is_refused_by_the_import_of_a_project_bundle(
 ) -> None:
     source, target = pair
     info = _seed(source)
-    for kind in ("audit_events", "decisions"):
+    for kind in (
+        "audit_events",
+        "decisions",
+        "integration_revisions",
+        "integration_tools",
+        "integration_tool_approvals",
+        "integration_activations",
+    ):
         bundle, signer = _older_bundle(source, info, tmp_path / kind)
 
         def edit(rows: list[Any], kind: str = kind) -> None:
             row = next(
-                row for row in rows if kind == "audit_events" or row["project"] is None
+                row for row in rows if kind != "decisions" or row["project"] is None
             )
             row["owner"] = "bob"
 
         rewrite_rows(bundle, signer, f"{kind}.0001.yaml", edit)
+        with pytest.raises(ImportRejected) as error:
+            _dry(target, bundle, signer)
+        _claim(error, f"{kind}: a row is outside the named project")
+
+
+def test_tool_registry_rows_outside_bound_integrations_are_refused_in_project_bundle(
+    pair: Any, tmp_path: Path
+) -> None:
+    source, target = pair
+    info = _seed(source)
+    shared_id = info.definitions.definitions["shared-tool"]
+    cases: list[tuple[str, str, Any]] = [
+        (
+            "unbound-revision",
+            "integration_revisions",
+            lambda rows: rows[0].__setitem__("integration_id", shared_id),
+        ),
+        (
+            "unknown-tool-revision",
+            "integration_tools",
+            lambda rows: rows[0].__setitem__(
+                "integration_revision_id", make_id("integrev")
+            ),
+        ),
+        (
+            "unknown-approval-tool",
+            "integration_tool_approvals",
+            lambda rows: rows[0].__setitem__("integration_tool_id", make_id("tool")),
+        ),
+        (
+            "unbound-activation-integration",
+            "integration_activations",
+            lambda rows: rows[0].__setitem__("integration_id", shared_id),
+        ),
+        (
+            "mismatched-activation-revision",
+            "integration_activations",
+            lambda rows: rows[0].__setitem__(
+                "integration_revision_id", make_id("integrev")
+            ),
+        ),
+    ]
+    for case_id, kind, mutate in cases:
+        bundle, signer = _older_bundle(source, info, tmp_path / case_id)
+        rewrite_rows(bundle, signer, f"{kind}.0001.yaml", mutate)
         with pytest.raises(ImportRejected) as error:
             _dry(target, bundle, signer)
         _claim(error, f"{kind}: a row is outside the named project")

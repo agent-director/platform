@@ -1446,8 +1446,9 @@ def _seed_tool_registry(
                 "name": "Shared tool",
                 "kind": "platform_mcp",
                 "transport": {
-                    "kind": "http",
-                    "url": "https://mcp.example.com/shared",
+                    "kind": "stdio",
+                    "command": ["python", "-m", "shared_tool"],
+                    "image": "ghcr.io/example/shared-tool",
                 },
             }
         },

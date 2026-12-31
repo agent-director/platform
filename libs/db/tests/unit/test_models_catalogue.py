@@ -2664,18 +2664,19 @@ def test_transport_image_agrees_with_contracts(world: World) -> None:
             contracts_accepts(lambda: IntegrationTransport.model_validate(http_none)),
             True,
         )
-    # Explicit refusal check name on http image.
-    assert_check_rejects(
-        world.env,
-        "INSERT INTO integrations (id, owner_id, slug, name, kind, transport)"
-        " VALUES (%s, %s, 'bad-http-img', 'n', 'platform_mcp', %s)",
-        (
-            make_id("integ"),
-            world.owner,
-            Jsonb({**GOOD_TRANSPORT, "image": "ghcr.io/org/app"}),
-        ),
-        "ck_integrations_transport_image",
-    )
+    # Explicit refusal check name on http image, missing kind, and null kind.
+    for slug, bad_transport in (
+        ("bad-http-img", {**GOOD_TRANSPORT, "image": "ghcr.io/org/app"}),
+        ("bad-nokind-img", {"image": "ghcr.io/org/app"}),
+        ("bad-nullkind-img", {"kind": None, "image": "ghcr.io/org/app"}),
+    ):
+        assert_check_rejects(
+            world.env,
+            "INSERT INTO integrations (id, owner_id, slug, name, kind, transport)"
+            " VALUES (%s, %s, %s, 'n', 'platform_mcp', %s)",
+            (make_id("integ"), world.owner, slug, Jsonb(bad_transport)),
+            "ck_integrations_transport_image",
+        )
 
 
 def test_secret_shaped_values_are_scanned_only_where_the_contract_says() -> None:

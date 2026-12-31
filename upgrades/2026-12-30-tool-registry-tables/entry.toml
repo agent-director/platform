@@ -1,8 +1,8 @@
 title = "Adds tool registry tables and four ID prefixes to the baseline schema"
-breaks = "Existing pre-release databases built from an earlier 0001_baseline edit fail verification until recreated, and definitions whose slug or integration provider matches integrev, tool, toolact, or toolok stop validating."
+breaks = "Existing pre-release databases built from an earlier 0001_baseline edit report UP_TO_DATE without creating the four new tables until recreated; records bundles exported from an earlier pre-release 0001_baseline edit cannot be imported into the updated baseline; and definitions whose slug or integration provider matches integrev-, tool-, toolact-, or toolok- followed by a 24-character id body stop validating."
 steps = [
-  "Rename any definition slug or integration provider matching integrev, tool, toolact, or toolok before upgrading.",
-  "Export any definitions or records you want to keep before dropping the pre-release database.",
+  "Rename any definition slug or integration provider matching integrev-<id body>, tool-<id body>, toolact-<id body>, or toolok-<id body> before upgrading.",
+  "Export any definitions you want to keep before dropping the pre-release database (use pg_dump if you need a raw backup of records; pre-release records bundles from an earlier 0001_baseline edit are not carried).",
   "Recreate the platform database so db-migrate applies the updated 0001_baseline revision.",
   "Deploy the new version and re-import definitions if needed.",
 ]

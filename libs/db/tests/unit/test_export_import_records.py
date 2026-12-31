@@ -506,18 +506,98 @@ def _tamper_approval_sha256(rows: list[dict[str, Any]]) -> None:
     )
 
 
+def _tamper_revision_image(rows: list[Any]) -> None:
+    rows[0]["image_repository"] = "ghcr.io/other/wrong-image"
+
+
+def _tamper_revision_signer_workflow(rows: list[Any]) -> None:
+    verified = next(r for r in rows if r["publisher_status"] == "verified")
+    verified["signer_workflow"] = "attacker/evil/.github/workflows/ci.yml"
+
+
+def _tamper_revision_definition(rows: list[Any]) -> None:
+    rows[0]["definition"]["slug"] = "platform"
+
+
+def _tamper_approval_missing_prose_fields(rows: list[Any]) -> None:
+    ext = next(r for r in rows if r["effect"] == "external")
+    ext["external_prose_fields"] = None
+
+
+def _tamper_approval_reject_with_effect(rows: list[Any]) -> None:
+    rej = next(r for r in rows if r["action"] == "reject")
+    rej["effect"] = "read_only"
+
+
+def _tamper_activation_bad_routine(rows: list[Any]) -> None:
+    rows[0]["routine"] = "yes"
+
+
 @pytest.mark.parametrize(
-    ("file_name", "mutator"),
+    ("file_name", "mutator", "message_pattern"),
     [
-        ("integration_tools.0001.yaml", _tamper_tool_description),
-        ("integration_tools.0001.yaml", _tamper_tool_fingerprint),
-        ("integration_tool_approvals.0001.yaml", _tamper_approval_sha256),
+        (
+            "integration_tools.0001.yaml",
+            _tamper_tool_description,
+            r"integration_tools\.0001\[0\]: input_schema, output_schema, annotations: .*value_error",
+        ),
+        (
+            "integration_tools.0001.yaml",
+            _tamper_tool_fingerprint,
+            r"integration_tools\.0001\[0\]: input_schema, output_schema, annotations: .*value_error",
+        ),
+        (
+            "integration_tool_approvals.0001.yaml",
+            _tamper_approval_sha256,
+            r"integration_tool_approvals\.0001\[\d+\]: external_prose_fields: .*value_error",
+        ),
+        (
+            "integration_revisions.0001.yaml",
+            _tamper_revision_image,
+            r"integration_revisions\.0001\[0\]: definition: .*value_error",
+        ),
+        (
+            "integration_revisions.0001.yaml",
+            _tamper_revision_signer_workflow,
+            r"integration_revisions\.0001\[\d+\]: definition: .*value_error",
+        ),
+        (
+            "integration_revisions.0001.yaml",
+            _tamper_revision_definition,
+            r"integration_revisions\.0001\[0\]: definition at definition\.slug:",
+        ),
+        (
+            "integration_tool_approvals.0001.yaml",
+            _tamper_approval_missing_prose_fields,
+            r"integration_tool_approvals\.0001\[\d+\]: external_prose_fields: .*value_error",
+        ),
+        (
+            "integration_tool_approvals.0001.yaml",
+            _tamper_approval_reject_with_effect,
+            r"integration_tool_approvals\.0001\[\d+\]: external_prose_fields: .*value_error",
+        ),
+        (
+            "integration_activations.0001.yaml",
+            _tamper_activation_bad_routine,
+            r"integration_activations\.0001\[0\]: routine: a boolean is required",
+        ),
     ],
-    ids=["tampered-description", "tampered-fingerprint", "tampered-approval-sha256"],
+    ids=[
+        "tampered-description",
+        "tampered-fingerprint",
+        "tampered-approval-sha256",
+        "mismatched-revision-image",
+        "mismatched-signer-workflow",
+        "bad-revision-definition",
+        "approval-missing-prose-fields",
+        "approval-reject-with-effect",
+        "activation-bad-routine",
+    ],
 )
 def test_a_tampered_tool_registry_bundle_is_refused_on_dry_run_and_apply(
     file_name: str,
     mutator: Any,
+    message_pattern: str,
     pair: Any,
     tmp_path: Path,
 ) -> None:
@@ -526,7 +606,7 @@ def test_a_tampered_tool_registry_bundle_is_refused_on_dry_run_and_apply(
     bundle = _bundle(source, tmp_path, signer)
     rewrite_rows(bundle, signer, file_name, mutator)
     for apply in (False, True):
-        with pytest.raises(ImportRejected) as error:
+        with pytest.raises(ImportRejected, match=message_pattern) as error:
             _dry(target, bundle, signer, apply=apply, allow_role_grants=True)
         assert error.value.code is ImportRejectCode.INVALID
     assert scalar(target.owner, "SELECT count(*) FROM users") == 0

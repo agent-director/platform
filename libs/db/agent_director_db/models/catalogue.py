@@ -264,7 +264,7 @@ class Integration(CatalogueDefinition, Base):
             ),
             CheckConstraint(
                 "(transport ->> 'image') IS NULL OR ("
-                "transport ->> 'kind' = 'stdio' AND "
+                "(transport ->> 'kind') IS NOT DISTINCT FROM 'stdio' AND "
                 + image_repository_check_sql("(transport ->> 'image')")
                 + ")",
                 name="transport_image",

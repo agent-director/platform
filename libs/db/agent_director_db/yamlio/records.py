@@ -697,6 +697,33 @@ class RecordImport:
         if self._project_id is not None:
             self._check_project(kind, dumped, label)
 
+    def _check_tool_registry(
+        self, kind: RecordKind, dumped: Mapping[str, Any], outside: ImportRejected
+    ) -> bool:
+        if kind.name == "integration_revisions":
+            if dumped["integration_id"] not in self._integration_ids:
+                raise outside
+            self._revision_integrations[dumped["id"]] = dumped["integration_id"]
+            return True
+        if kind.name == "integration_tools":
+            if dumped["integration_revision_id"] not in self._revision_integrations:
+                raise outside
+            self._tool_ids.add(dumped["id"])
+            return True
+        if kind.name == "integration_tool_approvals":
+            if dumped["integration_tool_id"] not in self._tool_ids:
+                raise outside
+            return True
+        if kind.name == "integration_activations":
+            if (
+                dumped["integration_id"] not in self._integration_ids
+                or self._revision_integrations.get(dumped["integration_revision_id"])
+                != dumped["integration_id"]
+            ):
+                raise outside
+            return True
+        return False
+
     def _check_project(
         self, kind: RecordKind, dumped: Mapping[str, Any], label: str
     ) -> None:
@@ -705,31 +732,11 @@ class RecordImport:
         # to the project, so the owner is compared for every kind.
         if dumped["owner"] != self._owner:
             raise outside
+        if self._check_tool_registry(kind, dumped, outside):
+            return
         if kind.name in ("audit_events", "outside_actions"):
             if dumped["project_id"] != self._project_id:
                 raise outside
-        elif kind.name == "integration_revisions":
-            if dumped["integration_id"] not in self._integration_ids:
-                raise outside
-            self._revision_integrations[dumped["id"]] = dumped["integration_id"]
-            return
-        elif kind.name == "integration_tools":
-            if dumped["integration_revision_id"] not in self._revision_integrations:
-                raise outside
-            self._tool_ids.add(dumped["id"])
-            return
-        elif kind.name == "integration_tool_approvals":
-            if dumped["integration_tool_id"] not in self._tool_ids:
-                raise outside
-            return
-        elif kind.name == "integration_activations":
-            if (
-                dumped["integration_id"] not in self._integration_ids
-                or self._revision_integrations.get(dumped["integration_revision_id"])
-                != dumped["integration_id"]
-            ):
-                raise outside
-            return
         elif dumped["project"] is None:
             if kind.name != "decisions":
                 raise outside

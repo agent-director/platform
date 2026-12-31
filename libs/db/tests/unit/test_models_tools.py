@@ -613,7 +613,10 @@ def test_revision_checks_and_contracts_parity(tool_world: ToolWorld) -> None:
     with _savepoints(env) as conn:
         for repo, expected in repo_cases:
             row = _rev_row(
-                tool_world.owner_a, tool_world.integ_a1, source_repository=repo
+                tool_world.owner_a,
+                tool_world.integ_a1,
+                source_repository=repo,
+                signer_workflow=f"{repo}/.github/workflows/ci.yml",
             )
             sql, params = _insert_stmt("integration_revisions", row)
             db_ok = _accepts(conn, lambda s=sql, p=params: run_sql(conn, s, p))
@@ -627,7 +630,19 @@ def test_revision_checks_and_contracts_parity(tool_world: ToolWorld) -> None:
             )
 
         for wf, expected in workflow_cases:
-            row = _rev_row(tool_world.owner_a, tool_world.integ_a1, signer_workflow=wf)
+            wf_repo = (
+                wf.split("/.github/workflows/", 1)[0]
+                if "/.github/workflows/" in wf
+                else GOOD_SOURCE_REPO
+            )
+            if wf_repo in ("owner/.", "owner/.."):
+                wf_repo = GOOD_SOURCE_REPO
+            row = _rev_row(
+                tool_world.owner_a,
+                tool_world.integ_a1,
+                source_repository=wf_repo,
+                signer_workflow=wf,
+            )
             sql, params = _insert_stmt("integration_revisions", row)
             db_ok = _accepts(conn, lambda s=sql, p=params: run_sql(conn, s, p))
             c_ok = _contracts_accepts(
@@ -642,8 +657,15 @@ def test_revision_checks_and_contracts_parity(tool_world: ToolWorld) -> None:
             )
 
         for img, expected in image_cases:
+            defn = {
+                **GOOD_DEFINITION,
+                "transport": {**GOOD_DEFINITION["transport"], "image": img},
+            }
             row = _rev_row(
-                tool_world.owner_a, tool_world.integ_a1, image_repository=img
+                tool_world.owner_a,
+                tool_world.integ_a1,
+                definition=defn,
+                image_repository=img,
             )
             sql, params = _insert_stmt("integration_revisions", row)
             db_ok = _accepts(conn, lambda s=sql, p=params: run_sql(conn, s, p))
@@ -653,6 +675,50 @@ def test_revision_checks_and_contracts_parity(tool_world: ToolWorld) -> None:
             assert db_ok == c_ok == expected, (
                 f"image_repository={img!r}: db={db_ok} c={c_ok}"
             )
+
+    # Cross-column bindings: signer_workflow must belong to source_repository, and
+    # definition.transport.image must equal image_repository.
+    assert_check_rejects(
+        env,
+        *_insert_stmt(
+            "integration_revisions",
+            _rev_row(
+                tool_world.owner_a,
+                tool_world.integ_a1,
+                source_repository="org-a/toolkit",
+                signer_workflow="org-b/other/.github/workflows/ci.yml",
+            ),
+        ),
+        "ck_integration_revisions_signer_workflow_matches_repo",
+    )
+    assert_check_rejects(
+        env,
+        *_insert_stmt(
+            "integration_revisions",
+            _rev_row(
+                tool_world.owner_a,
+                tool_world.integ_a1,
+                image_repository="ghcr.io/other/different-image",
+            ),
+        ),
+        "ck_integration_revisions_image_matches_definition",
+    )
+    assert_check_rejects(
+        env,
+        *_insert_stmt(
+            "integration_revisions",
+            _rev_row(
+                tool_world.owner_a,
+                tool_world.integ_a1,
+                definition={
+                    **GOOD_DEFINITION,
+                    "kind": "platform_mcp",
+                    "transport": {"kind": "http", "url": "https://mcp.example.com"},
+                },
+            ),
+        ),
+        "ck_integration_revisions_image_matches_definition",
+    )
 
     # Format checks on release, commit, digest, platform, lock_sha256, operator, definition.
     for value in ("01.0.0", "1.02.0", "1.0.03", "1.2.3-rc1", "v1.2.3\n", "1.2"):
@@ -1284,12 +1350,66 @@ def test_approval_exactly_when_checks_and_carried_from(tool_world: ToolWorld) ->
             {"operator": "x" * (OPERATOR_MAX + 1)},
             "ck_integration_tool_approvals_operator_valid",
         ),
+        (
+            "uppercase approval_sha256",
+            {"approval_sha256": "A" * 64},
+            "ck_integration_tool_approvals_approval_sha256_format",
+        ),
+        (
+            "short approval_sha256",
+            {"approval_sha256": "a" * 63},
+            "ck_integration_tool_approvals_approval_sha256_format",
+        ),
+        (
+            "newline approval_sha256",
+            {"approval_sha256": "a" * 64 + "\n"},
+            "ck_integration_tool_approvals_approval_sha256_format",
+        ),
+        (
+            "malformed tool_fingerprint",
+            {"tool_fingerprint": "NOT-HEX"},
+            "ck_integration_tool_approvals_tool_fingerprint_format",
+        ),
     ]
     for label, overrides, constraint in bad_cases:
         row = _approval_row(tool_world.owner_a, tool_id, fp)
         row.update(overrides)
         sql, params = _insert_stmt("integration_tool_approvals", row)
         assert_check_rejects(env, sql, params, constraint), label
+
+    # Activation operator and sequence=0 checks.
+    for bad_op in (" ", "x" * (OPERATOR_MAX + 1)):
+        assert_check_rejects(
+            env,
+            *_insert_stmt(
+                "integration_activations",
+                _activation_row(
+                    tool_world.owner_a, tool_world.integ_a1, rev_id, operator=bad_op
+                ),
+            ),
+            "ck_integration_activations_operator_valid",
+        )
+    act_err = error_of_sql(
+        env,
+        *_insert_stmt(
+            "integration_activations",
+            _activation_row(
+                tool_world.owner_a, tool_world.integ_a1, rev_id, sequence=0
+            ),
+        ),
+    )
+    assert isinstance(act_err, psycopg.errors.RaiseException)
+    assert act_err.sqlstate == "P0001"
+    assert (
+        scalar(
+            env,
+            "SELECT 1 FROM pg_constraint"
+            " WHERE conrelid = 'public.integration_activations'::regclass"
+            " AND contype = 'c'"
+            " AND conname = 'ck_integration_activations_sequence_positive'",
+        )
+        == 1
+    )
 
     # The BEFORE INSERT sequential trigger fires before CHECK constraints, so
     # sequence=0 raises P0001; confirm both the trigger and the CHECK exist.
@@ -1378,27 +1498,60 @@ def test_integration_tool_row_validator() -> None:
     with pytest.raises(RowValidationError):
         validate_row(IntegrationTool, {**good, "description": "Altered description."})
 
-    # Secret-shaped value refused even inside schemas.
-    with pytest.raises(ValidationError):
+    # Secret-shaped value refused even inside schemas (with matching fingerprint so
+    # rejection comes from the credential guard, not a stale fingerprint mismatch).
+    secret_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"x": {"default": SECRET_VALUE}},
+    }
+    secret_schema_fp = tool_fingerprint(
+        DiscoveredTool.model_construct(
+            name=good["name"],
+            title=good["title"],
+            description=good["description"],
+            input_schema=secret_schema,
+            output_schema=good["output_schema"],
+            annotations=good["annotations"],
+            version=good["version"],
+        )
+    )
+    with pytest.raises(ValidationError, match=r"credential|secret") as exc_info:
         IntegrationToolRow.model_validate(
             {
                 **good,
-                "input_schema": {
-                    "type": "object",
-                    "properties": {"x": {"default": SECRET_VALUE}},
-                },
+                "input_schema": secret_schema,
+                "fingerprint": secret_schema_fp,
             }
         )
-    with pytest.raises(ValidationError):
-        IntegrationToolRow.model_validate(
-            {**good, "annotations": {"note": SECRET_VALUE}}
+    assert "fingerprint" not in str(exc_info.value)
+
+    secret_annotations: dict[str, Any] = {"note": SECRET_VALUE}
+    secret_annotations_fp = tool_fingerprint(
+        DiscoveredTool.model_construct(
+            name=good["name"],
+            title=good["title"],
+            description=good["description"],
+            input_schema=good["input_schema"],
+            output_schema=good["output_schema"],
+            annotations=secret_annotations,
+            version=good["version"],
         )
+    )
+    with pytest.raises(ValidationError, match=r"credential|secret") as exc_info:
+        IntegrationToolRow.model_validate(
+            {
+                **good,
+                "annotations": secret_annotations,
+                "fingerprint": secret_annotations_fp,
+            }
+        )
+    assert "fingerprint" not in str(exc_info.value)
 
 
 def test_integration_tool_fingerprint_survives_postgres_jsonb_round_trip(
     tool_world: ToolWorld,
 ) -> None:
-    """Task 2 Step 2 numbers round-trip through real PostgreSQL ``jsonb`` unchanged."""
+    """Boundary numbers round-trip through real PostgreSQL ``jsonb`` with unchanged fingerprints."""
     numeric_schema: dict[str, Any] = {
         "type": "object",
         "properties": {
@@ -1557,6 +1710,111 @@ def test_integration_tool_approval_row_validator() -> None:
                     ),
                 }
             )
+    # Approve missing required fields and non-external with prose fields refused.
+    good_digest = approval_hash(fp, "read_only", "safe", None)
+    empty_fields: list[str] = []
+    for bad_approve in (
+        {
+            "action": "approve",
+            "effect": None,
+            "replay": "safe",
+            "tool_fingerprint": fp,
+            "approval_sha256": good_digest,
+        },
+        {
+            "action": "approve",
+            "effect": "read_only",
+            "replay": None,
+            "tool_fingerprint": fp,
+            "approval_sha256": good_digest,
+        },
+        {
+            "action": "approve",
+            "effect": "read_only",
+            "replay": "safe",
+            "tool_fingerprint": fp,
+            "approval_sha256": None,
+        },
+        {
+            "action": "approve",
+            "effect": "read_only",
+            "replay": "safe",
+            "tool_fingerprint": fp,
+            "external_prose_fields": ["body"],
+            "approval_sha256": approval_hash(fp, "read_only", "safe", ["body"]),
+        },
+        {
+            "action": "approve",
+            "effect": "workspace",
+            "replay": "unsafe",
+            "tool_fingerprint": fp,
+            "external_prose_fields": empty_fields,
+            "approval_sha256": approval_hash(fp, "workspace", "unsafe", empty_fields),
+        },
+    ):
+        with pytest.raises(RowValidationError):
+            validate_row(IntegrationToolApproval, bad_approve)
+
+    # Valid reject and revoke rows accepted; any approval field on them refused.
+    for action in ("reject", "revoke"):
+        valid_non_approve = {
+            "action": action,
+            "effect": None,
+            "replay": None,
+            "tool_fingerprint": fp,
+            "external_prose_fields": None,
+            "approval_sha256": None,
+        }
+        assert (
+            validate_row(IntegrationToolApproval, valid_non_approve)["action"] == action
+        )
+        for field_name, bad_val in (
+            ("effect", "read_only"),
+            ("replay", "safe"),
+            ("external_prose_fields", empty_fields),
+            ("approval_sha256", good_digest),
+        ):
+            with pytest.raises(RowValidationError):
+                validate_row(
+                    IntegrationToolApproval, {**valid_non_approve, field_name: bad_val}
+                )
+
+    # IntegrationRevisionRow validates definition and provenance cross-checks.
+    rev_validated = validate_row(
+        IntegrationRevision,
+        {
+            "definition": GOOD_DEFINITION,
+            "source_repository": GOOD_SOURCE_REPO,
+            "image_repository": GOOD_IMAGE_REPO,
+            "signer_workflow": GOOD_WORKFLOW,
+        },
+    )
+    rev_def = rev_validated["definition"]
+    assert isinstance(rev_def, dict)
+    assert rev_def["slug"] == GOOD_DEFINITION["slug"]
+    for bad_rev in (
+        {"definition": {**GOOD_DEFINITION, "slug": "platform"}},
+        {
+            "definition": {
+                **GOOD_DEFINITION,
+                "transport": {"kind": "stdio", "command": ["run", SECRET_VALUE]},
+            }
+        },
+        {
+            "definition": GOOD_DEFINITION,
+            "image_repository": "ghcr.io/other/wrong-image",
+        },
+        {
+            "definition": GOOD_DEFINITION,
+            "source_repository": GOOD_SOURCE_REPO,
+            "image_repository": GOOD_IMAGE_REPO,
+            "signer_workflow": "attacker/evil/.github/workflows/ci.yml",
+        },
+    ):
+        with pytest.raises(RowValidationError) as rev_err:
+            validate_row(IntegrationRevision, bad_rev)
+        assert SECRET_VALUE not in str(rev_err.value)
+
     # Text guard on free-text columns.
     hostile_url = "ssh://" + "git@github.com/org/repo.git"
     with pytest.raises(RowValidationError):
@@ -1602,6 +1860,7 @@ def test_cross_owner_isolation_and_composite_fks(tool_world: ToolWorld) -> None:
             # Use revision=2 so the row passes the sequential trigger (integ_a1 already
             # has revision=1) and is rejected by the composite owner/integration FK.
             _rev_row(tool_world.owner_b, tool_world.integ_a1, revision=2),
+            "fk_integration_revisions_owner_id_integration_id_integrations",
         ),
         (
             "tool for other owner's revision",
@@ -1609,36 +1868,43 @@ def test_cross_owner_isolation_and_composite_fks(tool_world: ToolWorld) -> None:
             # Distinct name so the row passes UNIQUE (integration_revision_id, name)
             # and hits the composite owner/revision foreign key.
             _tool_row(tool_world.owner_b, rev_a1, name="other_tool"),
+            "fk_integration_tools_owner_revision_id",
         ),
         (
             "approval for other owner's tool",
             "integration_tool_approvals",
             _approval_row(tool_world.owner_b, tool_a, fp_a),
+            "fk_integration_tool_approvals_owner_tool_fingerprint",
         ),
         (
             "activation for other owner's integration",
             "integration_activations",
             _activation_row(tool_world.owner_b, tool_world.integ_a1, rev_b1),
+            "fk_integration_activations_owner_id_integration_id_integrations",
         ),
         (
             "activation for other owner's revision",
             "integration_activations",
             _activation_row(tool_world.owner_b, tool_world.integ_b1, rev_a1),
+            "fk_integration_activations_owner_revision_id",
         ),
         (
             "activation cross-integration revision same owner",
             "integration_activations",
             _activation_row(tool_world.owner_a, tool_world.integ_a1, rev_a2),
+            "fk_integration_activations_integ_revision_id",
         ),
         (
             "approval mismatched tool_fingerprint",
             "integration_tool_approvals",
             _approval_row(tool_world.owner_a, tool_a, "0" * 64),
+            "fk_integration_tool_approvals_owner_tool_fingerprint",
         ),
     ]
-    for label, table, row in cross_cases:
+    for label, table, row, expected_constraint in cross_cases:
         err = error_of_sql(env, *_insert_stmt(table, row))
         assert isinstance(err, psycopg.errors.ForeignKeyViolation), label
+        assert err.diag.constraint_name == expected_constraint, label
 
 
 # --- Real database roles & append-only --------------------------------------------
@@ -2092,3 +2358,36 @@ def test_active_integration_tools_view_lifecycle_and_imported_rows(
     assert rows[0]["integration_revision_id"] == rev1
     assert rows[0]["integration_activation_id"] == act3
     assert rows[0]["name"] == "read_file"
+
+    # Multi-owner isolation: activating an approved tool for owner_b keeps owner_a
+    # and owner_b rows cleanly separated in active_integration_tools.
+    with connect(env) as conn:
+        rev_b = _ins(
+            conn,
+            "integration_revisions",
+            _rev_row(tool_world.owner_b, tool_world.integ_b1, revision=1),
+        )
+        t_b_row = _tool_row(tool_world.owner_b, rev_b, name="other_owner_tool")
+        t_b_id = _ins(conn, "integration_tools", t_b_row)
+        fp_b = str(t_b_row["fingerprint"])
+        app_b = _ins(
+            conn,
+            "integration_tool_approvals",
+            _approval_row(tool_world.owner_b, t_b_id, fp_b, sequence=1),
+        )
+        act_b = _ins(
+            conn,
+            "integration_activations",
+            _activation_row(tool_world.owner_b, tool_world.integ_b1, rev_b, sequence=1),
+        )
+    rows = active_rows()
+    by_owner = {row["owner_id"]: row for row in rows}
+    assert set(by_owner) == {tool_world.owner_a, tool_world.owner_b}
+    assert by_owner[tool_world.owner_a]["integration_id"] == tool_world.integ_a1
+    assert by_owner[tool_world.owner_a]["integration_activation_id"] == act3
+    assert by_owner[tool_world.owner_a]["name"] == "read_file"
+    assert by_owner[tool_world.owner_b]["integration_id"] == tool_world.integ_b1
+    assert by_owner[tool_world.owner_b]["integration_revision_id"] == rev_b
+    assert by_owner[tool_world.owner_b]["integration_activation_id"] == act_b
+    assert by_owner[tool_world.owner_b]["integration_tool_approval_id"] == app_b
+    assert by_owner[tool_world.owner_b]["name"] == "other_owner_tool"

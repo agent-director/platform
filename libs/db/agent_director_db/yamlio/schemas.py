@@ -100,10 +100,6 @@ from agent_director_db.models.config_schemas import (
     is_login,
     is_not_an_id,
 )
-from agent_director_db.models.tools import (
-    IntegrationToolApprovalRow,
-    IntegrationToolRow,
-)
 from agent_director_db.yamlio.errors import ImportRejected
 from contracts.definitions import (
     AgentDefinition,
@@ -1021,22 +1017,6 @@ class BundleIntegrationTool(BundleModel):
     fingerprint: str
     created_at: Timestamp
 
-    @model_validator(mode="after")
-    def _validate_tool_row(self) -> "BundleIntegrationTool":
-        IntegrationToolRow.model_validate(
-            {
-                "name": self.name,
-                "title": self.title,
-                "description": self.description,
-                "input_schema": self.input_schema,
-                "output_schema": self.output_schema,
-                "annotations": self.annotations,
-                "version": self.version,
-                "fingerprint": self.fingerprint,
-            }
-        )
-        return self
-
 
 class BundleIntegrationToolApproval(BundleModel):
     id: IntegrationToolApprovalId | None = None
@@ -1056,20 +1036,6 @@ class BundleIntegrationToolApproval(BundleModel):
     surface: ClientSurfaceValue
     operator: str
     created_at: Timestamp
-
-    @model_validator(mode="after")
-    def _validate_approval_row(self) -> "BundleIntegrationToolApproval":
-        IntegrationToolApprovalRow.model_validate(
-            {
-                "action": self.action,
-                "effect": self.effect,
-                "replay": self.replay,
-                "tool_fingerprint": self.tool_fingerprint,
-                "external_prose_fields": self.external_prose_fields,
-                "approval_sha256": self.approval_sha256,
-            }
-        )
-        return self
 
 
 class BundleIntegrationActivation(BundleModel):

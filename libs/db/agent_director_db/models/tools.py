@@ -63,7 +63,6 @@ from agent_director_db.models.catalogue import (
     image_repository_check_sql,
 )
 from agent_director_db.models.config_schemas import (
-    register_config_schema,
     register_row_schema,
     register_text_guard,
 )
@@ -246,6 +245,11 @@ class IntegrationRevision(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, B
                 name="image_repository_format",
             ),
             CheckConstraint(
+                "(definition -> 'transport' ->> 'image')"
+                " IS NOT DISTINCT FROM image_repository",
+                name="image_matches_definition",
+            ),
+            CheckConstraint(
                 f"image_digest ~ '{_IMAGE_DIGEST_SQL}'",
                 name="image_digest_format",
             ),
@@ -269,6 +273,11 @@ class IntegrationRevision(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, B
                 f" AND signer_workflow ~ '{_SIGNER_WORKFLOW_SQL}'"
                 f" AND signer_workflow !~ '{_BAD_SIGNER_REPO_NAME_SQL}')",
                 name="signer_workflow_format",
+            ),
+            CheckConstraint(
+                "signer_workflow IS NULL OR starts_with("
+                "signer_workflow, source_repository || '/.github/workflows/')",
+                name="signer_workflow_matches_repo",
             ),
             CheckConstraint(
                 f"source_ref IS NULL OR (char_length(source_ref) <= {SOURCE_REF_MAX}"
@@ -546,6 +555,33 @@ class IntegrationActivation(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance,
 # --- Write-time validation -------------------------------------------------
 
 
+class IntegrationRevisionRow(DefinitionModel):
+    """An ``integration_revisions`` row, validating ``definition`` and lock bindings."""
+
+    definition: IntegrationDefinition | None = None
+    source_repository: str | None = None
+    image_repository: str | None = None
+    signer_workflow: str | None = None
+
+    @model_validator(mode="after")
+    def _provenance_matches(self) -> Self:
+        if (
+            self.definition is not None
+            and self.image_repository is not None
+            and self.definition.transport.image != self.image_repository
+        ):
+            raise ValueError("image_repository must match definition.transport.image")
+        if (
+            self.signer_workflow is not None
+            and self.source_repository is not None
+            and not self.signer_workflow.startswith(
+                f"{self.source_repository}/.github/workflows/"
+            )
+        ):
+            raise ValueError("signer_workflow must belong to source_repository")
+        return self
+
+
 class IntegrationToolRow(DiscoveredTool):
     """An ``integration_tools`` row, validated as ``DiscoveredTool`` with its hash."""
 
@@ -579,44 +615,42 @@ class IntegrationToolApprovalRow(DefinitionModel):
     ) = None
     approval_sha256: Sha256Hex | None = None
 
+    def _validate_approve(self) -> None:
+        if self.effect is None or self.replay is None or self.approval_sha256 is None:
+            raise ValueError(
+                "an approve row requires effect, replay, and approval_sha256"
+            )
+        if self.effect == "external":
+            if self.external_prose_fields is None:
+                raise ValueError("an external approval requires external_prose_fields")
+            if len(set(self.external_prose_fields)) != len(self.external_prose_fields):
+                raise ValueError("external_prose_fields must not repeat entries")
+        elif self.external_prose_fields is not None:
+            raise ValueError(
+                "external_prose_fields is only allowed for external approvals"
+            )
+        expected = approval_hash(
+            self.tool_fingerprint,
+            self.effect.value,
+            self.replay.value,
+            self.external_prose_fields,
+        )
+        if self.approval_sha256 != expected:
+            raise ValueError("approval_sha256 does not match the approval")
+
     @model_validator(mode="after")
     def _approval_matches_action(self) -> Self:
         if self.action == "approve":
-            if (
-                self.effect is None
-                or self.replay is None
-                or self.approval_sha256 is None
-            ):
-                raise ValueError(
-                    "an approve row requires effect, replay, and approval_sha256"
-                )
-            if self.effect == "external":
-                if self.external_prose_fields is None:
-                    raise ValueError(
-                        "an external approval requires external_prose_fields"
-                    )
-                if len(set(self.external_prose_fields)) != len(
-                    self.external_prose_fields
-                ):
-                    raise ValueError("external_prose_fields must not repeat entries")
-            elif self.external_prose_fields is not None:
-                raise ValueError(
-                    "external_prose_fields is only allowed for external approvals"
-                )
-            expected = approval_hash(
-                self.tool_fingerprint,
-                self.effect.value,
-                self.replay.value,
-                self.external_prose_fields,
-            )
-            if self.approval_sha256 != expected:
-                raise ValueError("approval_sha256 does not match the approval")
+            self._validate_approve()
             return self
-        if (
-            self.effect is not None
-            or self.replay is not None
-            or self.external_prose_fields is not None
-            or self.approval_sha256 is not None
+        if any(
+            v is not None
+            for v in (
+                self.effect,
+                self.replay,
+                self.external_prose_fields,
+                self.approval_sha256,
+            )
         ):
             raise ValueError(
                 "reject and revoke rows must leave effect, replay, "
@@ -625,7 +659,13 @@ class IntegrationToolApprovalRow(DefinitionModel):
         return self
 
 
-register_config_schema(IntegrationRevision, "definition", IntegrationDefinition)
+register_row_schema(
+    IntegrationRevision,
+    ("definition",),
+    IntegrationRevisionRow,
+    inputs=("source_repository", "image_repository", "signer_workflow"),
+    validate_on_inputs=True,
+)
 register_row_schema(
     IntegrationTool,
     ("input_schema", "output_schema", "annotations"),
