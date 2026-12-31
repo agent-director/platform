@@ -8,11 +8,13 @@
 Used by the pre-push hook (`make pytest-unit-affected`). Compares only
 committed changes between the merge base of `upstream/main` (or `origin/main`
 when `upstream/main` does not exist) and `HEAD`; uncommitted and untracked
-files do not count. Refuses pushes whose `PRE_COMMIT_TO_REF` does not match
-the checked-out `HEAD` (since Nx runs tests against the working tree), skips
-remote branch deletions, and falls back to running every configured pytest
-project with an explicit stderr explanation when the base ref, merge base, or
-Nx query fails.
+files do not count. Refuses single-ref pushes whose `PRE_COMMIT_TO_REF` does not match the
+checked-out `HEAD` (since Nx runs tests against the working tree; note that
+`prek` consumes git's pre-push stdin and exports only the first ref in
+`PRE_COMMIT_TO_REF` on multi-ref pushes, where GitHub CI still tests every PR),
+skips remote branch deletions, and falls back to running every configured
+pytest project with an explicit stderr explanation when the base ref, merge
+base, or Nx query fails.
 """
 
 import argparse

@@ -1,5 +1,6 @@
 """Tests for the pre-push affected pytest selector (`tools/scripts/pytest_affected.py`)."""
 
+import ast
 import importlib.util
 import json
 import os
@@ -687,9 +688,75 @@ def test_nx_get_files_using_base_and_head_ignores_dirty_and_tracks_renames_delet
     assert "untracked.txt" not in files
 
 
+def _discover_root_conftest_shared_inputs() -> set[str]:
+    """Derive every repo file loaded at import time by root `conftest.py` and its plugins."""
+    discovered: set[str] = {"conftest.py"}
+    queue: list[Path] = [ROOT / "conftest.py"]
+    visited: set[Path] = set()
+
+    def _module_to_path(module_name: str) -> Path | None:
+        rel = Path(*module_name.split("."))
+        for candidate in (ROOT / f"{rel}.py", ROOT / rel / "__init__.py"):
+            if candidate.is_file():
+                return candidate
+        return None
+
+    while queue:
+        current = queue.pop()
+        if current in visited or not current.is_file():
+            continue
+        visited.add(current)
+        tree = ast.parse(current.read_text(encoding="utf-8"), filename=str(current))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    target = _module_to_path(alias.name)
+                    if target is not None:
+                        discovered.add(target.relative_to(ROOT).as_posix())
+                        queue.append(target)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                target = _module_to_path(node.module)
+                if target is not None:
+                    discovered.add(target.relative_to(ROOT).as_posix())
+                    queue.append(target)
+            elif isinstance(node, ast.Assign):
+                for lhs in node.targets:
+                    if (
+                        isinstance(lhs, ast.Name)
+                        and lhs.id == "pytest_plugins"
+                        and isinstance(node.value, (ast.List, ast.Tuple))
+                    ):
+                        for elt in node.value.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(
+                                elt.value, str
+                            ):
+                                target = _module_to_path(elt.value)
+                                if target is not None:
+                                    discovered.add(target.relative_to(ROOT).as_posix())
+                                    queue.append(target)
+            elif (
+                isinstance(node, ast.BinOp)
+                and isinstance(node.op, ast.Div)
+                and isinstance(node.right, ast.Constant)
+                and isinstance(node.right.value, str)
+            ):
+                # Capture module-level `Path(__file__).resolve().parents[N] / "file"` reads.
+                for parent in current.parents:
+                    if parent == ROOT.parent:
+                        break
+                    candidate = parent / node.right.value
+                    if candidate.is_file() and candidate.is_relative_to(ROOT):
+                        discovered.add(candidate.relative_to(ROOT).as_posix())
+                        break
+    return discovered
+
+
+_ALL_PYTEST_PROJECTS = set(PYTEST_AFFECTED.DEFAULT_PROJECTS)
 _REAL_NX_CASES: dict[str, set[str]] = {
     "libs/db/agent_director_db/base.py": {"core", "db", "repo-tests"},
     "libs/db/README.md": {"core", "db", "repo-tests"},
+    "libs/db/tests/pg_plugin.py": _ALL_PYTEST_PROJECTS,
+    "libs/db/postgres-test-image.txt": _ALL_PYTEST_PROJECTS,
     "charts/platform/README.md": {"db", "repo-tests"},
     "charts/platform/values.yaml": {"repo-tests"},
     "charts/platform/files/litellm_config.yaml": {"core", "repo-tests"},
@@ -741,6 +808,13 @@ const files = JSON.parse(process.argv[1]);
   console.log(JSON.stringify(out));
 })();
 """
+    derived_shared = _discover_root_conftest_shared_inputs()
+    assert "libs/db/tests/pg_plugin.py" in derived_shared
+    assert "libs/db/postgres-test-image.txt" in derived_shared
+    cases = {
+        **_REAL_NX_CASES,
+        **{path: _ALL_PYTEST_PROJECTS for path in derived_shared},
+    }
     mise_bin = os.environ.get("MISE") or "mise"
     result = subprocess.run(
         [
@@ -750,7 +824,7 @@ const files = JSON.parse(process.argv[1]);
             "node",
             "-e",
             probe,
-            json.dumps(list(_REAL_NX_CASES)),
+            json.dumps(list(cases)),
         ],
         cwd=ROOT,
         capture_output=True,
@@ -763,10 +837,72 @@ const files = JSON.parse(process.argv[1]);
     raw = json.loads(result.stdout)
     mismatches = {
         path: (set(raw[path]) & pytest_projects, expected)
-        for path, expected in _REAL_NX_CASES.items()
+        for path, expected in cases.items()
         if (set(raw[path]) & pytest_projects) != expected
     }
     assert not mismatches, f"Unexpected affected pytest projects: {mismatches}"
+
+
+def test_prek_always_run_hook_executes_on_deletion_only_push(tmp_path: Path) -> None:
+    """Prove `always_run = true` runs on deletion-only commits (unlike `files:` hooks)."""
+    bare = tmp_path / "remote.git"
+    repo = tmp_path / "repo"
+    log_file = tmp_path / "hook.log"
+    helper = tmp_path / "probe.py"
+    helper.write_text(
+        "import sys\n"
+        f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(sys.argv[1] + '\\n')\n",
+        encoding="utf-8",
+    )
+    bare.mkdir()
+    _git(bare, "init", "--bare", "-b", "main")
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "remote", "add", "origin", str(bare))
+    cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(helper))}"
+    (repo / "prek.toml").write_text(
+        'default_install_hook_types = ["pre-push"]\n'
+        "[[repos]]\n"
+        'repo = "local"\n'
+        "hooks = [\n"
+        f'  {{ id = "always", name = "always", entry = "{cmd} ALWAYS", language = "system", stages = ["pre-push"], pass_filenames = false, always_run = true }},\n'
+        f'  {{ id = "filtered", name = "filtered", entry = "{cmd} FILTERED", language = "system", stages = ["pre-push"], files = "^libs/db/", pass_filenames = false }},\n'
+        "]\n",
+        encoding="utf-8",
+    )
+    (repo / "libs/db").mkdir(parents=True)
+    (repo / "libs/db/example.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial")
+    _git(repo, "push", "-u", "origin", "main")
+
+    mise_bin = os.environ.get("MISE") or "mise"
+    install = subprocess.run(
+        [mise_bin, "exec", "--", "prek", "install", "--hook-type", "pre-push"],
+        cwd=repo,
+        env=_git_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert install.returncode == 0, install.stderr
+
+    _git(repo, "rm", "libs/db/example.py")
+    _git(repo, "commit", "-m", "delete db file")
+    push = subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "push", "origin", "main"],
+        cwd=repo,
+        env=_git_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert push.returncode == 0, push.stderr
+    ran = log_file.read_text(encoding="utf-8").splitlines()
+    assert ran == ["ALWAYS"]
 
 
 def test_real_nx_cli_show_projects_smoke() -> None:

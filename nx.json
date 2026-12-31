@@ -70,7 +70,9 @@
         "default",
         "^default",
         "pythonWorkspace",
-        "{workspaceRoot}/conftest.py"
+        "{workspaceRoot}/conftest.py",
+        "{workspaceRoot}/libs/db/tests/pg_plugin.py",
+        "{workspaceRoot}/libs/db/postgres-test-image.txt"
       ]
     },
     "build": {

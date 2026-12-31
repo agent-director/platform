@@ -1525,78 +1525,10 @@ def test_hook_installation_and_parallel_priority_tiers() -> None:
     assert hooks["pytest"]["entry"] == "make pytest-unit-affected"
     assert hooks["pytest"]["stages"] == ["pre-push", "manual"]
     assert hooks["pytest"]["always_run"] is True
-    trivy_fs_files = re.compile(hooks["trivy-fs"]["files"])
-    for path in (
-        "charts/platform/values.yaml",
-        "images/unified-api/Dockerfile",
-        "tests/integration/tailnet/headscale.yaml",
-        "tools/toolkit-template/template/Dockerfile",
-        ".github/workflows/infra-ci.yml",
-        "trivy.yaml",
-        "trivy-secret.yaml",
-        ".trivyignore",
-        ".trivyignore.yaml",
-        "mise.toml",
-        "mise.lock",
-        "Makefile",
-        "Dockerfile",
-        "sub/Dockerfile",
-        "deploy/app.dockerfile",
-        "deploy/Containerfile",
-        "deploy/pod.yaml",
-        "infra/main.tf",
-    ):
-        assert trivy_fs_files.search(path), f"trivy-fs should match {path}"
-    for path in (
-        "docs/adr/009-release-and-promotion.md",
-        "libs/db/agent_director_db/base.py",
-        "trivy.yaml.bak",
-        "Makefile.inc",
-        ".trivyignore.bak",
-    ):
-        assert not trivy_fs_files.search(path), f"trivy-fs should not match {path}"
-    trivy_parity_files = re.compile(hooks["trivy-ci-parity"]["files"])
-    for path in (
-        "images/unified-api/Dockerfile",
-        "apps/core/pyproject.toml",
-        "apps/core/unified_api/main.py",
-        "apps/core/orchestrator/worker.py",
-        "apps/core/temporal_access/client.py",
-        "apps/sandbox-exec/sandbox_exec/daemon.py",
-        "apps/ui/package.json",
-        "libs/contracts/contracts/models.py",
-        "libs/db/pyproject.toml",
-        "libs/db/agent_director_db/base.py",
-        "libs/db/agent_director_db/SCHEMA_HEAD",
-        "tools/scripts/scan-images.sh",
-        "tools/scripts/images.py",
-        "pyproject.toml",
-        "uv.lock",
-        "package.json",
-        "pnpm-workspace.yaml",
-        "pnpm-lock.yaml",
-        "mise.toml",
-        "mise.lock",
-        "trivy.yaml",
-        "trivy-image-secrets.yaml",
-        "trivy-secret.yaml",
-        ".trivyignore",
-        ".trivyignore.yaml",
-        ".dockerignore",
-    ):
-        assert trivy_parity_files.search(path), f"trivy-ci-parity should match {path}"
-    for path in (
-        "docs/adr/009-release-and-promotion.md",
-        "charts/platform/values.yaml",
-        "libs/db/README.md",
-        "libs/db/tests/unit/test_base.py",
-        "tools/scripts/pytest_affected.py",
-        "trivy.yaml.bak",
-        ".trivyignore.bak",
-    ):
-        assert not trivy_parity_files.search(path), (
-            f"trivy-ci-parity should not match {path}"
-        )
+    for name in ("trivy-fs", "trivy-ci-parity"):
+        assert hooks[name]["stages"] == ["pre-push", "manual"]
+        assert hooks[name]["always_run"] is True
+        assert "files" not in hooks[name]
     for name in (
         "betterleaks",
         "detect-private-key",
@@ -1807,6 +1739,14 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/charts/platform/README.md"
         in (db_proj["targets"]["test"]["inputs"])
     )
+    shared_pytest_inputs = {
+        "{workspaceRoot}/conftest.py",
+        "{workspaceRoot}/libs/db/tests/pg_plugin.py",
+        "{workspaceRoot}/libs/db/postgres-test-image.txt",
+    }
+    assert shared_pytest_inputs <= set(nx_cfg["targetDefaults"]["test"]["inputs"])
+    contracts_proj = json.loads((ROOT / "libs/contracts/project.json").read_text())
+    assert shared_pytest_inputs <= set(contracts_proj["targets"]["test"]["inputs"])
 
 
 def test_nx_cache_directory_is_shared_locally_and_workspace_local_in_ci() -> None:
