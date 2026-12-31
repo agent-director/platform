@@ -1401,7 +1401,17 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
         "test",
         "build",
         "pact-check",
+        "pact-verify",
     } <= set(make_var("NX_CI_TARGETS"))
+    pact_verify = targets["core"]["pact-verify"]
+    assert "PACT_DO_NOT_TRACK=true" in pact_verify["command"]
+    assert "apps/core/tests/contract" in pact_verify["command"]
+    assert {
+        "default",
+        "^default",
+        "pythonWorkspace",
+        "{workspaceRoot}/apps/ui/pacts/**/*",
+    } <= set(pact_verify["inputs"])
     python_projects = (
         "core",
         "sandbox-exec",

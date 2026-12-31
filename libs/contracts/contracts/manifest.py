@@ -7,7 +7,7 @@ contract.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -1051,3 +1051,20 @@ def routes_by_domain(
 def is_unsafe(route: Route) -> bool:
     """Return True when the route changes state, so it needs the CSRF header."""
     return route.method != "GET"
+
+
+def fastapi_responses(
+    operation_id: str,
+    routes: Sequence[Route] = ROUTES,
+) -> dict[int | str, dict[str, Any]]:
+    """Build FastAPI's ``responses=`` map for every documented non-2xx status."""
+    for route in routes:
+        if route.operation_id == operation_id:
+            return {
+                status: {"model": model}
+                for status, model in route.responses.items()
+                if not (200 <= status < 300)
+                and model is not None
+                and model is not Binary
+            }
+    raise KeyError(f"Unknown operation_id: {operation_id!r}")

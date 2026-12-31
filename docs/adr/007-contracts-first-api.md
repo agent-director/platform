@@ -3,7 +3,7 @@
 ## Status
 Accepted
 
-This record covers the rules for the contracts and the toolchain. The contract rules are in use. The type generator, the mock handlers and the merge script are in use too. The contract verification is decided but not built. The sections on it and on conformance are finalized when it is added.
+This record covers the rules for the contracts and the toolchain. The contract rules, the type generator, the mock handlers, the merge script, the FastAPI conformance check, and Pact provider verification are all in use.
 
 Number 005 is reserved for the core data model record, so the gap in numbering is intentional.
 
@@ -38,8 +38,10 @@ Today these checks run:
 - `apps/ui/src/contracts/drift.test.ts` generates the TypeScript files again and compares them with the committed ones.
 - `tests/unit/test_module_boundaries.py` requires every mock handler in `apps/ui/src/mocks` to be a manifest route or a `LEGACY_UNMANIFESTED` route, every manifest route to have exactly one handler, and every `implemented` route and every `LEGACY_UNMANIFESTED` route to exist in the FastAPI app.
 - `ui:pact-check` records the contract file from the mock handlers again and compares it with the committed one.
+- `apps/core/tests/unit/test_conformance.py` checks every `implemented` route in the FastAPI app against `contracts.manifest.ROUTES` (2xx response model class identity, 2xx status code, request body / query / path parameters, and declared non-2xx responses from `contracts.fastapi_responses` overriding FastAPI's automatic `HTTPValidationError` with `ErrorResponse`), asserts that every route in the app is in `implemented ROUTES` ∪ `LEGACY_UNMANIFESTED`, asserts that `planned` routes are absent from the app, asserts that every non-public `LEGACY_UNMANIFESTED` route carries an authentication dependency, and verifies that implemented id/slug path parameters reject wrong-kind ids and id-shaped slugs with 422 `validation_failed`.
+- `core:pact-verify` (`apps/core/tests/contract/test_pact_provider.py`, run with `PACT_DO_NOT_TRACK=true` and excluded from default pytest `testpaths`) replays `apps/ui/pacts/platform-ui-unified-api.json` against the real FastAPI app over loopback using `pact-python` `Verifier("unified-api", host="127.0.0.1")`, asserts that the verified interaction count equals the committed pact's interaction count, and verifies that no `/_pact` or `provider-state` routes exist in the app. `tests/unit/test_images.py` ensures `images/unified-api/Dockerfile` never copies `tests` into the image.
 
-No test yet compares the models and status codes of FastAPI routes with the manifest, and the recorded contract file is not checked against the API yet. The API enforces `X-Platform-CSRF: 1` (with `Origin`/`Referer` verification) on unsafe methods and emits the `ErrorResponse` `{detail, code}` envelope on non-2xx responses.
+The API enforces `X-Platform-CSRF: 1` (with `Origin`/`Referer` verification) on unsafe methods and emits the `ErrorResponse` `{detail, code}` envelope on non-2xx responses.
 
 `POST /v1/chat/completions` stays out of the manifest and is listed in `LEGACY_UNMANIFESTED`. It streams its response, which an OpenAPI response model cannot describe.
 
@@ -268,9 +270,8 @@ openapi-typescript:   const BOOLEAN = ts.factory.createKeywordTypeNode(ts.Syntax
 ### Negative
 - The repository carries a second TypeScript version until a generator supports version 7.
 - We own the merge script, because the adapter's output cannot be verified as it is.
-- Pact ignores extra response fields and accepts a contract with nothing in it. It cannot be the only check.
-- The manifest and the FastAPI routes can differ until a test compares their models and status codes.
-- Every route is written in the manifest and in a mock handler, and once it is implemented also in the API. After each change the committed files must be regenerated with `make contracts-export`, and for an implemented route also with `ui:pact-record`.
+- Pact ignores extra response fields and accepts a contract with nothing in it. It cannot be the only check; `apps/core/tests/unit/test_conformance.py` and the interaction-count assertion in `test_pact_provider.py` cover both gaps.
+- Every route is written in the manifest and in a mock handler, and once it is implemented also in the API with its provider state. After each change the committed files must be regenerated with `make contracts-export`, and for an implemented route also with `ui:pact-record` and verified with `core:pact-verify`.
 
 ### Mitigations
 **For the MSW handlers:**

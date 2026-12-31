@@ -3,13 +3,16 @@ import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from orchestrator.failures import SDK_LOGGERS
 from temporal_access import CA_FILE, CERT_FILE, KEY_FILE
-from unified_api.main import app, get_admin_allowlist, get_cached_yaml
+from unified_api.main import app, create_app, get_admin_allowlist, get_cached_yaml
+from unified_api.settings import Settings
 
 
 @pytest.fixture(autouse=True)
@@ -41,6 +44,22 @@ def _restore_failure_output(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 TEST_PUBLIC_ORIGIN = "https://platform.test.ts.net"
+TestProfile = Literal["unit", "pact"]
+
+
+def make_test_settings(profile: TestProfile = "unit") -> Settings:
+    """Build deterministic Unified API settings for unit or Pact tests."""
+    if profile not in ("unit", "pact"):
+        raise ValueError(f"Unknown test settings profile: {profile!r}")
+    return Settings(
+        litellm_url="http://litellm.test:4141",
+        public_origin=TEST_PUBLIC_ORIGIN,
+    )
+
+
+def make_test_app(profile: TestProfile = "unit") -> FastAPI:
+    """Build the human-facing FastAPI app for conformance and Pact tests."""
+    return create_app(make_test_settings(profile=profile))
 
 
 @pytest.fixture

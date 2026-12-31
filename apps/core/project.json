@@ -24,6 +24,15 @@
         "{workspaceRoot}/conftest.py",
         "{workspaceRoot}/charts/platform/files/litellm_config.yaml"
       ]
+    },
+    "pact-verify": {
+      "command": "PACT_DO_NOT_TRACK=true mise exec -- uv run --locked --no-sync pytest apps/core/tests/contract -n 0 -q --basetemp=.cache/pytest/tmp-core-pact",
+      "inputs": [
+        "default",
+        "^default",
+        "pythonWorkspace",
+        "{workspaceRoot}/apps/ui/pacts/**/*"
+      ]
     }
   }
 }

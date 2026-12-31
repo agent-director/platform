@@ -595,3 +595,25 @@ def test_the_director_db_wrapper_runs_the_cli_without_the_current_directory(
     assert result.returncode == 0, result.stderr
     assert "upgrade" in result.stdout
     assert "current directory" not in result.stderr
+
+
+def test_unified_api_image_never_ships_tests() -> None:
+    root = Path(__file__).resolve().parents[2]
+    stages = dockerfile_stages(root / "images/unified-api/Dockerfile")
+    copy_sources: list[str] = []
+    for stage in stages:
+        for line in stage:
+            if not line.startswith("COPY "):
+                continue
+            tokens = [tok for tok in line.split()[1:] if not tok.startswith("--")]
+            # Last token is the destination; all preceding tokens are sources.
+            copy_sources.extend(tokens[:-1])
+    assert copy_sources, "unified-api Dockerfile has no COPY instructions"
+    for source in copy_sources:
+        parts = Path(source).parts
+        assert "tests" not in parts, (
+            f"unified-api Dockerfile COPY source {source!r} must not include tests"
+        )
+        assert "apps/core/tests" not in source, (
+            f"unified-api Dockerfile COPY source {source!r} must not copy apps/core/tests"
+        )
