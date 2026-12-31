@@ -985,7 +985,19 @@ def _supervise_child(
             if not cancelled and (is_cancelled() or _has_cancel_flag(dir_fd)):
                 cancelled = True
 
-            if cancelled:
+            if not cancelled:
+                if child_rc is None:
+                    child_rc = child.poll()
+                if child_rc is not None:
+                    if not child_exited_drained:
+                        drainer.drain_ready(max_chunks=None)
+                        child_exited_drained = True
+                    if not drainer.open_pipes:
+                        break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+
+            if cancelled or timed_out:
                 _terminate_tree(
                     os.getpid(),
                     child.pid if child_rc is None else None,
@@ -999,32 +1011,7 @@ def _supervise_child(
                     raise drainer.write_error
                 break
 
-            if child_rc is None:
-                child_rc = child.poll()
-            if child_rc is not None:
-                if not child_exited_drained:
-                    drainer.drain_ready(max_chunks=None)
-                    child_exited_drained = True
-                if not drainer.open_pipes:
-                    break
-
-            now = time.monotonic()
-            if now >= deadline:
-                timed_out = True
-                _terminate_tree(
-                    os.getpid(),
-                    child.pid if child_rc is None else None,
-                    cancel_grace,
-                    on_tick=drainer.drain_ready_capturing_error,
-                )
-                tree_cleaned = True
-                if child_rc is None:
-                    child_rc = child.poll()
-                if drainer.write_error is not None:
-                    raise drainer.write_error
-                break
-
-            wait_for = min(0.05, max(0.0, deadline - now))
+            wait_for = min(0.05, max(0.0, deadline - time.monotonic()))
             for key, _ in sel.select(timeout=wait_for):
                 if key.data == "wake":
                     try:
