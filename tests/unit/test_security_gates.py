@@ -1870,6 +1870,7 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
     assert "ready_for_review" in triggers["pull_request"]["types"]
     assert "merge_group" in triggers
     assert "environment" not in workflow["jobs"]["kind-integration"]
+    assert "needs" not in workflow["jobs"]["kind-integration"]
     assert workflow["jobs"]["kind-integration"]["if"] == (
         "github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false)"
     )
@@ -1892,17 +1893,45 @@ def test_ci_nx_gates_own_every_skipped_prek_hook() -> None:
         "build-scan",
         "build-push",
     ]
-    steps = workflow["jobs"]["scan-and-lint"]["steps"]
-    commands = [step["run"] for step in steps if "run" in step]
-    assert "make nx-ci" in commands
-    assert "make lint-residual" in commands
-    assert "make lint" not in commands
-    assert "make build-frontend" not in commands
-    nx_cache = next(
-        step for step in steps if step.get("with", {}).get("path") == ".cache/nx"
+
+    nx_jobs = ("nx-workspace", "nx-db", "nx-repo-tests")
+    gate = workflow["jobs"]["scan-and-lint"]
+    assert gate["needs"] == list(nx_jobs)
+    assert gate["if"] == "always()"
+    assert gate["permissions"] == {}
+
+    workspace_steps = workflow["jobs"]["nx-workspace"]["steps"]
+    workspace_commands = [step["run"] for step in workspace_steps if "run" in step]
+    nx_ci_targets = ",".join(make_var("NX_CI_TARGETS"))
+    non_test_targets = ",".join(t for t in make_var("NX_CI_TARGETS") if t != "test")
+    assert any(
+        f"nx run-many -t {nx_ci_targets} --exclude repo-tests,db" in cmd
+        and f"nx run-many -t {non_test_targets} -p repo-tests,db" in cmd
+        for cmd in workspace_commands
     )
-    assert str(nx_cache["uses"]).startswith("actions/cache@")
-    assert "github.sha" in nx_cache["with"]["key"]
+    assert any(
+        "nx run db:test" in step.get("run", "")
+        for step in workflow["jobs"]["nx-db"]["steps"]
+    )
+    assert any(
+        "nx run repo-tests:test" in step.get("run", "")
+        for step in workflow["jobs"]["nx-repo-tests"]["steps"]
+    )
+    assert "make lint-residual" in workspace_commands
+    assert "make lint" not in workspace_commands
+    assert "make build-frontend" not in workspace_commands
+
+    nx_cache_keys: set[str] = set()
+    for job_name in nx_jobs:
+        nx_cache = next(
+            step
+            for step in workflow["jobs"][job_name]["steps"]
+            if step.get("with", {}).get("path") == ".cache/nx"
+        )
+        assert str(nx_cache["uses"]).startswith("actions/cache@"), job_name
+        assert "github.sha" in nx_cache["with"]["key"], job_name
+        nx_cache_keys.add(nx_cache["with"]["key"])
+    assert len(nx_cache_keys) == len(nx_jobs)
 
     kind_steps = workflow["jobs"]["kind-integration"]["steps"]
     kind_commands = [step["run"] for step in kind_steps if "run" in step]
@@ -5042,13 +5071,55 @@ def test_lint_hooks_and_the_charts_nx_target_watch_the_mock_tailnet() -> None:
 def test_infra_ci_scans_the_mock_tailnet_images_after_the_iac_scan() -> None:
     steps = yaml.safe_load((ROOT / ".github/workflows/infra-ci.yml").read_text())[
         "jobs"
-    ]["scan-and-lint"]["steps"]
+    ]["nx-workspace"]["steps"]
     commands = [step.get("run") for step in steps]
     assert commands.count("make scan-mock-images") == 1
     assert commands.index("make scan-mock-images") > commands.index("make scan-iac")
     step = steps[commands.index("make scan-mock-images")]
     assert not step.get("continue-on-error")
     assert "if" not in step
+
+
+def test_infra_ci_scan_and_lint_gate_fails_on_any_non_success_part() -> None:
+    workflow = _workflow("infra-ci.yml")
+    gate = workflow["jobs"]["scan-and-lint"]
+    assert gate["needs"] == ["nx-workspace", "nx-db", "nx-repo-tests"]
+    assert gate["if"] == "always()"
+    (step,) = gate["steps"]
+    assert step["env"] == {
+        "WORKSPACE_RESULT": "${{ needs.nx-workspace.result }}",
+        "DB_RESULT": "${{ needs.nx-db.result }}",
+        "REPO_TESTS_RESULT": "${{ needs.nx-repo-tests.result }}",
+    }
+    script = step["run"]
+    for ws, db, repo in (
+        ("success", "success", "success"),
+        ("failure", "success", "success"),
+        ("success", "failure", "success"),
+        ("success", "success", "failure"),
+        ("cancelled", "success", "success"),
+        ("success", "cancelled", "success"),
+        ("success", "success", "cancelled"),
+        ("skipped", "success", "success"),
+        ("success", "skipped", "success"),
+        ("success", "success", "skipped"),
+    ):
+        proc = subprocess.run(
+            ["bash", "-c", script],
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "WORKSPACE_RESULT": ws,
+                "DB_RESULT": db,
+                "REPO_TESTS_RESULT": repo,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if (ws, db, repo) == ("success", "success", "success"):
+            assert proc.returncode == 0, proc.stderr
+        else:
+            assert proc.returncode != 0, (ws, db, repo)
 
 
 FAKE_MOCK_SCAN_MISE = r"""#!/bin/bash
@@ -5494,7 +5565,7 @@ def test_the_go_suite_runs_in_nx_without_network_side_effects_or_stale_results()
 
 def test_infra_ci_caches_go_build_results_apart_from_the_shared_cache() -> None:
     workflow = _workflow("infra-ci.yml")
-    steps = _steps(workflow, "scan-and-lint")
+    steps = _steps(workflow, "nx-workspace")
     go_caches = [
         step
         for step in _uses(steps, "actions/cache")
@@ -5516,8 +5587,8 @@ def test_infra_ci_caches_go_build_results_apart_from_the_shared_cache() -> None:
         for job, _, step in _cache_steps("infra-ci.yml")
         if step["with"]["key"].startswith("project-cache-")
     }
-    assert set(shared) == {"scan-and-lint", "kind-integration"}
-    assert shared["scan-and-lint"] == shared["kind-integration"]
+    assert set(shared) == {"nx-workspace", "nx-db", "nx-repo-tests", "kind-integration"}
+    assert len(set(shared.values())) == 1
 
 
 def test_the_go_suite_requires_the_versions_of_the_ingress_image() -> None:
@@ -5598,7 +5669,7 @@ def test_renovate_moves_the_ingress_image_and_its_go_suite_together() -> None:
 
 def test_infra_ci_checks_changed_third_party_images_on_pull_requests_only() -> None:
     workflow = _workflow("infra-ci.yml")
-    step = _step_named(workflow, "scan-and-lint", "Check changed third-party images")
+    step = _step_named(workflow, "nx-workspace", "Check changed third-party images")
     assert step == {
         "name": "Check changed third-party images",
         "if": "github.event_name == 'pull_request'",
@@ -5607,7 +5678,7 @@ def test_infra_ci_checks_changed_third_party_images_on_pull_requests_only() -> N
         "check --changed-since 'HEAD^1'",
     }
     # The base is the first parent of the merge commit, which a depth of 1 leaves out.
-    (checkout,) = _uses(_steps(workflow, "scan-and-lint"), "actions/checkout")
+    (checkout,) = _uses(_steps(workflow, "nx-workspace"), "actions/checkout")
     assert checkout["with"] == {"fetch-depth": 2, "persist-credentials": False}
 
 

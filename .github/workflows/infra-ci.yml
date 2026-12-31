@@ -16,7 +16,7 @@ permissions:
   pull-requests: read
 
 jobs:
-  scan-and-lint:
+  nx-workspace:
     runs-on: ubuntu-latest
     steps:
       # Two commits: a pull request is checked out as a merge commit, and its first
@@ -46,9 +46,9 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           path: .cache/nx
-          key: nx-cache-${{ runner.os }}-${{ github.sha }}
+          key: nx-cache-workspace-${{ runner.os }}-${{ github.sha }}
           restore-keys: |
-            nx-cache-${{ runner.os }}-
+            nx-cache-workspace-${{ runner.os }}-
 
       - name: Read the Go version
         id: go
@@ -76,8 +76,10 @@ jobs:
           GH_ACTIONS_LOCK_VERSION=v0.5.1
           gh extension install github/gh-actions-lock --pin "${GH_ACTIONS_LOCK_VERSION}"
 
-      - name: Run Nx gates (lint, format, typecheck, test, build, recorded contract)
-        run: make nx-ci
+      - name: Run Nx gates (workspace lint, format, typecheck, build, contract, non-db/repo tests)
+        run: |
+          mise exec -- pnpm exec nx run-many -t lint,format-check,typecheck,test,build,pact-check --exclude repo-tests,db --parallel=3
+          mise exec -- pnpm exec nx run-many -t lint,format-check,typecheck,build,pact-check -p repo-tests,db --parallel=3
 
       - name: Smoke-test locked PEP 723 script execution
         run: mise exec -- uv run --locked tools/scripts/update-crds.py --help
@@ -126,11 +128,104 @@ jobs:
       - name: Scan the mock tailnet's images
         run: make scan-mock-images
 
+  nx-db:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.6.2
+
+      - name: Cache project dependencies and tool caches
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            .cache/uv
+            .cache/pnpm
+            .cache/prek
+            .cache/helm
+            .cache/trivy
+          key: project-cache-${{ runner.os }}-${{ hashFiles('uv.lock', 'pnpm-lock.yaml', 'prek.toml') }}
+          restore-keys: |
+            project-cache-${{ runner.os }}-
+
+      - name: Cache Nx task results
+        uses: actions/cache@v6.1.0
+        with:
+          path: .cache/nx
+          key: nx-cache-db-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            nx-cache-db-${{ runner.os }}-
+
+      - name: Set up project dependencies
+        run: make setup
+
+      - name: Run Nx gates (db unit tests)
+        run: mise exec -- pnpm exec nx run db:test
+
+  nx-repo-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Set up mise
+        uses: jdx/mise-action@v5.6.2
+
+      - name: Cache project dependencies and tool caches
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            .cache/uv
+            .cache/pnpm
+            .cache/prek
+            .cache/helm
+            .cache/trivy
+          key: project-cache-${{ runner.os }}-${{ hashFiles('uv.lock', 'pnpm-lock.yaml', 'prek.toml') }}
+          restore-keys: |
+            project-cache-${{ runner.os }}-
+
+      - name: Cache Nx task results
+        uses: actions/cache@v6.1.0
+        with:
+          path: .cache/nx
+          key: nx-cache-repo-tests-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            nx-cache-repo-tests-${{ runner.os }}-
+
+      - name: Set up project dependencies
+        run: make setup
+
+      - name: Run Nx gates (repo unit tests)
+        run: mise exec -- pnpm exec nx run repo-tests:test
+
+  scan-and-lint:
+    needs: [nx-workspace, nx-db, nx-repo-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Verify all scan and lint checks passed
+        env:
+          WORKSPACE_RESULT: ${{ needs.nx-workspace.result }}
+          DB_RESULT: ${{ needs.nx-db.result }}
+          REPO_TESTS_RESULT: ${{ needs.nx-repo-tests.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$WORKSPACE_RESULT" == success && "$DB_RESULT" == success && "$REPO_TESTS_RESULT" == success ]]; then
+            exit 0
+          fi
+          echo "Scan and lint gate failed: nx-workspace=$WORKSPACE_RESULT nx-db=$DB_RESULT nx-repo-tests=$REPO_TESTS_RESULT" >&2
+          exit 1
+
   kind-integration:
     if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: scan-and-lint
     env:
       CLUSTER_NAME: platform-ci-${{ github.run_id }}-${{ github.run_attempt }}
       GH_USER: ${{ github.actor }}

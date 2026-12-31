@@ -613,7 +613,7 @@ def test_update_crds_pep723_metadata_and_lockfile_stay_in_sync() -> None:
 def test_infra_ci_smoke_tests_locked_update_crds() -> None:
     infra_ci = yaml.safe_load((ROOT / ".github/workflows/infra-ci.yml").read_text())
     scan_commands = [
-        step.get("run", "") for step in infra_ci["jobs"]["scan-and-lint"]["steps"]
+        step.get("run", "") for step in infra_ci["jobs"]["nx-workspace"]["steps"]
     ]
     assert any(
         "uv run --locked tools/scripts/update-crds.py --help" in cmd
