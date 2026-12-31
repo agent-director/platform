@@ -1586,6 +1586,7 @@ def test_hook_installation_and_parallel_priority_tiers() -> None:
         "libs/db/tests/unit/test_base.py",
         "tools/scripts/pytest_affected.py",
         "trivy.yaml.bak",
+        ".trivyignore.bak",
     ):
         assert not trivy_parity_files.search(path), (
             f"trivy-ci-parity should not match {path}"
@@ -4936,6 +4937,64 @@ def _make_commands(target: str) -> list[list[str]]:
     assert result.returncode == 0, result.stderr
     text = result.stdout.replace("\\\n", " ")
     return [shlex.split(line) for line in text.splitlines() if line.strip()]
+
+
+def test_scan_images_image_affected_covers_db_and_scanner_configs() -> None:
+    """Verify image_affected() in tools/scripts/scan-images.sh matches DB and scanner files."""
+    script_path = ROOT / "tools/scripts/scan-images.sh"
+    images = (
+        ("unified-api", "images/unified-api/Dockerfile"),
+        ("platform-worker", "images/platform-worker/Dockerfile"),
+        ("sandbox", "images/sandbox/Dockerfile"),
+        ("db-migrator", "images/db-migrator/Dockerfile"),
+        ("frontend", "images/frontend/Dockerfile"),
+    )
+    cases = (
+        ("trivy-secret.yaml", {name for name, _ in images}),
+        (".trivyignore", {name for name, _ in images}),
+        (".trivyignore.yaml", {name for name, _ in images}),
+        ("tools/scripts/scan-images.sh", {name for name, _ in images}),
+        ("tools/scripts/images.py", {name for name, _ in images}),
+        (
+            "libs/db/pyproject.toml",
+            {"unified-api", "platform-worker", "sandbox", "db-migrator"},
+        ),
+        (
+            "libs/db/agent_director_db/SCHEMA_HEAD",
+            {"platform-worker", "db-migrator"},
+        ),
+        (
+            "libs/db/agent_director_db/SCHEMA_HEAD_notes",
+            {"db-migrator"},
+        ),
+        ("libs/db/agent_director_db/base.py", {"db-migrator"}),
+        ("docs/adr/009-release-and-promotion.md", set()),
+    )
+    probe_lines = [
+        f"source <(sed '/^cmd=/,$d' {shlex.quote(str(script_path))})",
+    ]
+    for diff_file, _ in cases:
+        for name, dockerfile in images:
+            probe_lines.append(
+                f"if image_affected {shlex.quote(name)} {shlex.quote(dockerfile)} {shlex.quote(diff_file)}; "
+                f"then printf '%s\\t%s\\n' {shlex.quote(diff_file)} {shlex.quote(name)}; fi"
+            )
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", "\n".join(probe_lines)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    actual: dict[str, set[str]] = {diff_file: set() for diff_file, _ in cases}
+    for line in result.stdout.splitlines():
+        if "\t" in line:
+            diff_file, name = line.split("\t", 1)
+            actual[diff_file].add(name)
+    for diff_file, expected in cases:
+        assert actual[diff_file] == expected, diff_file
 
 
 def _manifest_runs(target: str) -> list[list[str]]:

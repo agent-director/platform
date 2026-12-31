@@ -101,12 +101,19 @@ def check_pushed_ref(repo_root: Path) -> tuple[bool, int | None, str | None]:
         )
         return False, None, f"could not resolve HEAD ({detail})"
 
-    to_proc, to_err = _git(repo_root, "rev-parse", "--verify", f"{to_ref}^{{commit}}")
+    to_proc, to_err = _git(
+        repo_root, "rev-parse", "--verify", "--end-of-options", f"{to_ref}^{{commit}}"
+    )
     if to_err is not None or to_proc is None or to_proc.returncode != 0:
         detail = to_err or (
             to_proc.stderr.strip() if to_proc is not None else "unknown error"
         )
-        return False, None, f"could not resolve pushed ref {to_ref} ({detail})"
+        print(
+            f"pre-push pytest: could not resolve pushed ref {to_ref!r} ({detail}); "
+            "refusing push because the pushed commit could not be verified against HEAD.",
+            file=sys.stderr,
+        )
+        return False, 1, None
 
     head_sha = head_proc.stdout.strip()
     to_sha = to_proc.stdout.strip()

@@ -513,9 +513,128 @@ def test_missing_mise_binary_fails_closed_without_traceback(tmp_path: Path) -> N
     assert "Traceback" not in result.stderr
 
 
-def test_empty_mise_env_defaults_to_mise_or_local_nx(tmp_path: Path) -> None:
-    prefix = PYTEST_AFFECTED._nx_prefix(tmp_path, "")
-    assert prefix == ["mise", "exec", "--", "pnpm", "exec", "nx"]
+def test_empty_mise_env_defaults_to_mise_or_local_nx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert PYTEST_AFFECTED._nx_prefix(tmp_path, "") == [
+        "mise",
+        "exec",
+        "--",
+        "pnpm",
+        "exec",
+        "nx",
+    ]
+    local_nx = tmp_path / "node_modules" / ".bin" / "nx"
+    local_nx.parent.mkdir(parents=True)
+    local_nx.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    def _found(_cmd: str) -> str:
+        return "/usr/bin/node"
+
+    def _missing(_cmd: str) -> None:
+        return None
+
+    monkeypatch.setattr(PYTEST_AFFECTED.shutil, "which", _found)
+    assert PYTEST_AFFECTED._nx_prefix(tmp_path, "mise") == [str(local_nx)]
+    assert PYTEST_AFFECTED._nx_prefix(tmp_path, "") == [str(local_nx)]
+    monkeypatch.setattr(PYTEST_AFFECTED.shutil, "which", _missing)
+    assert PYTEST_AFFECTED._nx_prefix(tmp_path, "mise") == [
+        "mise",
+        "exec",
+        "--",
+        "pnpm",
+        "exec",
+        "nx",
+    ]
+
+
+def test_corrupt_packed_upstream_ref_runs_all_projects(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base_sha = _init_repo(repo)
+    _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+    packed_refs = repo / ".git" / "packed-refs"
+    packed_refs.write_text(
+        "# pack-refs with: peeled fully-peeled sorted\n"
+        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef refs/remotes/upstream/main\n",
+        encoding="utf-8",
+    )
+
+    mise_bin, log_path = _make_fake_mise(tmp_path, show_stdout="[]")
+    result = _run_script(repo, mise_bin)
+
+    assert result.returncode == 0, result.stderr
+    assert "upstream/main ref is broken or unreadable" in result.stderr
+    calls = _read_calls(log_path)
+    assert len(calls) == 1
+    assert ALL_PROJECTS in calls[0]
+
+
+def test_dangling_symlink_upstream_ref_runs_all_projects(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base_sha = _init_repo(repo)
+    _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+    ref_link = repo / ".git" / "refs" / "remotes" / "upstream" / "main"
+    ref_link.parent.mkdir(parents=True, exist_ok=True)
+    ref_link.symlink_to(tmp_path / "missing-target")
+
+    mise_bin, log_path = _make_fake_mise(tmp_path, show_stdout="[]")
+    result = _run_script(repo, mise_bin)
+
+    assert result.returncode == 0, result.stderr
+    assert "upstream/main ref is broken or unreadable" in result.stderr
+    calls = _read_calls(log_path)
+    assert len(calls) == 1
+    assert ALL_PROJECTS in calls[0]
+
+
+def test_non_git_repo_root_runs_all_projects(tmp_path: Path) -> None:
+    plain_dir = tmp_path / "not-a-repo"
+    plain_dir.mkdir()
+    mise_bin, log_path = _make_fake_mise(tmp_path, show_stdout="[]")
+    result = _run_script(
+        plain_dir,
+        mise_bin,
+        env_overrides={"GIT_CEILING_DIRECTORIES": str(tmp_path)},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "not a git repository" in result.stderr.lower()
+    calls = _read_calls(log_path)
+    assert len(calls) == 1
+    assert ALL_PROJECTS in calls[0]
+
+
+@pytest.mark.parametrize("bad_ref", ["not-a-real-ref", "--help"])
+def test_unresolvable_pre_commit_to_ref_refuses_push(
+    tmp_path: Path, bad_ref: str
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base_sha = _init_repo(repo)
+    _git(repo, "update-ref", "refs/remotes/upstream/main", base_sha)
+
+    mise_bin, log_path = _make_fake_mise(tmp_path, show_stdout="[]")
+    result = _run_script(repo, mise_bin, env_overrides={"PRE_COMMIT_TO_REF": bad_ref})
+
+    assert result.returncode == 1
+    assert "could not resolve pushed ref" in result.stderr
+    assert _read_calls(log_path) == []
+
+
+def test_skips_remote_branch_deletion_sha256_zero_to_ref(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base_sha = _init_repo(repo)
+    _git(repo, "update-ref", "refs/remotes/upstream/main", base_sha)
+
+    mise_bin, log_path = _make_fake_mise(tmp_path, show_stdout='["db"]')
+    result = _run_script(repo, mise_bin, env_overrides={"PRE_COMMIT_TO_REF": "0" * 64})
+
+    assert result.returncode == 0, result.stderr
+    assert "remote branch deletion" in result.stderr
+    assert _read_calls(log_path) == []
 
 
 def test_nx_get_files_using_base_and_head_ignores_dirty_and_tracks_renames_deletes(
@@ -592,8 +711,7 @@ _REAL_NX_CASES: dict[str, set[str]] = {
 }
 
 
-@pytest.fixture(scope="module")
-def real_nx_affected_map() -> dict[str, set[str]]:
+def test_real_nx_graph_maps_files_to_expected_pytest_projects() -> None:
     """Evaluate all file -> affected pytest project mappings in a single Nx process."""
     probe = """
 const { createProjectGraphAsync } = require("./node_modules/nx/dist/src/project-graph/project-graph");
@@ -641,14 +759,12 @@ const files = JSON.parse(process.argv[1]);
     assert result.returncode == 0, result.stderr
     pytest_projects = set(PYTEST_AFFECTED.DEFAULT_PROJECTS)
     raw = json.loads(result.stdout)
-    return {path: set(projs) & pytest_projects for path, projs in raw.items()}
-
-
-@pytest.mark.parametrize(("changed_file", "expected"), list(_REAL_NX_CASES.items()))
-def test_real_nx_graph_maps_files_to_expected_pytest_projects(
-    real_nx_affected_map: dict[str, set[str]], changed_file: str, expected: set[str]
-) -> None:
-    assert real_nx_affected_map[changed_file] == expected
+    mismatches = {
+        path: (set(raw[path]) & pytest_projects, expected)
+        for path, expected in _REAL_NX_CASES.items()
+        if (set(raw[path]) & pytest_projects) != expected
+    }
+    assert not mismatches, f"Unexpected affected pytest projects: {mismatches}"
 
 
 def test_real_nx_cli_show_projects_smoke() -> None:
