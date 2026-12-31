@@ -831,6 +831,7 @@ SPILO_PUBLIC_FUNCTIONS = {
 # Functions the schema grants to a role on purpose, by schema-qualified name. They are
 # matched by name (the registry in the db helpers fills only while migrations run).
 APP_GRANTED_FUNCTIONS = {"public.agent_director_command_ok"}
+WORKER_GRANTED_FUNCTIONS = {"public.agent_director_command_ok"}
 PROBE_GRANTED_FUNCTIONS: set[str] = set()
 
 
@@ -901,7 +902,21 @@ def test_platform_app_role_is_least_privilege(
                 ),
             )
         _assert_no_database_privileges_beyond_connect(connection)
-    # Closing a TLS session ends its port-forward, so the probe role gets its own tunnel.
+    # Closing a TLS session ends its port-forward, so the worker and probe roles each get their own tunnel.
+    with integration_env.forward_manager.scoped_forward(
+        integration_env.contract.namespace,
+        required_value(integration_env.lifecycle, "databaseService"),
+        required_value(integration_env.lifecycle, "databasePort"),
+    ) as worker_port:
+        worker = replace(
+            role_endpoint(
+                integration_env, database_endpoint, "databaseWorkerCredentialSecret"
+            ),
+            port=worker_port,
+        )
+        _assert_worker_role_is_least_privilege(
+            worker, required_value(integration_env.lifecycle, "databaseWorkerRole")
+        )
     with integration_env.forward_manager.scoped_forward(
         integration_env.contract.namespace,
         required_value(integration_env.lifecycle, "databaseService"),
@@ -914,6 +929,101 @@ def test_platform_app_role_is_least_privilege(
             port=probe_port,
         )
         _assert_probe_role_is_least_privilege(probe)
+
+
+def _assert_worker_role_is_least_privilege(
+    worker: DatabaseEndpoint, expected_role: str
+) -> None:
+    with connect_role(worker) as worker_connection:
+        assert worker_connection.execute("SELECT current_user").fetchone() == (
+            expected_role,
+        )
+        worker_connection.execute("SELECT 1 FROM workflows LIMIT 1").fetchall()
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table credentials",
+        ):
+            worker_connection.execute("SELECT 1 FROM credentials LIMIT 1")
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table project_integration_bindings",
+        ):
+            worker_connection.execute(
+                "SELECT * FROM project_integration_bindings LIMIT 1"
+            )
+        # Allowed write paths on runs/run_events pass PostgreSQL privilege checks
+        # (hitting ForeignKeyViolation on synthetic ids, never InsufficientPrivilege).
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            worker_connection.execute(
+                "INSERT INTO runs "
+                "(id, owner_id, project_id, temporal_workflow_id, temporal_run_id) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (
+                    "run-" + IMPOSSIBLE_ID_BODY,
+                    "user-" + IMPOSSIBLE_ID_BODY,
+                    "project-" + IMPOSSIBLE_ID_BODY,
+                    "smoke-wf-" + IMPOSSIBLE_ID_BODY,
+                    "smoke-run-" + IMPOSSIBLE_ID_BODY,
+                ),
+            )
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            worker_connection.execute(
+                "INSERT INTO run_events "
+                "(id, owner_id, project_id, run_id, seq, event_type) "
+                "VALUES (%s, %s, %s, %s, 1, 'run.started')",
+                (
+                    "event-" + IMPOSSIBLE_ID_BODY,
+                    "user-" + IMPOSSIBLE_ID_BODY,
+                    "project-" + IMPOSSIBLE_ID_BODY,
+                    "run-" + IMPOSSIBLE_ID_BODY,
+                ),
+            )
+        updated = worker_connection.execute(
+            "UPDATE runs SET status = 'failed' WHERE id = %s",
+            ("run-" + IMPOSSIBLE_ID_BODY,),
+        )
+        assert updated.rowcount == 0
+        # Unlisted columns and DELETE on runs/run_events are refused.
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table runs",
+        ):
+            worker_connection.execute("INSERT INTO runs (origin) VALUES ('import')")
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table run_events",
+        ):
+            worker_connection.execute(
+                "INSERT INTO run_events (origin) VALUES ('import')"
+            )
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table runs",
+        ):
+            worker_connection.execute(
+                "UPDATE runs SET origin = 'import' WHERE id = %s",
+                ("run-" + IMPOSSIBLE_ID_BODY,),
+            )
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table runs",
+        ):
+            worker_connection.execute(
+                "DELETE FROM runs WHERE id = %s",
+                ("run-" + IMPOSSIBLE_ID_BODY,),
+            )
+        with pytest.raises(
+            psycopg.errors.InsufficientPrivilege,
+            match=r"permission denied for table run_events",
+        ):
+            worker_connection.execute(
+                "DELETE FROM run_events WHERE id = %s",
+                ("event-" + IMPOSSIBLE_ID_BODY,),
+            )
+        _assert_executable_functions_are_exactly_expected(
+            worker_connection, WORKER_GRANTED_FUNCTIONS
+        )
+        _assert_no_database_privileges_beyond_connect(worker_connection)
 
 
 def _assert_probe_role_is_least_privilege(probe: DatabaseEndpoint) -> None:

@@ -191,10 +191,14 @@ def migrator_values(
         ),
         "databaseAppRole": env["PLATFORM_APP_ROLE"]["value"],
         "databaseAppCredentialSecret": credential(env["PLATFORM_APP_ROLE"]["value"]),
-        "databaseProbeRole": env["PLATFORM_PROBE_ROLE"]["value"],
-        "databaseProbeCredentialSecret": worker_env["PGUSER"]["valueFrom"][
+        "databaseWorkerRole": env["PLATFORM_WORKER_ROLE"]["value"],
+        "databaseWorkerCredentialSecret": worker_env["PGUSER"]["valueFrom"][
             "secretKeyRef"
         ]["name"],
+        "databaseProbeRole": env["PLATFORM_PROBE_ROLE"]["value"],
+        "databaseProbeCredentialSecret": credential(
+            env["PLATFORM_PROBE_ROLE"]["value"]
+        ),
         "dbBackupWriterSecret": env["AWS_ACCESS_KEY_ID"]["valueFrom"]["secretKeyRef"][
             "name"
         ],

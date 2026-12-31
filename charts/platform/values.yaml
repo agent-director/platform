@@ -28,12 +28,12 @@ database:
   substrateUser: agent_substrate
   substrateDatabase: agent_substrate
   # Flagless Zalando login roles. Zalando grants them nothing: their privileges come only from the
-  # migrator's 0001_baseline revision. Every migrator run re-asserts their CONNECT, schema USAGE and
-  # alembic_version grants and revokes TEMPORARY and schema CREATE from them by name, and refuses a
+  # migrator's role baseline and per-revision grants. Every migrator run re-asserts their CONNECT, schema
+  # USAGE and alembic_version grants and revokes TEMPORARY and schema CREATE from them by name, and refuses a
   # runtime role whose other privileges differ from the baseline's (RuntimeGrantsError). The app role is
-  # reserved for operator-run export/import pods; the worker role may read definitions (including projects and
-  # tasks) and write runs and run events and nothing else (no workload uses it yet); the probe role may only
-  # read alembic_version (worker readiness).
+  # reserved for operator-run export/import pods; the worker role is used by the Temporal workers and may
+  # read definitions (including projects and tasks) and write runs and run events and nothing else; the
+  # probe role may only read alembic_version (no active workload uses it, kept for least-privilege checks).
   appUser: platform_app
   workerUser: platform_worker
   probeUser: platform_probe

@@ -53,9 +53,12 @@ app.kubernetes.io/instance: {{ .root.Release.Name | quote }}
 {{- define "platform.databaseCredential" -}}
 {{- printf "%s.%s.credentials.postgresql.acid.zalan.do" (.user | replace "_" "-") (include "platform.databaseName" .root) -}}
 {{- end -}}
-{{/* Credential Secret names for the flagless app and probe roles. Arg: root context. */}}
+{{/* Credential Secret names for the flagless app, worker and probe roles. Arg: root context. */}}
 {{- define "platform.databaseAppCredential" -}}
 {{- include "platform.databaseCredential" (dict "root" . "user" .Values.database.appUser) -}}
+{{- end -}}
+{{- define "platform.databaseWorkerCredential" -}}
+{{- include "platform.databaseCredential" (dict "root" . "user" .Values.database.workerUser) -}}
 {{- end -}}
 {{- define "platform.databaseProbeCredential" -}}
 {{- include "platform.databaseCredential" (dict "root" . "user" .Values.database.probeUser) -}}

@@ -123,7 +123,7 @@ PostgreSQL is the canonical store for projects, users, the model and agent catal
 
 **Local prerequisite.** The database tests start their own PostgreSQL 18 server from the binaries that `mise.toml` pins (`github:theseus-rs/postgresql-binaries`). `make setup` runs `mise install --locked`, which installs them. Docker and a host PostgreSQL are not needed, and a host server on port 5432 is never touched. On macOS, when Docker is running, the server runs in a container instead (see [`libs/db/README.md`](libs/db/README.md#running-the-database-tests)).
 
-**The CLI.** `director-db` is the console script of `libs/db`, and `director db <args>` replaces the `director` process with `director-db <args>`. If `director-db` is not installed, `director db` prints `director-db not found; install agent-director-db (uv sync --all-packages)` and exits 127. `apps/core` does not depend on `libs/db`, so the API and worker images carry no database tooling.
+**The CLI.** `director-db` is the console script of `libs/db`, and `director db <args>` replaces the `director` process with `director-db <args>`. If `director-db` is not installed, `director db` prints `director-db not found; install agent-director-db (uv sync --all-packages)` and exits 127. `apps/core` depends on `libs/db` base dependencies only (never `[ops]`), so the worker image ships `agent_director_db` without backup or YAML ops tooling.
 
 ```sh
 mise exec -- uv run --locked director-db heads
