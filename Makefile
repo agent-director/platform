@@ -73,7 +73,7 @@ lint:
 	$(RUN) prek run --all-files
 
 # Commit gates Nx does not own (whitespace/EOF/syntax, actions-lock, betterleaks, actionlint, hadolint).
-lint-residual:
+lint-residual: scan-secrets
 	$(RUN) prek run --all-files $(addprefix --skip ,$(NX_OWNED_HOOKS))
 
 format:
@@ -225,10 +225,25 @@ scan-iac:
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret --helm-values charts/image-policy/ci/test-images-values.yaml charts/image-policy
 
 scan-secrets:
-	$(RUN) betterleaks git . --log-opts="HEAD" --redact --config .betterleaks.toml
+	$(RUN) betterleaks git . --revision=HEAD --redact --config .betterleaks.toml
 
 scan-secrets-staged:
-	$(RUN) betterleaks git . --pre-commit --staged --redact --config .betterleaks.toml
+	git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ | $(RUN) betterleaks stdin --git-diff --redact --config .betterleaks.toml
+	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
+	mkdir -p "$$tmp/staged"; \
+	git diff --cached --no-renames --numstat -z --diff-filter=AMT > "$$tmp/numstat.z"; \
+	count=0; \
+	prefix=$$'-\t-\t'; \
+	while IFS= read -r -d '' record; do \
+	  [[ "$$record" == "$$prefix"* ]] || continue; \
+	  path="$${record#"$$prefix"}"; \
+	  if [[ "$$path" == */* ]]; then mkdir -p "$$tmp/staged/$${path%/*}"; fi; \
+	  git cat-file blob ":0:$$path" > "$$tmp/staged/$$path"; \
+	  count=$$((count + 1)); \
+	done < "$$tmp/numstat.z"; \
+	if [[ "$$count" -gt 0 ]]; then \
+	  $(RUN) betterleaks fs "$$tmp/staged" --redact --config .betterleaks.toml; \
+	fi
 
 TRIVY_IMAGE_FLAGS ?=
 

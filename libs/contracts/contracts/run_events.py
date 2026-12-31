@@ -31,6 +31,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializeAsAny,
     StringConstraints,
     model_validator,
 )
@@ -333,6 +334,61 @@ def _remove_named(text: str, values: list[int]) -> str:
     return text[:end] + _REMOVED if start < end else f"{text[:end].rstrip()} {_REMOVED}"
 
 
+def _count_unescaped(text: str, quote: str) -> int:
+    """Count occurrences of ``quote`` not preceded by an odd number of backslashes."""
+    unescaped = 0
+    slashes = 0
+    for char in text:
+        if char == "\\":
+            slashes += 1
+            continue
+        if char == quote and slashes % 2 == 0:
+            unescaped += 1
+        slashes = 0
+    return unescaped
+
+
+def _tail_opens_quote(tail: str, quote: str, prefix_open: bool) -> bool:
+    """Tell whether ``quote`` in ``tail`` opens or continues a quoted value.
+
+    A backslash-escaped quote in ``tail`` (odd number of preceding backslashes) is part
+    of the query value rather than a closing delimiter. Otherwise ``tail`` opens a new
+    quote when it holds more unescaped quotes than the single quote (if any) left open
+    by the word's prefix before ``start``.
+    """
+    unescaped = 0
+    slashes = 0
+    for char in tail:
+        if char == "\\":
+            slashes += 1
+            continue
+        if char == quote:
+            if slashes % 2 == 1:
+                return True
+            unescaped += 1
+        slashes = 0
+    return unescaped > int(prefix_open)
+
+
+def _has_opening_quote(text: str, start: int, body: str, tail: str) -> bool:
+    """Tell whether a scrubbed word segment opens a quote that can cross whitespace."""
+    if any(quote in body for quote in _QUOTES):
+        return True
+    if not any(quote in tail for quote in _QUOTES):
+        return False
+    if not body or body.endswith("="):
+        return True
+    word_start = start
+    while word_start > 0 and not text[word_start - 1].isspace():
+        word_start -= 1
+    prefix = text[word_start:start]
+    return any(
+        quote in tail
+        and _tail_opens_quote(tail, quote, _count_unescaped(prefix, quote) % 2 == 1)
+        for quote in _QUOTES
+    )
+
+
 def _remove_parts(text: str, parts: Iterable[tuple[int, int, int]]) -> str:
     """Remove parts of words, each given as start, place where names count, and end."""
     kept: list[str] = []
@@ -344,7 +400,10 @@ def _remove_parts(text: str, parts: Iterable[tuple[int, int, int]]) -> str:
         if body.endswith(_REMOVED[:-1]):
             body += _REMOVED[-1]
         position = start + len(body)
-        if '"' in body or "'" in body or _NAME.search(text, names, position):
+        tail = text[position:end]
+        if _has_opening_quote(text, start, body, tail) or _NAME.search(
+            text, names, position
+        ):
             # A quoted or named value in this word can go on after the next blank.
             return "".join(kept)
     return "".join((*kept, text[position:]))
@@ -842,7 +901,7 @@ class RunEventRecord(GuardedModel):
     seq: _Positive
     event_type: RunEventType
     node_key: NodePath | None = None
-    payload: _EventPayload
+    payload: SerializeAsAny[_EventPayload]
     payload_object_key: str | None = None
 
     @model_validator(mode="before")

@@ -27,14 +27,12 @@ from pydantic import (
     BeforeValidator,
     Field,
     JsonValue,
-    StringConstraints,
     ValidationError,
     model_validator,
 )
 
 from contracts.definitions import (
     _INVALID_CHARACTER,
-    _NON_BLANK,
     TOOL_NAME_PATTERN,
     DefinitionModel,
     ImageRepository,
@@ -43,7 +41,7 @@ from contracts.definitions import (
     _SchemaVersion,
     scan_secret_values,
 )
-from contracts.text import is_visible
+from contracts.text import has_visible_text, is_visible
 
 MAX_TITLE = 256
 """The most characters in the title of a tool."""
@@ -189,6 +187,8 @@ def _check_shape(value: object) -> object:
             continue
         if level > MAX_SCHEMA_DEPTH:
             raise ValueError(f"is nested deeper than {MAX_SCHEMA_DEPTH} levels")
+        if count + len(stack) + len(item) > MAX_SCHEMA_BYTES:
+            raise ValueError(_TOO_LARGE)
         stack.extend((child, level + 1) for child in children)
     return value
 
@@ -391,8 +391,18 @@ def read_tool_list(content: bytes | str) -> dict[str, DiscoveredTool]:
 
     Raises ToolListError for anything but a valid list, repeated names included.
     """
+    too_large = f"larger than {MAX_LIST_BYTES >> 20} MiB"
     if len(content) > MAX_LIST_BYTES:
-        raise ToolListError([f"larger than {MAX_LIST_BYTES >> 20} MiB"])
+        raise ToolListError([too_large])
+    if isinstance(content, str) and not content.isascii():
+        byte_len = 0
+        try:
+            for offset in range(0, len(content), 65_536):
+                byte_len += len(content[offset : offset + 65_536].encode("utf-8"))
+                if byte_len > MAX_LIST_BYTES:
+                    raise ToolListError([too_large])
+        except UnicodeEncodeError:
+            raise ToolListError(["not valid JSON"]) from None
     try:
         items = parse_json(content)
     except ValueError as error:
@@ -728,6 +738,16 @@ def later_problems(tools: Sequence[DiscoveredTool], later: Releases) -> list[str
 # Lock
 
 _GITHUB_REPOSITORY = r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.{1,2}(?:/|\Z))[A-Za-z0-9._-]+"
+_Commit = Annotated[
+    str,
+    _matching(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", "must be a full commit id"),
+]
+
+
+def _has_visible_text(value: str) -> str:
+    if not has_visible_text(value):
+        raise ValueError("must contain a visible character")
+    return value
 
 
 class LockedSource(DefinitionModel):
@@ -743,10 +763,7 @@ class LockedSource(DefinitionModel):
             "must be MAJOR.MINOR.PATCH, with or without a leading v",
         ),
     ]
-    commit: Annotated[
-        str,
-        _matching(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", "must be a full commit id"),
-    ]
+    commit: _Commit
 
 
 class LockedImage(DefinitionModel):
@@ -775,7 +792,7 @@ class LockedPublisher(DefinitionModel):
 
     status: PublisherStatus
     reason: (
-        Annotated[str, StringConstraints(pattern=_NON_BLANK, max_length=2048)] | None
+        Annotated[str, Field(max_length=2048), AfterValidator(_has_visible_text)] | None
     ) = None
     signer_workflow: (
         Annotated[
@@ -847,13 +864,14 @@ class ToolkitLock(DefinitionModel):
     """The record of one checked toolkit release.
 
     It holds no fingerprint: whoever reads it computes them, so a file cannot claim
-    one that does not belong to its tools. Read a file with ``parse_json`` first, which
-    refuses a repeated key, and not with ``model_validate_json``.
+    one that does not belong to its tools. Read a file with ``contracts.tools.parse_json``
+    first, which refuses a repeated key, and not with ``model_validate_json``.
     """
 
     schema_version: _SchemaVersion
     source: LockedSource
     platform: Literal["linux/amd64"]
+    platform_commit: _Commit
     created_at: AwareDatetime
     integrations: Annotated[list[LockedIntegration], Field(min_length=1)]
 
@@ -863,9 +881,14 @@ class ToolkitLock(DefinitionModel):
         if len(set(slugs)) != len(slugs):
             raise ValueError("two integrations have the same slug")
         tag = f"refs/tags/{self.source.release}"
+        workflow_prefix = f"{self.source.repository}/.github/workflows/"
         for item in self.integrations:
             if item.publisher.source_ref not in (None, tag):
                 raise ValueError("source_ref must be refs/tags/ and the release")
+            if item.publisher.signer_workflow is not None and not (
+                item.publisher.signer_workflow.startswith(workflow_prefix)
+            ):
+                raise ValueError("signer_workflow must belong to source.repository")
         return self
 
     def contents(self) -> dict[str, LockedContent]:
@@ -882,8 +905,8 @@ def same_content(a: LockedContent, b: LockedContent) -> bool:
     """Return whether two records of an integration hold the same release content.
 
     The commit, the definition, the image and the tools with their versions count.
-    The order of the tools does not, and neither do the times and the publisher,
-    which are not part of the content.
+    The order of the tools does not, and neither do the times, the publisher and
+    `platform_commit`, which are not part of the content.
     """
 
     def form(content: LockedContent) -> str:
