@@ -7,7 +7,6 @@ import dataclasses
 import hashlib
 import json
 import logging
-import os
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -316,54 +315,89 @@ def test_if_none_match_monthly_prefix_and_day2_skip(tmp_path: Path) -> None:
         assert r2.uploads[1].skipped_existing is True
         assert r2.uploads[1].keys == ()
         monthly_puts = [req for req in server.requests if req.bucket == _MONTHLY_BUCKET]
-        assert len(monthly_puts) == 1
-        assert monthly_puts[0].key == "home/1234567890/2026-12/platform.dump.age"
+        # Only set.json.age sends If-None-Match: * on monthly, and returns 412.
+        assert [req.key for req in monthly_puts] == [
+            "home/1234567890/2026-12/platform.dump.age",
+            "home/1234567890/2026-12/vikunja.dump.age",
+            "home/1234567890/2026-12/set.json.age",
+        ]
+        assert monthly_puts[0].headers.get("if-none-match") is None
+        assert monthly_puts[1].headers.get("if-none-match") is None
+        assert monthly_puts[2].headers.get("if-none-match") == "*"
 
 
-def test_if_none_match_late_412_after_earlier_200_raises(tmp_path: Path) -> None:
+def test_if_none_match_retry_412_after_500_raises_never_promotes(
+    tmp_path: Path,
+) -> None:
     profile = replace(offsite.B2_DEFAULT_PROFILE, if_none_match=True)
-    sealed, _ = _make_sealed_folder(tmp_path)
-    with FakeS3Server(tmp_path, b2_if_none_match_behavior()) as server:
+    sealed, _ = _make_sealed_folder(
+        tmp_path,
+        taken_at="2026-12-01T04:00:00Z",
+        stamp="20261201T040000Z-11111111",
+    )
+    with FakeS3Server(
+        tmp_path,
+        b2_if_none_match_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
+    ) as server:
+        # Monthly set.json.age fails with 500 on attempt 1, then gets 412 on attempt 2.
         server.fail_key_suffix(
-            "vikunja.dump.age", status=412, code="PreconditionFailed", count=1
+            "2026-12/set.json.age", status=500, code="InternalError", count=1
         )
-        with pytest.raises(BackupUploadError, match="partial or mixed set"):
+        server.fail_key_suffix(
+            "2026-12/set.json.age", status=412, code="PreconditionFailed", count=1
+        )
+        with pytest.raises(BackupUploadError, match="unverified 412"):
             _run_upload(
                 sealed,
                 _config(
                     server,
-                    bucket=_RECENT_BUCKET,
-                    tier=offsite.Tier.RECENT,
+                    bucket=_DAILY_BUCKET,
+                    tier=offsite.Tier.DAILY,
+                    monthly_bucket=_MONTHLY_BUCKET,
+                    monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
                     profile=profile,
                 ),
             )
+        assert "home/1234567890/2026-12/set.json.age" not in server.keys(
+            _MONTHLY_BUCKET
+        )
 
 
-def test_if_none_match_retry_412_counts_as_success(tmp_path: Path) -> None:
+def test_interrupted_upload_never_poisons_recent_or_monthly_with_if_none_match(
+    tmp_path: Path,
+) -> None:
     profile = replace(offsite.B2_DEFAULT_PROFILE, if_none_match=True)
-    sealed, manifest = _make_sealed_folder(tmp_path)
-    with FakeS3Server(tmp_path, b2_if_none_match_behavior()) as server:
+    sealed, manifest = _make_sealed_folder(
+        tmp_path,
+        taken_at="2026-12-01T04:00:00Z",
+        stamp="20261201T040000Z-11111111",
+    )
+    with FakeS3Server(
+        tmp_path,
+        b2_if_none_match_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
+    ) as server:
+        cfg = _config(
+            server,
+            bucket=_DAILY_BUCKET,
+            tier=offsite.Tier.DAILY,
+            monthly_bucket=_MONTHLY_BUCKET,
+            monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
+            profile=profile,
+        )
+        # First run: platform.dump.age uploads, vikunja.dump.age fails all 3 attempts.
         server.fail_key_suffix(
-            "platform.dump.age", status=500, code="InternalError", count=1
+            "vikunja.dump.age", status=500, code="InternalError", count=3
         )
-        server.fail_key_suffix(
-            "platform.dump.age", status=412, code="PreconditionFailed", count=1
-        )
-        report = _run_upload(
-            sealed,
-            _config(
-                server,
-                bucket=_RECENT_BUCKET,
-                tier=offsite.Tier.RECENT,
-                profile=profile,
-            ),
-        )
+        with pytest.raises(BackupUploadError):
+            _run_upload(sealed, cfg)
+        assert f"{manifest.prefix}set.json.age" not in server.keys(_DAILY_BUCKET)
+
+        # Second run with identical command succeeds and seals both daily and monthly.
+        report = _run_upload(sealed, cfg)
         assert not report.uploads[0].skipped_existing
-        assert report.uploads[0].keys == (
-            f"{manifest.prefix}platform.dump.age",
-            f"{manifest.prefix}vikunja.dump.age",
-            f"{manifest.prefix}set.json.age",
-        )
+        assert not report.uploads[1].skipped_existing
+        assert f"{manifest.prefix}set.json.age" in server.keys(_DAILY_BUCKET)
+        assert "home/1234567890/2026-12/set.json.age" in server.keys(_MONTHLY_BUCKET)
 
 
 def test_default_if_none_match_false_keeps_unique_monthly_prefix(
@@ -692,8 +726,37 @@ def test_load_credentials_reads_regular_and_symlinked_files_without_leaking(
     _assert_no_secrets(str(excinfo.value))
 
 
-def test_upload_respects_os_env_independence(tmp_path: Path) -> None:
-    assert os.environ.get("AWS_SECRET_ACCESS_KEY") != WRITE_SECRET
+def test_upload_ignores_pg_and_ambient_aws_env_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PGHOST", "127.0.0.1")
+    monkeypatch.setenv("PGPASSWORD", "unrelated-db-password")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "unrelated-ambient-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "unrelated-ambient-secret")
+    sealed, manifest = _make_sealed_folder(tmp_path)
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        report = _run_upload(sealed, _config(server))
+        assert report.prefix == manifest.prefix
+        assert all(req.access_key == WRITE_ACCESS for req in server.requests)
+
+
+def test_upload_timeout_bounds_local_folder_hashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sealed, _ = _make_sealed_folder(tmp_path)
+    clock_calls = 0
+
+    def advancing_monotonic() -> float:
+        nonlocal clock_calls
+        clock_calls += 1
+        return 100.0 if clock_calls == 1 else 120.0
+
+    monkeypatch.setattr(backup, "_monotonic", advancing_monotonic)
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        profile = replace(offsite.B2_DEFAULT_PROFILE, timeout_s=5.0)
+        with pytest.raises(BackupTimeoutError):
+            _run_upload(sealed, _config(server, profile=profile))
+        assert server.requests == []
 
 
 # --- probe_target tests ----------------------------------------------------
@@ -825,15 +888,77 @@ def test_probe_target_raises_backup_timeout_when_budget_expires(
         )
 
 
-def test_probe_target_ignores_unused_parameter(tmp_path: Path) -> None:
-    # Sanity check that FakeS3Request is importable and typed.
-    req = FakeS3Request(
-        method="PUT",
-        bucket="b",
-        key="k",
-        headers={},
-        query={},
-        body=b"",
-        access_key=None,
+def test_probe_target_429_on_bad_md5_is_error_not_refused(tmp_path: Path) -> None:
+    behavior = replace(
+        b2_etag_behavior(),
+        accept_bad_md5=True,
+        etag_mode="omit",
     )
-    assert req.method == "PUT"
+    with FakeS3Server(tmp_path, behavior) as server:
+        server.fail_key_suffix(
+            "bad-md5.bin", status=429, code="TooManyRequests", count=1
+        )
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(),
+            ca_bundle=server.ca_bundle,
+        )
+    assert report.bad_md5_put.status == "error"
+    assert report.passed is False
+
+
+@pytest.mark.parametrize(
+    ("method", "key_suffix"),
+    [("PUT", "step1.bin"), ("DELETE", "step1.bin")],
+)
+def test_probe_target_500_on_overwrite_or_delete_by_name_fails_passed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    key_suffix: str,
+) -> None:
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        if method == "PUT":
+            # First PUT to v1.bin is valid_md5_put; fail only overwrite_put (the 2nd PUT).
+            original_put = server._handle_put
+            v1_puts = 0
+
+            def fail_second_v1_put(
+                req: FakeS3Request,
+            ) -> tuple[int, dict[str, str], bytes]:
+                nonlocal v1_puts
+                if req.key.endswith(key_suffix):
+                    v1_puts += 1
+                    if v1_puts == 2:
+                        return 500, {}, b"<Error><Code>InternalError</Code></Error>"
+                return original_put(req)
+
+            monkeypatch.setattr(server, "_handle_put", fail_second_v1_put)
+        else:
+            original_delete = server._handle_delete
+            v1_deletes = 0
+
+            def fail_second_delete(
+                req: FakeS3Request,
+            ) -> tuple[int, dict[str, str], bytes]:
+                nonlocal v1_deletes
+                if req.key.endswith(key_suffix):
+                    v1_deletes += 1
+                    if v1_deletes == 2:
+                        return 500, {}, b"<Error><Code>InternalError</Code></Error>"
+                return original_delete(req)
+
+            monkeypatch.setattr(server, "_handle_delete", fail_second_delete)
+
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(),
+            ca_bundle=server.ca_bundle,
+        )
+    assert report.passed is False
+    if method == "PUT":
+        assert report.overwrite_put.status == "error"
+    else:
+        assert report.delete_by_name.status == "error"

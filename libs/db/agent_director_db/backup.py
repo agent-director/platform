@@ -406,7 +406,7 @@ class S3ObjectWriter:
         expected_stat: tuple[int, int, int] | None = None,
     ) -> None:
         client = self._client or self._build_client()
-        self._put(
+        outcome = self._put(
             client,
             path,
             key,
@@ -416,6 +416,8 @@ class S3ObjectWriter:
             dir_fd=dir_fd,
             expected_stat=expected_stat,
         )
+        if outcome is PutOutcome.ALREADY_EXISTS:
+            raise BackupUploadError(f"upload of {key} was refused: PreconditionFailed")
 
     def put_within(
         self,
@@ -433,7 +435,8 @@ class S3ObjectWriter:
 
         ``stall_s`` bounds each socket operation, so an attempt that makes no
         progress fails after ``stall_s`` and leaves time for another one. The
-        attempt itself runs on a worker thread: when ``timeout_s`` passes the
+        attempt itself (including S3 client construction when no client was
+        injected) runs on a worker thread: when ``timeout_s`` passes the
         caller raises ``BackupTimeoutError`` however slowly the server was
         accepting bytes, and a worker that is still sending the body stops at
         its next read of the file. A worker that has already sent the whole
@@ -441,13 +444,15 @@ class S3ObjectWriter:
         ``BackupTimeoutError``. The backup fails and no receipt is written, but
         an encrypted object that nothing refers to can remain in the bucket.
         """
-        client = self._client or self._build_client(timeout_s=stall_s)
         abandoned = threading.Event()
         failures: list[Exception] = []
         outcomes: list[PutOutcome] = []
 
         def attempt() -> None:
             try:
+                client = self._client or self._build_client(timeout_s=stall_s)
+                if abandoned.is_set():
+                    raise _Abandoned
                 outcome = self._put(
                     client,
                     path,

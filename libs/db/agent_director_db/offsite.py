@@ -329,7 +329,9 @@ def _verify_folder_files(
     folder: backup_set.Folder,
     manifest: backup_set.UploadManifest,
     max_single_put_bytes: int,
+    budget: backup.Budget,
 ) -> list[_VerifiedFile]:
+    budget.remaining("folder verification")
     expected = {backup_set.UPLOAD_FILE, *(entry.name for entry in manifest.files)}
     present = set(os.listdir(folder.fd))
     extra = sorted(present - expected)
@@ -343,6 +345,7 @@ def _verify_folder_files(
 
     verified: list[_VerifiedFile] = []
     for entry in manifest.files:
+        budget.remaining(f"verifying {entry.name}")
         fd = _open_regular_in_dir(folder.fd, entry.name, folder.path)
         with os.fdopen(fd, "rb") as handle:
             info = os.fstat(handle.fileno())
@@ -358,6 +361,7 @@ def _verify_folder_files(
             md5 = hashlib.md5(usedforsecurity=False)
             header = bytearray()
             while chunk := handle.read(_HASH_CHUNK_BYTES):
+                budget.remaining(f"verifying {entry.name}")
                 if len(header) < len(AGE_HEADER_MAGIC):
                     need = len(AGE_HEADER_MAGIC) - len(header)
                     header.extend(chunk[:need])
@@ -445,16 +449,18 @@ def upload_set(
     one ``backup.Budget(config.profile.timeout_s)``.
     """
     profile = config.profile
+    budget = backup.Budget(profile.timeout_s)
     folder.hold(opener=_open_own_directory)
+    budget.remaining("reading upload manifest")
     manifest = _read_manifest(folder)
     verified_files = _verify_folder_files(
-        folder, manifest, profile.max_single_put_bytes
+        folder, manifest, profile.max_single_put_bytes, budget
     )
     targets = _build_targets(config, manifest)
-    budget = backup.Budget(profile.timeout_s)
     uploads: list[TargetUpload] = []
 
     for target in targets:
+        budget.remaining(f"preparing {target.role} target")
         conn = backup.S3ConnectionConfig(
             endpoint=config.endpoint,
             bucket=target.bucket,
@@ -463,20 +469,35 @@ def upload_set(
             region=config.region,
             ca_bundle=config.ca_bundle,
         )
-        writer = backup.S3ObjectWriter(
+        dump_writer = backup.S3ObjectWriter(
             conn,
             client=client,
             proof=profile.proof,
-            if_none_match=profile.if_none_match,
+            if_none_match=False,
             storage_class=profile.storage_class,
             max_single_put_bytes=profile.max_single_put_bytes,
             connect_timeout_s=profile.connect_timeout_s,
         )
-        created_any = False
+        conditional_commit = target.role == "monthly" and profile.if_none_match
+        commit_writer = (
+            backup.S3ObjectWriter(
+                conn,
+                client=client,
+                proof=profile.proof,
+                if_none_match=True,
+                storage_class=profile.storage_class,
+                max_single_put_bytes=profile.max_single_put_bytes,
+                connect_timeout_s=profile.connect_timeout_s,
+            )
+            if conditional_commit
+            else dump_writer
+        )
         uploaded_keys: list[str] = []
         skipped_existing = False
-        for index, item in enumerate(verified_files):
+        for item in verified_files:
             folder.require()
+            is_commit = item.entry.name == backup_set.SEALED_SET_FILE
+            writer = commit_writer if is_commit else dump_writer
             key = f"{target.prefix}{item.entry.name}"
             outcome, attempt_used = backup.upload_with_retries(
                 writer,
@@ -490,33 +511,27 @@ def upload_set(
                 dir_fd=folder.fd,
                 expected_stat=item.stat_key,
             )
-            if (
-                profile.if_none_match
-                and outcome is backup.PutOutcome.ALREADY_EXISTS
-                and attempt_used == 1
-            ):
-                if index == 0 and not created_any:
+            if outcome is backup.PutOutcome.ALREADY_EXISTS:
+                if conditional_commit and is_commit and attempt_used == 1:
                     _logger.info(
-                        "skipping %s target s3://%s/%s: already exists (412)",
+                        "skipping %s commit s3://%s/%s: already exists (412)",
                         target.role,
                         target.bucket,
-                        target.prefix,
+                        key,
                     )
                     skipped_existing = True
                     break
                 raise BackupUploadError(
-                    f"upload of {key} returned 412 PreconditionFailed after an "
-                    "earlier file was uploaded in this run; refusing to seal a "
-                    "partial or mixed set"
+                    f"upload of {key} returned 412 PreconditionFailed on attempt "
+                    f"{attempt_used}; refusing to treat an unverified 412 as success"
                 )
-            created_any = True
             uploaded_keys.append(key)
         uploads.append(
             TargetUpload(
                 role=target.role,
                 bucket=target.bucket,
                 prefix=target.prefix,
-                keys=tuple(uploaded_keys),
+                keys=() if skipped_existing else tuple(uploaded_keys),
                 skipped_existing=skipped_existing,
             )
         )
@@ -562,8 +577,8 @@ def _refused_client_step(exc: BaseException) -> ProbeStep:
     step = _error_step(exc)
     if (
         isinstance(exc, ClientError)
-        and step.http_status is not None
-        and 400 <= step.http_status < 500
+        and step.http_status == 400
+        and step.error_code in {"BadDigest", "InvalidDigest"}
     ):
         return replace(step, status="refused")
     return step
@@ -827,7 +842,7 @@ def probe_target(
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe classifies refusal
-        delete_by_name = _error_step(exc, default_status="refused")
+        delete_by_name = _denied_step(exc)
 
     # Optional read-key verification that v1 survived intact.
     read_key_list_versions: ProbeStep | None = None
@@ -910,6 +925,8 @@ def probe_target(
         and _is_denied(write_key_list)
         and _is_denied(write_key_get)
         and _is_denied(write_key_delete_version)
+        and overwrite_put.status == "ok"
+        and delete_by_name.status in {"hidden", "denied"}
         and (read_key_saw_v1 is not False)
     )
     return ProbeReport(

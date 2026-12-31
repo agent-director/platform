@@ -583,6 +583,46 @@ def test_put_within_if_none_match_maps_412_to_already_exists(
         assert outcome is backup.PutOutcome.ALREADY_EXISTS
 
 
+def test_put_if_none_match_raises_on_412(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    client = backup.build_s3_client(backup_config(environ))
+    writer = backup.S3ObjectWriter(
+        backup_config(environ),
+        client=client,
+        proof=backup_types.UploadProof.ETAG_MD5,
+        if_none_match=True,
+    )
+    with Stubber(client) as stubber:
+        stubber.add_client_error(
+            "put_object", "PreconditionFailed", http_status_code=412
+        )
+        with pytest.raises(BackupUploadError, match="PreconditionFailed"):
+            writer.put(path, "k.dump.age", sha_hex, md5_b64)
+
+
+def test_put_within_timeout_bounds_slow_client_construction(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    release = threading.Event()
+
+    def slow_build(*_args: object, **_kwargs: object) -> object:
+        release.wait(5.0)
+        return object()
+
+    monkeypatch.setattr(backup, "build_s3_client", slow_build)
+    writer = backup.S3ObjectWriter(backup_config(environ))
+    try:
+        with pytest.raises(BackupTimeoutError):
+            writer.put_within(
+                path, "k.dump.age", sha_hex, md5_b64, timeout_s=0.05, stall_s=0.05
+            )
+    finally:
+        release.set()
+
+
 @pytest.mark.parametrize("bad_class", ["", "has space", "bad\nclass", "caf\xe9"])
 def test_validate_storage_class_rejects_invalid_tokens(bad_class: str) -> None:
     with pytest.raises(BackupConfigError, match="storage_class"):

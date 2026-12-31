@@ -12,13 +12,14 @@ import hashlib
 import ipaddress
 import re
 import ssl
+import sys
 import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Literal, Self, override
+from typing import Any, Literal, Self, TypeVar
 from urllib.parse import parse_qs, unquote, urlsplit
 from xml.sax.saxutils import escape
 
@@ -26,6 +27,15 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
+
+if sys.version_info >= (3, 12):
+    from typing import override
+else:  # pragma: no cover
+    _FuncT = TypeVar("_FuncT", bound=Callable[..., Any])
+
+    def override(func: _FuncT, /) -> _FuncT:
+        return func
+
 
 _CREDENTIAL_RE = re.compile(r"Credential=([^/,]+)/")
 
