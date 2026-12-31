@@ -598,6 +598,60 @@ def test_makefile_scan_secrets_on_shallow_clone(
     assert re.search(r"leaks found: 1(?:\D|$)", leaked.stdout + leaked.stderr)
 
 
+def test_makefile_scan_secrets_catches_added_then_removed_secret_in_pr_merge_commit(
+    tmp_path: Path, betterleaks_binary: str
+) -> None:
+    """A full-history checkout of a PR merge commit catches secrets removed in later commits."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_temp_git_repo(repo)
+    git_env = _isolated_git_env(repo)
+    shutil.copy2(ROOT / ".betterleaks.toml", repo / ".betterleaks.toml")
+    _stage_file(repo, "base.txt", "base\n")
+    _commit_temp_git_repo(repo, "base")
+
+    subprocess.run(
+        ["git", "switch", "-q", "-c", "pr"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    _stage_file(repo, "ephemeral.txt", "token = " + _synthetic_token() + "\n")
+    _commit_temp_git_repo(repo, "add canary")
+    (repo / "ephemeral.txt").unlink()
+    subprocess.run(
+        ["git", "add", "-u", "ephemeral.txt"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    _commit_temp_git_repo(repo, "remove canary")
+
+    # Simulate GitHub's pull_request synthetic merge commit (HEAD^1 = base, HEAD^2 = pr).
+    subprocess.run(
+        ["git", "switch", "-q", "-"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "merge", "-q", "--no-ff", "-m", "Merge pr into main", "pr"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+
+    shim, status_file = _write_betterleaks_shim(tmp_path, betterleaks_binary)
+    proc, rc = _run_make_secret_scan(repo, shim, status_file, "scan-secrets")
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert rc == "1"
+    assert re.search(r"leaks found: 1(?:\D|$)", proc.stdout + proc.stderr)
+
+
 def _bare_version(version: str) -> str:
     """Drop the `v` tag prefix, which mise accepts in mise.toml but may not lock."""
     return re.sub(r"^v(?=\d)", "", version)
@@ -5606,9 +5660,9 @@ def test_infra_ci_checks_changed_third_party_images_on_pull_requests_only() -> N
         "run": "mise exec -- uv run --locked tools/scripts/image_inventory.py "
         "check --changed-since 'HEAD^1'",
     }
-    # The base is the first parent of the merge commit, which a depth of 1 leaves out.
+    # Full history gives HEAD^1 for the image check and every PR/queue/main commit for secret scanning.
     (checkout,) = _uses(_steps(workflow, "scan-and-lint"), "actions/checkout")
-    assert checkout["with"] == {"fetch-depth": 2, "persist-credentials": False}
+    assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
 
 
 EXCEPTIONS = "image-exceptions.yml"
