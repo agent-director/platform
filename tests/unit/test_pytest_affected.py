@@ -704,6 +704,8 @@ _REAL_NX_CASES: dict[str, set[str]] = {
     ".gitleaks.toml": {"repo-tests"},
     ".secrets.baseline": {"repo-tests"},
     ".kube-linter-operator.yaml": {"repo-tests"},
+    ".graphifyignore": {"repo-tests"},
+    "scripts/legacy.py": {"repo-tests"},
     "upgrades/README.md": {"repo-tests"},
     "tools/scripts/release.py": {"repo-tests"},
     "tools/contracts-codegen/generate.mjs": {"repo-tests"},

@@ -1536,9 +1536,15 @@ def test_hook_installation_and_parallel_priority_tiers() -> None:
         "trivy-secret.yaml",
         ".trivyignore",
         ".trivyignore.yaml",
+        "mise.toml",
+        "mise.lock",
         "Makefile",
         "Dockerfile",
         "sub/Dockerfile",
+        "deploy/app.dockerfile",
+        "deploy/Containerfile",
+        "deploy/pod.yaml",
+        "infra/main.tf",
     ):
         assert trivy_fs_files.search(path), f"trivy-fs should match {path}"
     for path in (
@@ -1783,8 +1789,10 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/.secrets.baseline",
         "{workspaceRoot}/.kube-linter.yaml",
         "{workspaceRoot}/.kube-linter-operator.yaml",
+        "{workspaceRoot}/.graphifyignore",
         "{workspaceRoot}/.checkov.yaml",
         "{workspaceRoot}/images/**/*",
+        "{workspaceRoot}/scripts/**/*",
         "{workspaceRoot}/upgrades/**/*",
         "{workspaceRoot}/.github/**/*",
         "{workspaceRoot}/.schemas/**/*",
@@ -3712,6 +3720,7 @@ def test_scan_image_refuses_a_request_evidence_cannot_meet(
             {"env": {"TRIVY_SKIP_DIRS": "sentinel-value"}}, id="exported-skip-dirs"
         ),
         pytest.param({"root_file": ".trivyignore"}, id="ignore-file"),
+        pytest.param({"root_file": ".trivyignore.yaml"}, id="ignore-yaml-file"),
         pytest.param({"root_file": "trivy-secret.yaml"}, id="secret-config"),
     ],
 )

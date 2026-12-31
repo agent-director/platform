@@ -71,7 +71,7 @@ check_scan_settings() {
         esac
     done
     # Trivy loads these from the working directory without a flag.
-    for name in .trivyignore trivy-secret.yaml; do
+    for name in .trivyignore .trivyignore.yaml trivy-secret.yaml; do
         [[ ! -e "$name" && ! -L "$name" ]] || scan_error "an image scan does not support the file $name"
     done
     cache_flags=()
