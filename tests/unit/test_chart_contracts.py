@@ -229,10 +229,7 @@ def test_nondefault_names_ports_and_consumers(chart_dir: str) -> None:
     worker = resource(documents, "Deployment", "control-plane-workers")["spec"][
         "template"
     ]["spec"]["containers"][0]
-    assert (
-        environment(worker)["UNIFIED_API_URL"]
-        == "http://control-plane-unified-api.lab-two.svc.cluster.local:8189"
-    )
+    assert "UNIFIED_API_URL" not in environment(worker)
     assert (
         environment(worker)["TEMPORAL_URL"]
         == "control-plane-temporal-dev.lab-two.svc.cluster.local:7339"
@@ -241,11 +238,13 @@ def test_nondefault_names_ports_and_consumers(chart_dir: str) -> None:
     assert environment(worker)["TEMPORAL_TASK_QUEUE"] == "queue-one"
     assert environment(worker)["WORKER_HEALTH_PORT"] == "8099"
     worker_policy = resource(documents, "NetworkPolicy", "control-plane-workers-netpol")
-    assert {7339, 8189, 4149} <= {
+    worker_egress_ports = {
         entry["port"]
         for rule in worker_policy["spec"]["egress"]
         for entry in rule.get("ports", EMPTY_ITEMS)
     }
+    assert {7339, 4149} <= worker_egress_ports
+    assert 8189 not in worker_egress_ports
     cli = resource(documents, "Deployment", "control-plane-temporal-dev")["spec"][
         "template"
     ]["spec"]["containers"][0]
@@ -1415,7 +1414,6 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
     api_policy = policy("unified-api-ingress")
     assert allowed_workloads(documents, api_policy, "ingress", 8000) == {
         workload("caddy-tailscale"),
-        workers,
     }
     assert allowed_workloads(documents, api_policy, "egress", 4000) == {litellm}
     assert allowed_workloads(documents, api_policy, "egress", 3000) == {langfuse}
@@ -1430,7 +1428,7 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
     assert workers_policy["spec"]["ingress"] == []
     assert allowed_workloads(documents, workers_policy, "egress", 3000) == {langfuse}
     assert allowed_workloads(documents, workers_policy, "egress", 4000) == {litellm}
-    assert allowed_workloads(documents, workers_policy, "egress", 8000) == {api}
+    assert not rules_for_port(workers_policy, "egress", 8000)
     assert allowed_workloads(documents, workers_policy, "egress", 7233) == {
         TEMPORAL_FRONTEND
     }
@@ -1536,9 +1534,11 @@ def test_temporal_dev_network_policy_contract(chart_dir: str) -> None:
     } & names_of(documents, "NetworkPolicy")
     workers_policy = resource(documents, "NetworkPolicy", workload("workers-netpol"))
     assert allowed_workloads(documents, workers_policy, "egress", 7233) == {dev}
+    assert not rules_for_port(workers_policy, "egress", 8000)
     api_policy = resource(documents, "NetworkPolicy", workload("unified-api-ingress"))
     assert not rules_for_port(api_policy, "egress", 7233)
-    assert allowed_workloads(documents, api_policy, "ingress", 8000) == {workers}
+    assert api_policy["spec"]["ingress"] == []
+    assert allowed_workloads(documents, api_policy, "ingress", 8000) == set()
     assert pod_reach(documents, {dev}) == {(workers, dev, "TCP/7233")}
 
 
@@ -1901,9 +1901,39 @@ def test_egress_names_exactly_the_enabled_components(
         ):
             expected = {workload(component)} if enabled else set()
             assert allowed_workloads(documents, policy, "egress", port) == expected
-    assert allowed_workloads(documents, workers, "egress", 8000) == {
-        workload("unified-api")
-    }
+    assert not rules_for_port(workers, "egress", 8000)
+    assert allowed_workloads(documents, workers, "egress", 8000) == set()
+
+
+def test_workers_cannot_reach_unified_api(chart_dir: str) -> None:
+    """Both NetworkPolicies and worker env keep workers off unified-api until the internal listener."""
+    api, workers, caddy = (
+        workload("unified-api"),
+        workload("workers"),
+        workload("caddy-tailscale"),
+    )
+    for profile, documents in i16_profiles(Path(chart_dir)).items():
+        worker = resource(documents, "Deployment", workers)["spec"]["template"]["spec"][
+            "containers"
+        ][0]
+        assert "UNIFIED_API_URL" not in environment(worker), profile
+
+        workers_policy = resource(
+            documents, "NetworkPolicy", workload("workers-netpol")
+        )
+        api_policy = resource(
+            documents, "NetworkPolicy", workload("unified-api-ingress")
+        )
+        assert not rules_for_port(workers_policy, "egress", 8000), profile
+        assert workers not in allowed_workloads(
+            documents, api_policy, "ingress", 8000
+        ), profile
+
+        expected_reach = {(caddy, api, "TCP/8000")} if profile == "default" else set()
+        inbound_to_api = {
+            edge for edge in pod_reach(documents, {api}) if edge[1] == api
+        }
+        assert inbound_to_api == expected_reach, profile
 
 
 @pytest.mark.parametrize("profile", ["default", "kind", "temporal-dev"])

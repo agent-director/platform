@@ -80,19 +80,13 @@ spec:
     matchLabels:
       {{- include "platform.selectorLabels" (dict "root" . "component" "unified-api") | nindent 6 }}
   policyTypes: [Ingress, Egress]
-  {{- if or .Values.caddyTailscale.enabled .Values.workers.enabled }}
+  # Workers do not reach unified-api directly; reopened by the internal listener, not before.
+  {{- if .Values.caddyTailscale.enabled }}
   ingress:
     - from:
-        {{- if .Values.caddyTailscale.enabled }}
         - podSelector:
             matchLabels:
               {{- include "platform.selectorLabels" (dict "root" . "component" "caddy-tailscale") | nindent 14 }}
-        {{- end }}
-        {{- if .Values.workers.enabled }}
-        - podSelector:
-            matchLabels:
-              {{- include "platform.selectorLabels" (dict "root" . "component" "workers") | nindent 14 }}
-        {{- end }}
       ports:
         - protocol: TCP
           port: {{ include "platform.port" (dict "root" . "component" "unifiedApi") }}
