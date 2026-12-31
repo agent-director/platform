@@ -688,8 +688,8 @@ def test_nx_get_files_using_base_and_head_ignores_dirty_and_tracks_renames_delet
 
 
 _REAL_NX_CASES: dict[str, set[str]] = {
-    "libs/db/agent_director_db/base.py": {"db", "repo-tests"},
-    "libs/db/README.md": {"db"},
+    "libs/db/agent_director_db/base.py": {"core", "db", "repo-tests"},
+    "libs/db/README.md": {"core", "db", "repo-tests"},
     "charts/platform/README.md": {"db", "repo-tests"},
     "charts/platform/values.yaml": {"repo-tests"},
     "charts/platform/files/litellm_config.yaml": {"core", "repo-tests"},
@@ -796,4 +796,8 @@ def test_real_nx_cli_show_projects_smoke() -> None:
     )
     assert result.returncode == 0, result.stderr
     pytest_projects = set(PYTEST_AFFECTED.DEFAULT_PROJECTS)
-    assert set(json.loads(result.stdout)) & pytest_projects == {"db", "repo-tests"}
+    assert set(json.loads(result.stdout)) & pytest_projects == {
+        "core",
+        "db",
+        "repo-tests",
+    }
