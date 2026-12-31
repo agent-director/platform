@@ -96,6 +96,8 @@ def test_legacy_x_requested_with_alone_is_rejected() -> None:
         "",
         "https://evil.example",
         "http://h.t.ts.net",  # another scheme
+        "http://h.t.ts.net:443",  # another scheme on the same port
+        "ftp://h.t.ts.net",  # unsupported scheme
         "https://h.t.ts.net:8443",  # another port
         "https://h.t.ts.net.evil.example",  # lookalike suffix
         "https://evilh.t.ts.net",  # lookalike prefix
