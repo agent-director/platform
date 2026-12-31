@@ -74,7 +74,11 @@ def decrypt_file(source: Path, target: Path, identity: Any) -> None:
 
 @contextlib.contextmanager
 def fail_writes(
-    monkeypatch: pytest.MonkeyPatch, error: BaseException, *, after: int = 0
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException,
+    *,
+    after: int = 0,
+    on_flush: bool = False,
 ) -> Generator[None]:
     """Let files opened for writing raise ``error`` once they hold ``after`` bytes."""
     real = os.fdopen
@@ -82,9 +86,15 @@ def fail_writes(
     class Sink(io.BufferedWriter):
         @override
         def write(self, data: Any, /) -> int:
-            if self.tell() >= after:
+            if not on_flush and self.tell() >= after:
                 raise error
             return super().write(data)
+
+        @override
+        def flush(self) -> None:
+            if on_flush:
+                raise error
+            super().flush()
 
     def fdopen(fd: int, mode: str = "r", *arguments: Any, **options: Any) -> Any:
         if mode == "wb":

@@ -221,6 +221,22 @@ def test_an_error_in_the_last_write_is_raised(
     assert caught.value is error
 
 
+@pytest.mark.parametrize(
+    "error", [OSError(errno.ENOSPC, "No space left on device"), SystemExit(143)]
+)
+def test_an_error_in_flush_is_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    plain = tmp_path / "plain.bin"
+    plain.write_bytes(b"rows")
+    with (
+        fail_writes(monkeypatch, error, on_flush=True),
+        pytest.raises(type(error)) as caught,
+    ):
+        backup_crypto.encrypt_file(plain, tmp_path / "plain.bin.age", [_VALID])
+    assert caught.value is error
+
+
 def test_digest_file_matches_hashlib_in_one_pass(tmp_path: Path) -> None:
     path = tmp_path / "blob"
     payload = b"abc" * 1_000_000

@@ -104,6 +104,12 @@ class DatabaseFacts(DatabaseDigests):
     plain_bytes: int | None = Field(default=None, ge=1)
     plain_sha256: _Sha256 | None = None
 
+    @model_validator(mode="after")
+    def _record_is_complete(self) -> Self:
+        if (self.plain_bytes is None) != (self.plain_sha256 is None):
+            raise ValueError("plain_bytes and plain_sha256 must appear together")
+        return self
+
 
 class SealedDatabase(DatabaseFacts):
     plain_bytes: int = Field(ge=0)
@@ -858,25 +864,41 @@ def _measure(
 
     It ends with ``BackupTimeoutError`` when ``budget`` is spent.
     """
-    expected = _regular_size(folder, name)
     digest, size = hashlib.sha256(), 0
     try:
         fd = os.open(
             name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder.fd
         )
-        with os.fdopen(fd, "rb") as handle:
-            while True:
-                if budget is not None:
-                    budget.remaining(f"the SHA-256 of {name}")
-                chunk = handle.read(_HASH_CHUNK)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                size += len(chunk)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise BackupSetError(f"{name} in {folder.path} is not a regular file")
+            if not info.st_size:
+                raise BackupSetError(f"{name} in {folder.path} is empty")
+            expected = info.st_size
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                while True:
+                    if budget is not None:
+                        budget.remaining(f"the SHA-256 of {name}")
+                    chunk = handle.read(_HASH_CHUNK)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    size += len(chunk)
+        finally:
+            if fd != -1:
+                os.close(fd)
         if budget is not None:
             # The last read can have spent it.
             budget.remaining(f"the SHA-256 of {name}")
+    except FileNotFoundError:
+        raise BackupSetError(f"{name} is missing from {folder.path}") from None
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BackupSetError(
+                f"{name} in {folder.path} is not a regular file"
+            ) from None
         raise BackupSetError(
             f"cannot read {name} in {folder.path}: {exc.strerror}"
         ) from None

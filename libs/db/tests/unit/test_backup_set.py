@@ -906,6 +906,51 @@ def test_the_budget_covers_the_last_read_of_the_last_dump(
     assert _names(case.work) == set()
 
 
+def test_measure_refuses_a_dump_that_changes_while_it_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dump = tmp_path / "platform.dump"
+    dump.write_bytes(b"PGDMP-initial")
+    real_fdopen = os.fdopen
+
+    class ShrinkingSource(io.BufferedReader):
+        @override
+        def read(self, size: int | None = -1, /) -> bytes:
+            dump.write_bytes(b"PG")
+            return super().read(size)
+
+    def fdopen(fd: int, mode: str = "r", *arguments: Any, **options: Any) -> Any:
+        if mode == "rb":
+            return ShrinkingSource(io.FileIO(fd, mode))
+        return real_fdopen(fd, mode, *arguments, **options)
+
+    monkeypatch.setattr(backup_set.os, "fdopen", fdopen)
+    with backup_set.Folder(tmp_path) as folder:
+        folder.hold()
+        with pytest.raises(BackupSetError, match="changed while it was read"):
+            backup_set._measure(folder, dump.name)
+
+
+def test_measure_refuses_a_non_regular_or_empty_file(tmp_path: Path) -> None:
+    target = tmp_path / "real.dump"
+    target.write_bytes(b"PGDMP")
+    link = tmp_path / "link.dump"
+    link.symlink_to(target)
+    fifo = tmp_path / "pipe.dump"
+    os.mkfifo(fifo)
+    empty = tmp_path / "empty.dump"
+    empty.write_bytes(b"")
+    with backup_set.Folder(tmp_path) as folder:
+        folder.hold()
+        for bad in (link.name, fifo.name):
+            with pytest.raises(BackupSetError, match="not a regular file"):
+                backup_set._measure(folder, bad)
+        with pytest.raises(BackupSetError, match="is empty"):
+            backup_set._measure(folder, empty.name)
+        with pytest.raises(BackupSetError, match="is missing"):
+            backup_set._measure(folder, "missing.dump")
+
+
 def test_the_set_has_the_time_of_the_platform_snapshot(
     case: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1520,7 +1565,12 @@ def test_a_work_folder_that_is_a_link_or_a_file_is_refused(tmp_path: Path) -> No
             )
 
 
-def _run_with_a_signal_at(position: int, command: list[str]) -> tuple[int, bool]:
+def _run_with_a_signal_at(
+    position: int,
+    command: list[str],
+    *,
+    when: Callable[[str], bool] | None = None,
+) -> tuple[int, bool]:
     """Run ``command`` and send SIGTERM at the given line or call of its own code.
 
     Returns the exit code and whether the command got that far.
@@ -1529,13 +1579,15 @@ def _run_with_a_signal_at(position: int, command: list[str]) -> tuple[int, bool]
     stray = signal.getsignal(signal.SIGTERM)
     seen = 0
 
-    def trace(frame: Any, _event: str, _argument: object) -> Any:
+    def trace(frame: Any, event: str, _argument: object) -> Any:
         nonlocal seen
         if frame.f_code.co_filename not in ours:
             return None
         # Before the first handler is set the work has not begun, and after it is
         # reset the work is finished.
-        if signal.getsignal(signal.SIGTERM) is not stray:
+        if (when is None or when(event)) and signal.getsignal(
+            signal.SIGTERM
+        ) is not stray:
             seen += 1
             if seen == position:
                 signal.raise_signal(signal.SIGTERM)
@@ -3162,47 +3214,28 @@ def test_a_signal_at_any_moment_after_a_full_volume_keeps_the_dumps(
     for name, value in dumped.sealing().items():
         monkeypatch.setenv(name, value)
     command = ["backup", "seal", "--work", str(dumped.work), "--out", str(dumped.out)]
-    ours = {backup_set.__file__, termination.__file__}
-    stray = signal.getsignal(signal.SIGTERM)
-    full, seen, position = False, 0, 0
+    full = False
 
     def fail(_descriptor: int) -> None:
         nonlocal full
         full = True
         raise OSError(errno.ENOSPC, "disk full")
 
-    def trace(frame: Any, event: str, _argument: object) -> Any:
-        nonlocal seen
-        if frame.f_code.co_filename not in ours:
-            return None
-        # Python runs no signal handler while it looks for the block that handles an
-        # error, which is when the other events come.
-        running = event in ("call", "line")
-        if full and running and signal.getsignal(signal.SIGTERM) is not stray:
-            seen += 1
-            if seen == position:
-                signal.raise_signal(signal.SIGTERM)
-        return trace
-
-    def run() -> Generator[int]:
-        yield cli.main(command)
+    # Python runs no signal handler while it looks for the block that handles an
+    # error, which is when the other events come.
+    def after_full(event: str) -> bool:
+        return full and event in ("call", "line")
 
     monkeypatch.setattr(backup_set.os, "fsync", fail)
     codes: list[int] = []
-    before = sys.gettrace()
-    while seen >= position:
-        full, seen, position = False, 0, position + 1
-        sys.settrace(trace)
-        try:
-            # In a generator for the reason given in ``_run_with_a_signal_at``.
-            codes.append(next(run()))
-        except SystemExit as exc:
-            assert isinstance(exc.code, int)
-            codes.append(exc.code)
-        finally:
-            sys.settrace(before)
+    position, reached = 1, True
+    while reached:
+        full = False
+        code, reached = _run_with_a_signal_at(position, command, when=after_full)
+        codes.append(code)
         assert _contents(dumped.out) == earlier, position
         assert _contents(dumped.work) == plain, position
+        position += 1
     assert len(codes) > 10
     # A signal that comes too late leaves the exit code of the error.
     assert set(codes) == {143, 1}
@@ -3356,6 +3389,8 @@ def test_changed_facts_are_refused() -> None:
         (("databases", "platform", "revision"), ""),
         (("databases", "platform", "plain_bytes"), 0),
         (("databases", "platform", "plain_sha256"), "A" * 64),
+        (("databases", "platform", "plain_bytes"), 1),
+        (("databases", "platform", "plain_sha256"), "a" * 64),
     ):
         with pytest.raises(BackupSetError, match="facts.json is not valid"):
             backup_set.parse_facts(_changed(facts, *path, value=value))
