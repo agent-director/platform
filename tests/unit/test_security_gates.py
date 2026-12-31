@@ -1522,9 +1522,13 @@ def test_hook_installation_and_parallel_priority_tiers() -> None:
     assert hooks["typecheck"]["types"] == ["python"]
     assert hooks["typecheck"].get("always_run") is not True
     assert hooks["betterleaks"]["entry"] == "make scan-secrets-staged"
-    assert hooks["pytest"]["entry"] == "make pytest-unit"
+    assert hooks["pytest"]["entry"] == "make pytest-unit-affected"
     assert hooks["pytest"]["stages"] == ["pre-push", "manual"]
     assert hooks["pytest"]["always_run"] is True
+    for name in ("trivy-fs", "trivy-ci-parity"):
+        assert hooks[name]["stages"] == ["pre-push", "manual"]
+        assert hooks[name]["always_run"] is True
+        assert "files" not in hooks[name]
     for name in (
         "betterleaks",
         "detect-private-key",
@@ -1573,9 +1577,8 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     assert "^default" in nx_cfg["targetDefaults"]["typecheck"]["inputs"]
     assert "^default" in nx_cfg["targetDefaults"]["test"]["inputs"]
     python_ws = nx_cfg["namedInputs"]["pythonWorkspace"]
-    assert python_ws.index("!{workspaceRoot}/libs/db/**/*.md") > python_ws.index(
-        "{workspaceRoot}/libs/db/**/*"
-    )
+    assert "{workspaceRoot}/libs/db/**/*" not in python_ws
+    assert "!{workspaceRoot}/libs/db/**/*.md" not in python_ws
     assert python_ws.index("!{workspaceRoot}/libs/contracts/**/*.md") > python_ws.index(
         "{workspaceRoot}/libs/contracts/**/*"
     )
@@ -1693,6 +1696,11 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     assert "pnpm --filter platform-ui run contracts:types" in recipe
 
     repo_tests_proj = json.loads((ROOT / "tests/project.json").read_text())
+    for target_name in ("typecheck", "test"):
+        target_inputs = repo_tests_proj["targets"][target_name]["inputs"]
+        assert target_inputs.index(
+            "!{workspaceRoot}/libs/db/**/*.md"
+        ) > target_inputs.index("{workspaceRoot}/libs/db/**/*"), target_name
     assert {
         "{workspaceRoot}/Makefile",
         "{workspaceRoot}/prek.toml",
@@ -1705,19 +1713,40 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/.dockerignore",
         "{workspaceRoot}/trivy.yaml",
         "{workspaceRoot}/trivy-image-secrets.yaml",
+        "{workspaceRoot}/trivy-secret.yaml",
+        "{workspaceRoot}/.trivyignore",
+        "{workspaceRoot}/.trivyignore.yaml",
         "{workspaceRoot}/.betterleaks.toml",
+        "{workspaceRoot}/.gitleaks.toml",
+        "{workspaceRoot}/.secrets.baseline",
         "{workspaceRoot}/.kube-linter.yaml",
+        "{workspaceRoot}/.kube-linter-operator.yaml",
+        "{workspaceRoot}/.graphifyignore",
         "{workspaceRoot}/.checkov.yaml",
         "{workspaceRoot}/images/**/*",
+        "{workspaceRoot}/scripts/**/*",
         "{workspaceRoot}/upgrades/**/*",
-        "{workspaceRoot}/.github/workflows/**/*",
+        "{workspaceRoot}/.github/**/*",
         "{workspaceRoot}/.schemas/**/*",
         "{workspaceRoot}/tools/contracts-codegen/**/*",
     } <= set(repo_tests_proj["targets"]["test"]["inputs"])
     assert (
-        "{workspaceRoot}/.trivyignore.yaml"
+        "{workspaceRoot}/.github/workflows/**/*"
         not in repo_tests_proj["targets"]["test"]["inputs"]
     )
+    db_proj = json.loads((ROOT / "libs/db/project.json").read_text())
+    assert (
+        "{workspaceRoot}/charts/platform/README.md"
+        in (db_proj["targets"]["test"]["inputs"])
+    )
+    shared_pytest_inputs = {
+        "{workspaceRoot}/conftest.py",
+        "{workspaceRoot}/libs/db/tests/pg_plugin.py",
+        "{workspaceRoot}/libs/db/postgres-test-image.txt",
+    }
+    assert shared_pytest_inputs <= set(nx_cfg["targetDefaults"]["test"]["inputs"])
+    contracts_proj = json.loads((ROOT / "libs/contracts/project.json").read_text())
+    assert shared_pytest_inputs <= set(contracts_proj["targets"]["test"]["inputs"])
 
 
 def test_nx_cache_directory_is_shared_locally_and_workspace_local_in_ci() -> None:
@@ -3637,6 +3666,7 @@ def test_scan_image_refuses_a_request_evidence_cannot_meet(
             {"env": {"TRIVY_SKIP_DIRS": "sentinel-value"}}, id="exported-skip-dirs"
         ),
         pytest.param({"root_file": ".trivyignore"}, id="ignore-file"),
+        pytest.param({"root_file": ".trivyignore.yaml"}, id="ignore-yaml-file"),
         pytest.param({"root_file": "trivy-secret.yaml"}, id="secret-config"),
     ],
 )
@@ -4926,6 +4956,63 @@ def _make_commands(target: str) -> list[list[str]]:
     assert result.returncode == 0, result.stderr
     text = result.stdout.replace("\\\n", " ")
     return [shlex.split(line) for line in text.splitlines() if line.strip()]
+
+
+def test_scan_images_image_affected_covers_db_and_scanner_configs() -> None:
+    """Verify image_affected() in tools/scripts/scan-images.sh matches DB and scanner files."""
+    script_path = ROOT / "tools/scripts/scan-images.sh"
+    images = (
+        ("unified-api", "images/unified-api/Dockerfile"),
+        ("platform-worker", "images/platform-worker/Dockerfile"),
+        ("sandbox", "images/sandbox/Dockerfile"),
+        ("db-migrator", "images/db-migrator/Dockerfile"),
+        ("frontend", "images/frontend/Dockerfile"),
+    )
+    cases = (
+        ("trivy-secret.yaml", {name for name, _ in images}),
+        (".trivyignore", {name for name, _ in images}),
+        (".trivyignore.yaml", {name for name, _ in images}),
+        ("tools/scripts/scan-images.sh", {name for name, _ in images}),
+        ("tools/scripts/images.py", {name for name, _ in images}),
+        (
+            "libs/db/pyproject.toml",
+            {"unified-api", "platform-worker", "sandbox", "db-migrator"},
+        ),
+        (
+            "libs/db/agent_director_db/SCHEMA_HEAD",
+            {"platform-worker", "db-migrator"},
+        ),
+        (
+            "libs/db/agent_director_db/base.py",
+            {"platform-worker", "db-migrator"},
+        ),
+        ("docs/adr/009-release-and-promotion.md", set()),
+    )
+    probe_lines = [
+        f"source <(sed '/^cmd=/,$d' {shlex.quote(str(script_path))})",
+    ]
+    for diff_file, _ in cases:
+        for name, dockerfile in images:
+            probe_lines.append(
+                f"if image_affected {shlex.quote(name)} {shlex.quote(dockerfile)} {shlex.quote(diff_file)}; "
+                f"then printf '%s\\t%s\\n' {shlex.quote(diff_file)} {shlex.quote(name)}; fi"
+            )
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", "\n".join(probe_lines)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    actual: dict[str, set[str]] = {diff_file: set() for diff_file, _ in cases}
+    for line in result.stdout.splitlines():
+        if "\t" in line:
+            diff_file, name = line.split("\t", 1)
+            actual[diff_file].add(name)
+    for diff_file, expected in cases:
+        assert actual[diff_file] == expected, diff_file
 
 
 def _manifest_runs(target: str) -> list[list[str]]:

@@ -27,7 +27,14 @@
       ]
     },
     "typecheck": {
-      "command": "mise exec -- uv run --locked --no-sync pyrefly check --config pyproject.toml"
+      "command": "mise exec -- uv run --locked --no-sync pyrefly check --config pyproject.toml",
+      "inputs": [
+        "default",
+        "^default",
+        "pythonWorkspace",
+        "{workspaceRoot}/libs/db/**/*",
+        "!{workspaceRoot}/libs/db/**/*.md"
+      ]
     },
     "test": {
       "command": "mise exec -- uv run --locked --no-sync pytest tests/unit --basetemp=.cache/pytest/tmp-repo-tests",
@@ -35,6 +42,8 @@
         "default",
         "^default",
         "pythonWorkspace",
+        "{workspaceRoot}/libs/db/**/*",
+        "!{workspaceRoot}/libs/db/**/*.md",
         "{workspaceRoot}/conftest.py",
         "{workspaceRoot}/Makefile",
         "{workspaceRoot}/prek.toml",
@@ -47,8 +56,15 @@
         "{workspaceRoot}/.dockerignore",
         "{workspaceRoot}/trivy.yaml",
         "{workspaceRoot}/trivy-image-secrets.yaml",
+        "{workspaceRoot}/trivy-secret.yaml",
+        "{workspaceRoot}/.trivyignore",
+        "{workspaceRoot}/.trivyignore.yaml",
         "{workspaceRoot}/.betterleaks.toml",
+        "{workspaceRoot}/.gitleaks.toml",
+        "{workspaceRoot}/.secrets.baseline",
         "{workspaceRoot}/.kube-linter.yaml",
+        "{workspaceRoot}/.kube-linter-operator.yaml",
+        "{workspaceRoot}/.graphifyignore",
         "{workspaceRoot}/.checkov.yaml",
         "{workspaceRoot}/renovate.json",
         "{workspaceRoot}/copier.yml",
@@ -57,8 +73,9 @@
         "{workspaceRoot}/CONTRIBUTING.md",
         "{workspaceRoot}/architecture.md",
         "{workspaceRoot}/images/**/*",
+        "{workspaceRoot}/scripts/**/*",
         "{workspaceRoot}/upgrades/**/*",
-        "{workspaceRoot}/.github/workflows/**/*",
+        "{workspaceRoot}/.github/**/*",
         "{workspaceRoot}/.schemas/**/*",
         "{workspaceRoot}/tools/contracts-codegen/**/*",
         "{workspaceRoot}/tools/toolkit-template/**/*",
