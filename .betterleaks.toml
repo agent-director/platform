@@ -1,14 +1,21 @@
-betterleaksMinVersion = "1.9.0"
+minVersion = "2.0.2"
 
-[extend]
-useDefault = true
-
-[[allowlists]]
-description = "Historical pre-migration commit SHAs on main"
-commits = [
+# Historical commit SHAs on main containing only verified false positives
+# (pre-migration commits, removed upstream Helm chart archives, jq syntax,
+# and synthetic test fixtures). Never add path or regex exclusions here.
+prefilter = '''
+"git.sha" in attributes && attributes["git.sha"] in [
   "8990d700b7310bd9fd5666b846ee2ca2eeafee88",
   "587339a494b92ad2bcb4240a88013c533144c8a5",
   "611d282f947d493ea8f908c27367a9046dabcd2b",
   "589c09e5db866f1b40806ce78c6efc2068063325",
   "482b5eaa0479370fa5729ea8eafdd071a5cde7c4",
+  "0a7921b688c74d943c8b0c4ae0f89f49fdbc8fb0",
+  "b0b93e47eb1f903a8cbb3c7adc619c34de4c326f",
+  "4e123f0c03d86dbee8a1e9aa3d563c1c37994eed",
+  "44c90d6ba327d5ee751a1b4523cbaadd39b7f250",
 ]
+'''
+
+[extend]
+useDefault = true

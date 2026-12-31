@@ -416,6 +416,11 @@ def test_platform_worker_image_ships_every_core_package_it_imports() -> None:
     for source in shipped:
         assert f"|{source}/|" in scan_script, f"scan-images.sh ignores {source}"
 
+    all_copies = copy_sources(final, from_stage=False)
+    assert "libs/db/agent_director_db" in all_copies
+    assert "libs/db/agent_director_db/" in scan_script
+    assert "libs/db/pyproject\\.toml" in scan_script
+
 
 def test_db_migrator_image_ships_db_and_contracts_sources_only() -> None:
     root = Path(__file__).resolve().parents[2]

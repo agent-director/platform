@@ -463,8 +463,9 @@ _COLUMNS = text(
     + _NOT_AN_EXTENSION_MEMBER.format(catalog="pg_class", alias="c")
 )
 
-# The signature spells out the schema of every type outside ``pg_catalog``, so the
-# statement names the same routine whatever the ``search_path`` of whoever runs it.
+# The signature spells out the schema of every type (``pg_catalog`` included) and
+# ``IN`` for every argument of a function or aggregate, so the statement names the
+# exact routine whatever ``search_path`` or procedure overload exists when it runs.
 _FUNCTIONS = text(
     f"""
     SELECT quote_ident(n.nspname) || '.' || quote_ident(p.proname)
@@ -486,13 +487,12 @@ _FUNCTIONS = text(
     JOIN pg_namespace AS n ON n.oid = p.pronamespace
     CROSS JOIN LATERAL (
       SELECT string_agg(
-        CASE WHEN p.prokind <> 'p' THEN ''
+        CASE WHEN p.prokind <> 'p' THEN 'IN '
              WHEN p.proargmodes[a.n] = 'o' THEN 'OUT '
              WHEN p.proargmodes[a.n] = 'b' THEN 'INOUT '
              WHEN p.proargmodes[a.n] = 'v' THEN 'VARIADIC '
              ELSE 'IN ' END
-        || CASE WHEN s.nspname = 'pg_catalog' THEN format_type(t.oid, NULL)
-                ELSE quote_ident(s.nspname) || '.' || quote_ident(t.typname) END,
+        || quote_ident(s.nspname) || '.' || quote_ident(t.typname),
         ', ' ORDER BY a.n) AS list
       FROM unnest(coalesce(
         CASE WHEN p.prokind = 'p' THEN p.proallargtypes END, p.proargtypes::oid[]
