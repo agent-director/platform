@@ -19,11 +19,11 @@ jobs:
   scan-and-lint:
     runs-on: ubuntu-latest
     steps:
-      # Two commits: a pull request is checked out as a merge commit, and its first
-      # parent is the base that the third-party image check compares with.
+      # Full history: secret scanning walks every commit added by pull requests,
+      # the merge queue, and pushes to main, and the image check compares with HEAD^1.
       - uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up mise
@@ -101,9 +101,11 @@ jobs:
         run: |
           set -euo pipefail
           entries=(mise exec -- uv run --no-project tools/scripts/upgrade_entries.py)
-          # The commit is fetched along with the release tags, because a shallow repository
-          # cannot be completed by a fetch that matches nothing, as before the first release.
-          git fetch --no-tags --unshallow origin "$GITHUB_SHA" 'refs/tags/v*:refs/tags/v*'
+          # Only unshallow when a caller (or unit test) runs on a shallow clone;
+          # actions/checkout with fetch-depth: 0 already fetches full history and tags.
+          if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+            git fetch --no-tags --unshallow origin "$GITHUB_SHA" 'refs/tags/v*:refs/tags/v*'
+          fi
           if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
             # Checks every commit against its parent, so a refusal names the pull request.
             "${entries[@]}" require --base "$QUEUE_BASE"
