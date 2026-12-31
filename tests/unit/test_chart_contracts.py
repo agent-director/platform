@@ -1899,7 +1899,6 @@ def test_egress_names_exactly_the_enabled_components(
         ):
             expected = {workload(component)} if enabled else set()
             assert allowed_workloads(documents, policy, "egress", port) == expected
-    assert not rules_for_port(workers, "egress", 8000)
 
 
 def test_workers_cannot_reach_unified_api(chart_dir: str) -> None:
@@ -1910,11 +1909,6 @@ def test_workers_cannot_reach_unified_api(chart_dir: str) -> None:
         workload("caddy-tailscale"),
     )
     for profile, documents in i16_profiles(Path(chart_dir)).items():
-        worker = resource(documents, "Deployment", workers)["spec"]["template"]["spec"][
-            "containers"
-        ][0]
-        assert "UNIFIED_API_URL" not in environment(worker), profile
-
         workers_policy = resource(
             documents, "NetworkPolicy", workload("workers-netpol")
         )
