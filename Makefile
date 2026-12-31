@@ -41,7 +41,7 @@ PYTEST_ARGS ?=
 export CLUSTER_NAME KUBE_CONTEXT KUBECONFIG NAMESPACE RELEASE_NAME SUBSTRATE_NAMESPACE
 export SUBSTRATE_RELEASE_NAME PROVIDER_NAMESPACE PROVIDER_RELEASE_NAME PROFILE IMAGE_TAG CADDY_IMAGE MOCK_TAILNET
 
-.PHONY: help setup typecheck build-frontend lint lint-residual format test pytest-unit image-matrix nx-graph nx-affected nx-ci ci map quality-delta quality-panel test-gate dev-temporal replay-fixtures
+.PHONY: help setup typecheck build-frontend lint lint-residual format test pytest-unit pytest-unit-affected image-matrix nx-graph nx-affected nx-ci ci map quality-delta quality-panel test-gate dev-temporal replay-fixtures
 .PHONY: cluster-up cluster-down check-cluster deploy image-policy-status mock-tailnet-down teardown test-integration pytest-integration
 .PHONY: lint-helm lint-checkov lint-kubernetes lint-kube update-schemas check-schema
 .PHONY: scan-iac scan-secrets scan-secrets-staged scan-image scan-local scan-mock-images actions-lock verify-actions-lock
@@ -89,6 +89,10 @@ ifeq ($(strip $(PYTEST_ARGS)),)
 else
 	$(RUN) uv run --locked --no-sync pytest $(PYTEST_ARGS)
 endif
+
+# Pre-push gate: runs only Nx pytest projects affected since upstream/main (or origin/main).
+pytest-unit-affected:
+	MISE="$(MISE)" $(RUN) uv run --no-project tools/scripts/pytest_affected.py --projects "$(NX_PYTEST_PROJECTS)" --parallel "$(NX_PARALLEL)"
 
 image-matrix:
 	@$(RUN) uv run --no-project tools/scripts/images.py --format matrix

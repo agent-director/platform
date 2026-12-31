@@ -27,7 +27,14 @@
       ]
     },
     "typecheck": {
-      "command": "mise exec -- uv run --locked --no-sync pyrefly check --config pyproject.toml"
+      "command": "mise exec -- uv run --locked --no-sync pyrefly check --config pyproject.toml",
+      "inputs": [
+        "default",
+        "^default",
+        "pythonWorkspace",
+        "{workspaceRoot}/libs/db/**/*",
+        "!{workspaceRoot}/libs/db/**/*.md"
+      ]
     },
     "test": {
       "command": "mise exec -- uv run --locked --no-sync pytest tests/unit --basetemp=.cache/pytest/tmp-repo-tests",
@@ -35,6 +42,8 @@
         "default",
         "^default",
         "pythonWorkspace",
+        "{workspaceRoot}/libs/db/**/*",
+        "!{workspaceRoot}/libs/db/**/*.md",
         "{workspaceRoot}/conftest.py",
         "{workspaceRoot}/Makefile",
         "{workspaceRoot}/prek.toml",
@@ -58,6 +67,7 @@
         "{workspaceRoot}/architecture.md",
         "{workspaceRoot}/images/**/*",
         "{workspaceRoot}/upgrades/**/*",
+        "{workspaceRoot}/.github/**/*",
         "{workspaceRoot}/.github/workflows/**/*",
         "{workspaceRoot}/.schemas/**/*",
         "{workspaceRoot}/tools/contracts-codegen/**/*",

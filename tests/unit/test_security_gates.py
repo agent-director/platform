@@ -1522,9 +1522,21 @@ def test_hook_installation_and_parallel_priority_tiers() -> None:
     assert hooks["typecheck"]["types"] == ["python"]
     assert hooks["typecheck"].get("always_run") is not True
     assert hooks["betterleaks"]["entry"] == "make scan-secrets-staged"
-    assert hooks["pytest"]["entry"] == "make pytest-unit"
+    assert hooks["pytest"]["entry"] == "make pytest-unit-affected"
     assert hooks["pytest"]["stages"] == ["pre-push", "manual"]
     assert hooks["pytest"]["always_run"] is True
+    trivy_fs_files = re.compile(hooks["trivy-fs"]["files"])
+    assert trivy_fs_files.search("charts/platform/values.yaml")
+    assert trivy_fs_files.search("images/unified-api/Dockerfile")
+    assert trivy_fs_files.search("trivy.yaml")
+    assert not trivy_fs_files.search("docs/adr/009-release-and-promotion.md")
+    assert not trivy_fs_files.search("libs/db/agent_director_db/base.py")
+    trivy_parity_files = re.compile(hooks["trivy-ci-parity"]["files"])
+    assert trivy_parity_files.search("images/unified-api/Dockerfile")
+    assert trivy_parity_files.search("apps/core/unified_api/main.py")
+    assert not trivy_parity_files.search("docs/adr/009-release-and-promotion.md")
+    assert not trivy_parity_files.search("charts/platform/values.yaml")
+    assert not trivy_parity_files.search("libs/db/agent_director_db/base.py")
     for name in (
         "betterleaks",
         "detect-private-key",
@@ -1573,9 +1585,8 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     assert "^default" in nx_cfg["targetDefaults"]["typecheck"]["inputs"]
     assert "^default" in nx_cfg["targetDefaults"]["test"]["inputs"]
     python_ws = nx_cfg["namedInputs"]["pythonWorkspace"]
-    assert python_ws.index("!{workspaceRoot}/libs/db/**/*.md") > python_ws.index(
-        "{workspaceRoot}/libs/db/**/*"
-    )
+    assert "{workspaceRoot}/libs/db/**/*" not in python_ws
+    assert "!{workspaceRoot}/libs/db/**/*.md" not in python_ws
     assert python_ws.index("!{workspaceRoot}/libs/contracts/**/*.md") > python_ws.index(
         "{workspaceRoot}/libs/contracts/**/*"
     )
@@ -1693,6 +1704,11 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     assert "pnpm --filter platform-ui run contracts:types" in recipe
 
     repo_tests_proj = json.loads((ROOT / "tests/project.json").read_text())
+    for target_name in ("typecheck", "test"):
+        target_inputs = repo_tests_proj["targets"][target_name]["inputs"]
+        assert target_inputs.index(
+            "!{workspaceRoot}/libs/db/**/*.md"
+        ) > target_inputs.index("{workspaceRoot}/libs/db/**/*"), target_name
     assert {
         "{workspaceRoot}/Makefile",
         "{workspaceRoot}/prek.toml",
@@ -1710,6 +1726,7 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/.checkov.yaml",
         "{workspaceRoot}/images/**/*",
         "{workspaceRoot}/upgrades/**/*",
+        "{workspaceRoot}/.github/**/*",
         "{workspaceRoot}/.github/workflows/**/*",
         "{workspaceRoot}/.schemas/**/*",
         "{workspaceRoot}/tools/contracts-codegen/**/*",

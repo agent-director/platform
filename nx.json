@@ -15,9 +15,7 @@
       "{workspaceRoot}/mise.toml",
       "{workspaceRoot}/mise.lock",
       "{workspaceRoot}/libs/contracts/**/*",
-      "!{workspaceRoot}/libs/contracts/**/*.md",
-      "{workspaceRoot}/libs/db/**/*",
-      "!{workspaceRoot}/libs/db/**/*.md"
+      "!{workspaceRoot}/libs/contracts/**/*.md"
     ],
     "nodeWorkspace": [
       "{workspaceRoot}/apps/ui/scripts/**/*",
