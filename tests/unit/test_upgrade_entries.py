@@ -901,7 +901,7 @@ STEP = "Check breaking-change entries"
 
 def ci_step() -> dict[str, Any]:
     path = ROOT / ".github/workflows/infra-ci.yml"
-    steps = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]["scan-and-lint"][
+    steps = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]["nx-workspace"][
         "steps"
     ]
     (step,) = [step for step in steps if step.get("name") == STEP]
