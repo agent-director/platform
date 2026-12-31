@@ -1107,7 +1107,7 @@ def test_the_ci_step_runs_on_a_full_history_checkout(ci: CiStep) -> None:
     done = ci.run("merge_group", base=base, shallow=False)
     assert done.returncode == 0, done.stderr
 
-    # A pull request deleting an entry from a tagged release still fails on a full clone.
+    # A pull request deleting an entry not yet in the newest v* tag still fails on a full clone.
     shutil.rmtree(ci.origin / "upgrades/2027-01-01-x")
     merge_commit(ci.origin, "wip")
     done = ci.run("pull_request", title="chore: tidies", shallow=False)
