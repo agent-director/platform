@@ -19,6 +19,9 @@ STORES_FILE = "tests/integration/persistence.toml"
 # The directory whose tests prove that a store is restored.
 PROOF_DIRECTORY = "tests/integration/recovery"
 PROOF_PENDING = "recovery job"
+# The directory whose cluster tests prove that an outside action happens once.
+OUTSIDE_TEST_DIRECTORY = "tests/integration"
+ALLOWED_SECTIONS = frozenset({"store", "outside"})
 
 # What the charts declare.
 CHART_KINDS = ("database", "volume", "bucket", "secret")
@@ -36,6 +39,7 @@ PLACEHOLDERS = {
 
 REQUIRED_FIELDS = ("kind", "name", "fate", "reason", "owner")
 PROOF_FIELDS = ("proof", "proof_pending")
+OUTSIDE_REQUIRED_FIELDS = ("workload", "namespace", "writes", "reason", "owner")
 
 
 class StoreListError(ValueError):
@@ -126,8 +130,10 @@ def _entry(where: str, item: dict[str, Any]) -> Entry:
 def read_stores(path: Path = REPO_ROOT / STORES_FILE) -> list[Entry]:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     items = data.get("store", [])
-    if set(data) - {"store"} or not isinstance(items, list):
-        raise StoreListError(f"{path.name}: only [[store]] entries are allowed")
+    if set(data) - ALLOWED_SECTIONS or not isinstance(items, list):
+        raise StoreListError(
+            f"{path.name}: only [[store]] and [[outside]] entries are allowed"
+        )
     entries = [
         _entry(f"{path.name}: [[store]] #{index} ({item.get('name', 'no name')})", item)
         for index, item in enumerate(items, start=1)
@@ -135,6 +141,98 @@ def read_stores(path: Path = REPO_ROOT / STORES_FILE) -> list[Entry]:
     if len({entry.store for entry in entries}) != len(entries):
         raise StoreListError(f"{path.name}: a store is listed twice")
     return entries
+
+
+@dataclass(frozen=True, order=True)
+class Workload:
+    """A workload in a namespace."""
+
+    name: str
+    namespace: str
+
+    def __str__(self) -> str:
+        return f"{self.namespace}/{self.name}"
+
+
+@dataclass(frozen=True)
+class OutsideEntry:
+    """A decision about a workload whose NetworkPolicies allow egress to public addresses."""
+
+    workload: Workload
+    writes: bool
+    reason: str
+    owner: str
+    test: str | None
+
+
+def _outside_entry(where: str, item: dict[str, Any]) -> OutsideEntry:
+    for name in OUTSIDE_REQUIRED_FIELDS:
+        if name not in item:
+            raise StoreListError(f"{where}: missing {name}")
+    for name, value in item.items():
+        if name not in (*OUTSIDE_REQUIRED_FIELDS, "test"):
+            raise StoreListError(f"{where}: unknown field {one_line(name)}")
+        if name == "writes":
+            if not isinstance(value, bool):
+                raise StoreListError(f"{where}: writes must be true or false")
+            continue
+        if not isinstance(value, str) or not value.strip() or one_line(value) != value:
+            raise StoreListError(f"{where}: {name} must be one line of text")
+    if OWNER.fullmatch(item["owner"]) is None:
+        raise StoreListError(f"{where}: owner is not a roadmap item id")
+    writes: bool = item["writes"]
+    test: str | None = item.get("test")
+    if writes and test is None:
+        raise StoreListError(
+            f'{where}: a workload with writes = true needs test = "<test>"'
+        )
+    if not writes and test is not None:
+        raise StoreListError(
+            f"{where}: a workload with writes = false may not name a test"
+        )
+    return OutsideEntry(
+        Workload(item["workload"], item["namespace"]),
+        writes,
+        item["reason"],
+        item["owner"],
+        test,
+    )
+
+
+def read_outside(path: Path = REPO_ROOT / STORES_FILE) -> list[OutsideEntry]:
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    items = data.get("outside", [])
+    if set(data) - ALLOWED_SECTIONS or not isinstance(items, list):
+        raise StoreListError(
+            f"{path.name}: only [[store]] and [[outside]] entries are allowed"
+        )
+    entries = [
+        _outside_entry(
+            f"{path.name}: [[outside]] #{index} ({item.get('workload', 'no workload')})",
+            item,
+        )
+        for index, item in enumerate(items, start=1)
+    ]
+    if len({entry.workload for entry in entries}) != len(entries):
+        raise StoreListError(f"{path.name}: a workload is listed twice")
+    return entries
+
+
+def undecided_outside(workloads: Iterable[Workload]) -> str:
+    """What to do about workloads with public egress and no entry, with the lines to add."""
+    lines = [
+        f'[[outside]]\nworkload = "{workload.name}"\n'
+        f'namespace = "{workload.namespace}"\n'
+        'writes = false\nreason = ""\nowner = ""\n'
+        for workload in sorted(workloads)
+    ]
+    return (
+        "Decide whether these workloads with public egress write to the outside, "
+        f"and add to {STORES_FILE}:\n\n" + "\n".join(lines) + "\n"
+        'When writes = true, also add test = "<test>", a cluster test in '
+        f"{OUTSIDE_TEST_DIRECTORY} that calls check_once. "
+        "See tests/README.md, Outside actions."
+    )
 
 
 def runtime_stores_without_entry(
