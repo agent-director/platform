@@ -256,3 +256,103 @@ def test_cli_exec_and_run_refuse_corrupt_env_file(tmp_path: Path) -> None:
         == EXIT_REFUSED
     )
     assert not (tmp_path / "runs" / "env-err").exists()
+
+
+def test_cli_rejects_trailing_command_on_non_command_subcommands(
+    tmp_path: Path,
+) -> None:
+    runs = str(tmp_path / "runs")
+    assert main(["version", "--", "extra"]) == EXIT_REFUSED
+    assert main(["list", "--runs", runs, "--", "extra"]) == EXIT_REFUSED
+    assert main(["status", "--runs", runs, "--id", "r1", "--", "extra"]) == EXIT_REFUSED
+    assert main(["follow", "--runs", runs, "--id", "r1", "--", "extra"]) == EXIT_REFUSED
+    assert main(["cancel", "--runs", runs, "--id", "r1", "--", "extra"]) == EXIT_REFUSED
+
+
+def test_cli_exec_cwd_and_missing_executable(tmp_path: Path) -> None:
+    workdir = tmp_path / "sub"
+    workdir.mkdir()
+    driver = (
+        "import sys; from sandbox_exec.cli import main; "
+        "raise SystemExit(main(sys.argv[1:]))"
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            driver,
+            "exec",
+            "--cwd",
+            str(workdir),
+            "--",
+            sys.executable,
+            "-c",
+            "import os; print(os.getcwd())",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert Path(proc.stdout.strip()).resolve() == workdir.resolve()
+
+    assert (
+        main(["exec", "--cwd", str(tmp_path / "missing"), "--", sys.executable])
+        == EXIT_REFUSED
+    )
+    assert main(["exec", "--", "/nonexistent-binary-sandbox-exec"]) == EXIT_REFUSED
+
+
+def test_cli_list_returns_only_active_runs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runs = str(tmp_path / "runs")
+    assert (
+        main(
+            [
+                "run",
+                "--runs",
+                runs,
+                "--id",
+                "done-1",
+                "--group",
+                "g1",
+                "--timeout",
+                "10",
+                "--",
+                sys.executable,
+                "-c",
+                "print('done')",
+            ]
+        )
+        == EXIT_OK
+    )
+    assert main(["follow", "--runs", runs, "--id", "done-1"]) == EXIT_OK
+    assert (
+        main(
+            [
+                "run",
+                "--runs",
+                runs,
+                "--id",
+                "active-1",
+                "--group",
+                "g2",
+                "--timeout",
+                "30",
+                "--",
+                sys.executable,
+                "-c",
+                "import time; time.sleep(30)",
+            ]
+        )
+        == EXIT_OK
+    )
+    try:
+        capsys.readouterr()
+        assert main(["list", "--runs", runs]) == EXIT_OK
+        entries = json.loads(capsys.readouterr().out)
+        assert [item["id"] for item in entries] == ["active-1"]
+        assert entries[0]["group"] == "g2"
+    finally:
+        main(["cancel", "--runs", runs, "--id", "active-1"])

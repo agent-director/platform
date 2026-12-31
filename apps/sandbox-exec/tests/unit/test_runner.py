@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -27,6 +29,8 @@ from sandbox_exec.runner import (
     EXIT_REFUSED,
     EXIT_UNKNOWN,
     EXIT_UPLOAD_INCOMPLETE,
+    _supervise_child,
+    build_command_env,
     cancel_run,
     cleanup_abandoned_staging,
     follow_run,
@@ -126,6 +130,8 @@ def test_run_directory_mode_and_symlink_refusal(tmp_path: Path) -> None:
     (runs_dir / "link-id").symlink_to(target)
     status_code, _ = status_run(runs_dir, "link-id")
     assert status_code == EXIT_UNKNOWN
+    assert follow_run(runs_dir, "link-id") == EXIT_UNKNOWN
+    assert cancel_run(runs_dir, run_id="link-id") == EXIT_UNKNOWN
 
 
 def test_upload_valid_and_failure_leaves_id_free(tmp_path: Path) -> None:
@@ -212,11 +218,23 @@ def test_abandoned_staging_cleanup(tmp_path: Path) -> None:
     old_time = time.time() - 7200
     os.utime(old_staging, (old_time, old_time))
 
+    locked_staging = runs_dir / ".staging-locked-9999"
+    locked_staging.mkdir()
+    lock_file = locked_staging / "runner.lock"
+    lock_fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+    os.utime(locked_staging, (old_time, old_time))
+
     fresh_staging = runs_dir / ".staging-fresh-5678"
     fresh_staging.mkdir()
 
-    cleanup_abandoned_staging(runs_dir, max_age_seconds=3600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        cleanup_abandoned_staging(runs_dir, max_age_seconds=3600)
+    finally:
+        os.close(lock_fd)
+
     assert not old_staging.exists()
+    assert locked_staging.exists()
     assert fresh_staging.exists()
 
 
@@ -1179,7 +1197,7 @@ def test_output_write_failure_kills_child_process(tmp_path: Path) -> None:
     runs_dir = tmp_path / "runs"
     pid_file = tmp_path / "child.pid"
     pkg_parent = str(Path(__file__).resolve().parents[2])
-    # Run the supervisor under a tight RLIMIT_FSIZE (1024 bytes) so writing 64 KiB
+    # Run the supervisor under a tight RLIMIT_FSIZE (4096 bytes) so writing 16 KiB
     # to stdout raises EFBIG inside the supervisor.
     driver = f"""
 import resource, sys
@@ -1318,8 +1336,51 @@ def test_cancel_group_handles_many_historical_runs_without_holding_fds(
         == EXIT_OK
     )
     _wait_until_running(runs_dir, "live-1")
-    assert cancel_run(runs_dir, group="grp-many") == EXIT_OK
+    # Run cancel_run in a subprocess with RLIMIT_NOFILE below the 150 historical runs
+    # so holding one FD per directory would deterministically fail with EMFILE.
+    pkg_parent = str(Path(__file__).resolve().parents[2])
+    cancel_driver = f"""
+import resource, sys
+from pathlib import Path
+sys.path.insert(0, {pkg_parent!r})
+from sandbox_exec.runner import cancel_run
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+target = min(soft, 64)
+resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+raise SystemExit(cancel_run(Path({str(runs_dir)!r}), group="grp-many"))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", cancel_driver],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == EXIT_OK, proc.stderr
     assert _wait_for_status(runs_dir, "live-1")["status"] == "cancelled"
+
+
+def test_cancel_group_and_list_runs_propagate_emfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    (runs_dir / "run-1").mkdir()
+
+    real_open = os.open
+
+    def fail_on_child(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if path == "run-1" and "dir_fd" in kwargs:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", fail_on_child)
+    with pytest.raises(OSError) as cancel_exc:
+        cancel_run(runs_dir, group="grp-1")
+    assert cancel_exc.value.errno == errno.EMFILE
+
+    with pytest.raises(OSError) as list_exc:
+        list_runs(runs_dir)
+    assert list_exc.value.errno == errno.EMFILE
 
 
 def test_cancel_drains_large_cleanup_output_during_grace_period(tmp_path: Path) -> None:
@@ -1361,21 +1422,249 @@ def test_cancel_drains_large_cleanup_output_during_grace_period(tmp_path: Path) 
     assert res["stdout_bytes"] == 256 * 1024
 
 
-def test_follow_rejects_oversized_offset(tmp_path: Path) -> None:
+def test_follow_rejects_oversized_and_negative_offsets_and_resumes_stderr(
+    tmp_path: Path,
+) -> None:
     runs_dir = tmp_path / "runs"
+    max_seek = (1 << 63) - 1
+    assert follow_run(runs_dir, "any-id", stdout_from=-1) == EXIT_REFUSED
+    assert follow_run(runs_dir, "any-id", stderr_from=-1) == EXIT_REFUSED
+    assert follow_run(runs_dir, "any-id", stdout_from=max_seek + 1) == EXIT_REFUSED
+    assert follow_run(runs_dir, "any-id", stderr_from=max_seek + 1) == EXIT_REFUSED
+    assert follow_run(runs_dir, "any-id", stdout_from=max_seek) == EXIT_UNKNOWN
+    assert follow_run(runs_dir, "any-id", stderr_from=max_seek) == EXIT_UNKNOWN
+
+    assert (
+        run_command(
+            runs_dir=runs_dir,
+            run_id="stderr-resume",
+            group="grp-1",
+            timeout=10.0,
+            command=[
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write('abcdef\\n'); sys.stderr.flush()",
+            ],
+        )
+        == EXIT_OK
+    )
+    _wait_for_status(runs_dir, "stderr-resume")
+    out_buf = io.BytesIO()
+    err_buf = io.BytesIO()
     assert (
         follow_run(
             runs_dir,
-            "any-id",
-            stdout_from=1 << 80,
+            "stderr-resume",
+            stdout_from=0,
+            stderr_from=3,
+            stdout_out=out_buf,
+            stderr_out=err_buf,
         )
-        == EXIT_REFUSED
+        == EXIT_OK
+    )
+    assert err_buf.getvalue() == b"def\n"
+
+
+def test_run_command_returns_refused_when_supervisor_exits_before_handshake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs_dir = tmp_path / "runs"
+
+    class _DeadSupervisor:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", _DeadSupervisor)
+    rc = run_command(
+        runs_dir=runs_dir,
+        run_id="dead-sup-1",
+        group="grp-1",
+        timeout=10.0,
+        command=[sys.executable, "-c", "pass"],
+    )
+    assert rc == EXIT_REFUSED
+
+
+def test_continuous_output_after_truncation_does_not_starve_timeout(
+    tmp_path: Path,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    script = (
+        "import sys\n"
+        "chunk = b'A' * 65536\n"
+        "while True:\n"
+        "    sys.stdout.buffer.write(chunk)\n"
+    )
+    start = time.monotonic()
+    assert (
+        run_command(
+            runs_dir=runs_dir,
+            run_id="flood-timeout-1",
+            group="grp-flood",
+            timeout=0.4,
+            max_output=1024,
+            cancel_grace=0.2,
+            command=[sys.executable, "-c", script],
+        )
+        == EXIT_OK
+    )
+    res = _wait_for_status(runs_dir, "flood-timeout-1", timeout=5.0)
+    elapsed = time.monotonic() - start
+    assert elapsed < 4.0
+    assert res["status"] == "timed_out"
+    assert res["stdout_bytes"] == 1024
+    assert res["stdout_truncated"] is True
+    assert res["truncated"] is True
+
+
+def test_timeout_drains_large_cleanup_output_during_grace_period(
+    tmp_path: Path,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    script = (
+        "import signal, sys, time\n"
+        "def on_term(_s, _f):\n"
+        "    sys.stdout.buffer.write(b'O' * (128 * 1024))\n"
+        "    sys.stdout.buffer.flush()\n"
+        "    sys.stderr.buffer.write(b'E' * (128 * 1024))\n"
+        "    sys.stderr.buffer.flush()\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "time.sleep(30)\n"
     )
     assert (
-        follow_run(
-            runs_dir,
-            "any-id",
-            stderr_from=1 << 80,
+        run_command(
+            runs_dir=runs_dir,
+            run_id="timeout-drain-1",
+            group="grp-timeout-drain",
+            timeout=0.3,
+            cancel_grace=2.0,
+            command=[sys.executable, "-c", script],
         )
-        == EXIT_REFUSED
+        == EXIT_OK
     )
+    res = _wait_for_status(runs_dir, "timeout-drain-1", timeout=5.0)
+    assert res["status"] == "timed_out"
+    assert res["stdout_bytes"] == 128 * 1024
+    assert res["stderr_bytes"] == 128 * 1024
+
+
+def test_write_failure_during_grace_period_does_not_write_result_json(
+    tmp_path: Path,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    ready = tmp_path / "ready"
+    pkg_parent = str(Path(__file__).resolve().parents[2])
+    driver = f"""
+import resource, sys
+from pathlib import Path
+sys.path.insert(0, {pkg_parent!r})
+from sandbox_exec.runner import run_command
+resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+script = (
+    "import pathlib, signal, sys, time\\n"
+    "def on_term(_s, _f):\\n"
+    "    sys.stdout.buffer.write(b'X' * 16384)\\n"
+    "    sys.stdout.buffer.flush()\\n"
+    "    sys.exit(0)\\n"
+    "signal.signal(signal.SIGTERM, on_term)\\n"
+    f"pathlib.Path({str(ready)!r}).write_text('ready')\\n"
+    "time.sleep(30)\\n"
+)
+rc = run_command(
+    runs_dir=Path({str(runs_dir)!r}),
+    run_id="grace-fsize-1",
+    group="grp-grace-fsize",
+    timeout=30.0,
+    cancel_grace=1.0,
+    command=[sys.executable, "-c", script],
+)
+raise SystemExit(rc)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", driver],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == EXIT_OK, proc.stderr
+    deadline = time.monotonic() + 5.0
+    while not ready.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert ready.exists()
+
+    assert cancel_run(runs_dir, run_id="grace-fsize-1") == EXIT_OK
+    res = _wait_for_status(runs_dir, "grace-fsize-1")
+    assert res["status"] == "lost"
+    assert not (runs_dir / "grace-fsize-1" / "result.json").exists()
+
+
+def test_build_command_env_handles_non_dict_and_symlink_env_file(
+    tmp_path: Path,
+) -> None:
+    list_env = tmp_path / "list.json"
+    list_env.write_text('["not", "a", "dict"]', encoding="utf-8")
+    with pytest.raises(TypeError):
+        build_command_env(base_env={}, env_file=list_env)
+
+    mixed_env = tmp_path / "mixed.json"
+    mixed_env.write_text(json.dumps({"GOOD": "ok", "BAD": 123}), encoding="utf-8")
+    assert build_command_env(base_env={}, env_file=mixed_env) == {"GOOD": "ok"}
+
+    real_env = tmp_path / "real.json"
+    real_env.write_text(json.dumps({"LEAK": "should-ignore"}), encoding="utf-8")
+    link_env = tmp_path / "link.json"
+    link_env.symlink_to(real_env)
+    assert build_command_env(base_env={"BASE": "1"}, env_file=link_env) == {"BASE": "1"}
+
+
+def test_supervise_child_polls_and_drains_before_deadline_expiry(
+    tmp_path: Path,
+) -> None:
+    """A child that has already exited right as timeout expires reports exited, not timed_out."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    stdout_path = run_dir / "stdout"
+    stderr_path = run_dir / "stderr"
+    stdout_path.write_bytes(b"")
+    stderr_path.write_bytes(b"")
+
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdout.write('done-on-time\\n')"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    # Wait for the child to exit before entering _supervise_child with timeout_s=0.0
+    # so the first loop iteration sees both child.poll() == 0 and now >= deadline.
+    child.wait(timeout=5.0)
+
+    dir_fd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
+    stdout_fd = os.open("stdout", os.O_WRONLY, dir_fd=dir_fd)
+    stderr_fd = os.open("stderr", os.O_WRONLY, dir_fd=dir_fd)
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    try:
+        drainer, cancelled, timed_out, child_rc, _ = _supervise_child(
+            child=child,
+            dir_fd=dir_fd,
+            wake_r=wake_r,
+            stdout_fd=stdout_fd,
+            stderr_fd=stderr_fd,
+            timeout_s=0.0,
+            max_output=DEFAULT_MAX_OUTPUT_BYTES,
+            cancel_grace=0.2,
+            is_cancelled=lambda: False,
+        )
+    finally:
+        os.close(wake_r)
+        os.close(wake_w)
+        os.close(stdout_fd)
+        os.close(stderr_fd)
+        os.close(dir_fd)
+
+    assert cancelled is False
+    assert timed_out is False
+    assert child_rc == 0
+    assert drainer.stdout_bytes == len(b"done-on-time\n")
+    assert stdout_path.read_bytes() == b"done-on-time\n"

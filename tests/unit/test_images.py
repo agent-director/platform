@@ -573,29 +573,57 @@ def test_db_migrator_ships_a_director_db_wrapper() -> None:
     assert any(re.search(r"^ENV .*\bPYTHONPATH=/app\b", line) for line in final)
 
 
-def test_the_director_db_wrapper_runs_the_cli_without_the_current_directory(
+def _run_isolated_launcher(
     tmp_path: Path,
-) -> None:
+    *,
+    script_relpath: str,
+    replacements: dict[str, str],
+    args: list[str],
+    shadow_module: str,
+    pythonpath_poison: bool = False,
+) -> subprocess.CompletedProcess[str]:
     root = Path(__file__).resolve().parents[2]
-    text = (root / "images/db-migrator/director-db").read_text(encoding="utf-8")
-    # The image's interpreter lives at a fixed path; run the same line with this one.
-    wrapper = tmp_path / "director-db"
-    wrapper.write_text(
-        text.replace("/app/.venv/bin/python", sys.executable), encoding="utf-8"
-    )
+    text = (root / script_relpath).read_text(encoding="utf-8")
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    wrapper = tmp_path / Path(script_relpath).name
+    wrapper.write_text(text, encoding="utf-8")
     wrapper.chmod(0o755)
-    shadow = tmp_path / "bundle"
+
+    shadow = tmp_path / "shadow"
     shadow.mkdir()
-    (shadow / "argparse.py").write_text(
-        "raise SystemExit('imported from the current directory')\n", encoding="utf-8"
+    (shadow / shadow_module).write_text(
+        "raise SystemExit('imported from current directory')\n", encoding="utf-8"
     )
-    result = subprocess.run(
-        [str(wrapper), "--help"],
+    env: dict[str, str] = {"PATH": os.defpath}
+    if pythonpath_poison:
+        poison = tmp_path / "poison"
+        poison.mkdir()
+        (poison / shadow_module).write_text(
+            "raise SystemExit('imported from PYTHONPATH')\n", encoding="utf-8"
+        )
+        env["PYTHONPATH"] = str(poison)
+
+    return subprocess.run(
+        [str(wrapper), *args],
         cwd=shadow,
-        env={"PATH": os.defpath},
+        env=env,
         capture_output=True,
         text=True,
         check=False,
+    )
+
+
+def test_the_director_db_wrapper_runs_the_cli_without_the_current_directory(
+    tmp_path: Path,
+) -> None:
+    # The image's interpreter lives at a fixed path; run the same line with this one.
+    result = _run_isolated_launcher(
+        tmp_path,
+        script_relpath="images/db-migrator/director-db",
+        replacements={"/app/.venv/bin/python": sys.executable},
+        args=["--help"],
+        shadow_module="argparse.py",
     )
     assert result.returncode == 0, result.stderr
     assert "upgrade" in result.stdout
@@ -634,33 +662,16 @@ def test_sandbox_image_installs_isolated_helper_without_robyn() -> None:
 
 def test_sandbox_exec_launcher_ignores_cwd_and_pythonpath(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[2]
-    launcher_text = (root / "images/sandbox/sandbox-exec").read_text(encoding="utf-8")
-    test_launcher = tmp_path / "sandbox-exec"
-    test_launcher.write_text(
-        launcher_text.replace(
-            "/opt/agent-director/bin/python3", sys.executable
-        ).replace("/opt/agent-director/lib", str(root / "apps/sandbox-exec")),
-        encoding="utf-8",
-    )
-    test_launcher.chmod(0o755)
-
-    shadow = tmp_path / "workspace"
-    shadow.mkdir()
-    (shadow / "json.py").write_text(
-        "raise SystemExit('imported from workspace')\n", encoding="utf-8"
-    )
-    poison = tmp_path / "poison"
-    poison.mkdir()
-    (poison / "json.py").write_text(
-        "raise SystemExit('imported from PYTHONPATH')\n", encoding="utf-8"
-    )
-    result = subprocess.run(
-        [str(test_launcher), "version"],
-        cwd=shadow,
-        env={"PATH": os.defpath, "PYTHONPATH": str(poison)},
-        capture_output=True,
-        text=True,
-        check=False,
+    result = _run_isolated_launcher(
+        tmp_path,
+        script_relpath="images/sandbox/sandbox-exec",
+        replacements={
+            "/opt/agent-director/bin/python3": sys.executable,
+            "/opt/agent-director/lib": str(root / "apps/sandbox-exec"),
+        },
+        args=["version"],
+        shadow_module="json.py",
+        pythonpath_poison=True,
     )
     assert result.returncode == 0, result.stderr
     parsed = json.loads(result.stdout)

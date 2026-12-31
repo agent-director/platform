@@ -1,24 +1,27 @@
 """Shared Pydantic v2 contract schemas across Agent Director services."""
 
 from datetime import datetime
-from typing import Literal
+from enum import StrEnum
+from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-CommandStatus = Literal[
-    "exited",
-    "signalled",
-    "timed_out",
-    "cancelled",
-    "not_started",
-    "lost",
-]
+
+class CommandStatus(StrEnum):
+    """Terminal status reported by the in-sandbox command helper."""
+
+    EXITED = "exited"
+    SIGNALLED = "signalled"
+    TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
+    NOT_STARTED = "not_started"
+    LOST = "lost"
 
 
 class CommandResult(BaseModel):
     """Result emitted by the in-sandbox command helper."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     group: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
@@ -34,7 +37,7 @@ class CommandResult(BaseModel):
     truncated: bool = False
 
     @model_validator(mode="after")
-    def _validate_consistency(self) -> "CommandResult":
+    def _validate_consistency(self) -> Self:
         if self.started_at.tzinfo is None:
             raise ValueError("started_at must be timezone-aware")
         if self.ended_at is not None and self.ended_at.tzinfo is None:
@@ -43,10 +46,10 @@ class CommandResult(BaseModel):
             raise ValueError(
                 "truncated must equal stdout_truncated or stderr_truncated"
             )
-        if self.status == "exited":
+        if self.status == CommandStatus.EXITED:
             if self.exit_code is None or self.signal is not None:
                 raise ValueError("exited status requires exit_code and forbids signal")
-        elif self.status == "signalled":
+        elif self.status == CommandStatus.SIGNALLED:
             if self.signal is None or self.exit_code is not None:
                 raise ValueError(
                     "signalled status requires signal and forbids exit_code"

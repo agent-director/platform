@@ -9,7 +9,7 @@ import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import NoReturn, override
+from typing import NoReturn
 
 from sandbox_exec.runner import (
     DEFAULT_ENV_FILE,
@@ -33,8 +33,7 @@ class _RefusedError(Exception):
 
 
 class _StrictArgumentParser(argparse.ArgumentParser):
-    @override
-    def error(self, message: str) -> NoReturn:
+    def error(self, message: str) -> NoReturn:  # pyrefly: ignore [missing-override-decorator]
         raise _RefusedError(message)
 
 
