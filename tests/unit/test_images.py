@@ -600,3 +600,69 @@ def test_the_director_db_wrapper_runs_the_cli_without_the_current_directory(
     assert result.returncode == 0, result.stderr
     assert "upgrade" in result.stdout
     assert "current directory" not in result.stderr
+
+
+def test_sandbox_image_installs_isolated_helper_without_robyn() -> None:
+    root = Path(__file__).resolve().parents[2]
+    dockerfile = root / "images/sandbox/Dockerfile"
+    text = dockerfile.read_text(encoding="utf-8")
+    assert "robyn" not in text.lower()
+    assert "maturin" not in text.lower()
+    assert "contracts" not in text
+
+    stages = dockerfile_stages(dockerfile)
+    assert len(stages) == 2
+    builder, final = stages
+    assert (
+        "COPY apps/sandbox-exec/sandbox_exec /opt/agent-director/lib/sandbox_exec"
+        in builder
+    )
+    assert (
+        "COPY --chmod=0755 images/sandbox/sandbox-exec /opt/agent-director/bin/sandbox-exec"
+        in builder
+    )
+    assert "COPY --from=builder /opt/agent-director /opt/agent-director" in final
+    assert "USER 65532:65532" in final
+    assert 'ENTRYPOINT ["/opt/agent-director/bin/sandbox-exec"]' in final
+    assert 'CMD ["version"]' in final
+
+    launcher = root / "images/sandbox/sandbox-exec"
+    assert launcher.stat().st_mode & 0o111 == 0o111
+    lines = launcher.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "#!/opt/agent-director/bin/python3 -I"
+
+
+def test_sandbox_exec_launcher_ignores_cwd_and_pythonpath(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    launcher_text = (root / "images/sandbox/sandbox-exec").read_text(encoding="utf-8")
+    test_launcher = tmp_path / "sandbox-exec"
+    test_launcher.write_text(
+        launcher_text.replace(
+            "/opt/agent-director/bin/python3", sys.executable
+        ).replace("/opt/agent-director/lib", str(root / "apps/sandbox-exec")),
+        encoding="utf-8",
+    )
+    test_launcher.chmod(0o755)
+
+    shadow = tmp_path / "workspace"
+    shadow.mkdir()
+    (shadow / "json.py").write_text(
+        "raise SystemExit('imported from workspace')\n", encoding="utf-8"
+    )
+    poison = tmp_path / "poison"
+    poison.mkdir()
+    (poison / "json.py").write_text(
+        "raise SystemExit('imported from PYTHONPATH')\n", encoding="utf-8"
+    )
+    result = subprocess.run(
+        [str(test_launcher), "version"],
+        cwd=shadow,
+        env={"PATH": os.defpath, "PYTHONPATH": str(poison)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    parsed = json.loads(result.stdout)
+    assert parsed["name"] == "sandbox-exec"
+    assert "imported from" not in result.stderr

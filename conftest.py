@@ -17,7 +17,6 @@ _GIT_HOOK_VARS = (
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    os.environ.setdefault("ROBYN_CLI", "true")
     for variable in _GIT_HOOK_VARS:
         os.environ.pop(variable, None)
     if config.option.basetemp:

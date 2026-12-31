@@ -1,0 +1,8 @@
+title = "Replace the Robyn sandbox daemon with a command helper"
+breaks = "The sandbox container image no longer runs the Robyn HTTP daemon or exposes /readyz or /hydrate, and HealthResponse, HydrateRequest, and HydrateResponse are removed from libs/contracts."
+steps = [
+  "Remove any custom references to the sandbox image Robyn HTTP server, SANDBOX_AUTH_TOKEN, or /hydrate and /readyz endpoints; nothing in the platform deployed the daemon.",
+  "Update any external Python callers importing HealthResponse, HydrateRequest, or HydrateResponse from contracts to use CommandResult and CommandStatus instead.",
+  "Deploy the new version.",
+]
+data = "kept"

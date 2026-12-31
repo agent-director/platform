@@ -1,48 +1,60 @@
 """Shared Pydantic v2 contract schemas across Agent Director services."""
 
+from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+CommandStatus = Literal[
+    "exited",
+    "signalled",
+    "timed_out",
+    "cancelled",
+    "not_started",
+    "lost",
+]
 
 
-class HealthResponse(BaseModel):
+class CommandResult(BaseModel):
+    """Result emitted by the in-sandbox command helper."""
+
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    status: Literal["ok"] = "ok"
-    service: str = "sandbox-exec"
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    group: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    status: CommandStatus
+    exit_code: int | None = Field(default=None, ge=0, le=255)
+    signal: int | None = Field(default=None, ge=1)
+    started_at: datetime
+    ended_at: datetime | None = None
+    stdout_bytes: int = Field(ge=0)
+    stderr_bytes: int = Field(ge=0)
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    truncated: bool = False
 
-
-class HydrateRequest(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    workspace_id: str = Field(
-        min_length=1,
-        max_length=128,
-        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
-    )
-    repo_url: str = Field(min_length=1)
-    ref: str = Field(default="main", min_length=1)
-
-    @field_validator("repo_url", "ref")
-    @classmethod
-    def _validate_git_argument(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("Value must not be blank or whitespace-only")
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-            raise ValueError("Value must not contain control characters")
-        if value.lstrip().startswith("-"):
-            raise ValueError("Value must not start with '-'")
-        if "\\" in value or ".." in value.split("/"):
-            raise ValueError("Value must not contain path traversal segments")
-        return value
-
-
-class HydrateResponse(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    workspace_id: str
-    hydrated: bool
-    checkout_path: str
+    @model_validator(mode="after")
+    def _validate_consistency(self) -> "CommandResult":
+        if self.started_at.tzinfo is None:
+            raise ValueError("started_at must be timezone-aware")
+        if self.ended_at is not None and self.ended_at.tzinfo is None:
+            raise ValueError("ended_at must be timezone-aware")
+        if self.truncated != (self.stdout_truncated or self.stderr_truncated):
+            raise ValueError(
+                "truncated must equal stdout_truncated or stderr_truncated"
+            )
+        if self.status == "exited":
+            if self.exit_code is None or self.signal is not None:
+                raise ValueError("exited status requires exit_code and forbids signal")
+        elif self.status == "signalled":
+            if self.signal is None or self.exit_code is not None:
+                raise ValueError(
+                    "signalled status requires signal and forbids exit_code"
+                )
+        else:
+            if self.exit_code is not None or self.signal is not None:
+                raise ValueError(f"{self.status} status forbids exit_code and signal")
+        return self
 
 
 class ConfigUpdateRequest(BaseModel):
