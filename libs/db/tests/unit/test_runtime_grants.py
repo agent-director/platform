@@ -357,7 +357,7 @@ _DEFAULTS = "ALTER DEFAULT PRIVILEGES FOR ROLE platform IN SCHEMA public"
             [
                 (
                     "REVOKE GRANT OPTION FOR EXECUTE ON ROUTINE "
-                    "public.agent_director_command_ok(jsonb) "
+                    "public.agent_director_command_ok(IN pg_catalog.jsonb) "
                     "FROM platform_app CASCADE"
                 )
             ],
@@ -679,7 +679,8 @@ def _listed_columns(table: str, privilege: str) -> str:
             runtime_grants.FUNCTIONS,
             [
                 (
-                    "GRANT EXECUTE ON ROUTINE public.agent_director_command_ok(jsonb) "
+                    "GRANT EXECUTE ON ROUTINE "
+                    "public.agent_director_command_ok(IN pg_catalog.jsonb) "
                     "TO platform_worker"
                 )
             ],
@@ -786,7 +787,8 @@ def _listed_columns(table: str, privilege: str) -> str:
             [
                 (
                     "REVOKE EXECUTE ON ROUTINE "
-                    "public.agent_director_purge_project(text, text, text) "
+                    "public.agent_director_purge_project("
+                    "IN pg_catalog.text, IN pg_catalog.text, IN pg_catalog.text) "
                     "FROM platform_worker"
                 )
             ],
@@ -976,7 +978,7 @@ _PUBLIC_CASES = [
     (
         [_PROCEDURE, "GRANT EXECUTE ON PROCEDURE public.access_p(int) TO PUBLIC"],
         runtime_grants.FUNCTIONS,
-        ["REVOKE EXECUTE ON ROUTINE public.access_p(IN integer) FROM PUBLIC"],
+        ["REVOKE EXECUTE ON ROUTINE public.access_p(IN pg_catalog.int4) FROM PUBLIC"],
     ),
     (
         [_FUNCTION, "GRANT EXECUTE ON FUNCTION public.access_f() TO PUBLIC"],
@@ -1026,7 +1028,12 @@ _PUBLIC_CASES = [
                     "GRANT EXECUTE ON PROCEDURE public.access_p(int) TO {role}",
                 ],
                 runtime_grants.FUNCTIONS,
-                ["REVOKE EXECUTE ON ROUTINE public.access_p(IN integer) FROM {role}"],
+                [
+                    (
+                        "REVOKE EXECUTE ON ROUTINE "
+                        "public.access_p(IN pg_catalog.int4) FROM {role}"
+                    )
+                ],
             ),
             (
                 [_MATVIEW, "GRANT SELECT ON public.access_m TO {role}"],
@@ -1835,7 +1842,8 @@ def test_names_with_a_percent_sign_are_printed_as_they_are(migrated_db: DbEnv) -
             ],
             "GRANT EXECUTE ON FUNCTION public.access_osa(float8, int) TO {role}",
             (
-                "REVOKE EXECUTE ON ROUTINE public.access_osa(double precision, integer)"
+                "REVOKE EXECUTE ON ROUTINE "
+                "public.access_osa(IN pg_catalog.float8, IN pg_catalog.int4)"
                 " FROM {role}"
             ),
         ),
@@ -1849,7 +1857,7 @@ def test_names_with_a_percent_sign_are_printed_as_they_are(migrated_db: DbEnv) -
             "GRANT EXECUTE ON PROCEDURE public.access_po(int) TO {role}",
             (
                 "REVOKE EXECUTE ON ROUTINE "
-                "public.access_po(IN integer, OUT integer) FROM {role}"
+                "public.access_po(IN pg_catalog.int4, OUT pg_catalog.int4) FROM {role}"
             ),
         ),
     ],
@@ -2453,7 +2461,10 @@ def test_a_check_function_of_an_extension_is_expected_for_nobody(
 
     assert _kinds(_gaps(migrated_db)) == [(WORKER, runtime_grants.FUNCTIONS)]
     assert _repair(migrated_db) == [
-        f"REVOKE EXECUTE ON ROUTINE public.similarity(text, text) FROM {WORKER}"
+        (
+            "REVOKE EXECUTE ON ROUTINE "
+            f"public.similarity(IN pg_catalog.text, IN pg_catalog.text) FROM {WORKER}"
+        )
     ]
 
 
@@ -2554,8 +2565,8 @@ def test_a_signature_is_printed_without_the_search_path(migrated_db: DbEnv) -> N
     )
 
     assert _repair(migrated_db) == [
-        f"REVOKE EXECUTE ON ROUTINE public.access_ov(ov.dup) FROM {WORKER}",
-        f"REVOKE EXECUTE ON ROUTINE public.access_ov(public.dup) FROM {WORKER}",
+        f"REVOKE EXECUTE ON ROUTINE public.access_ov(IN ov.dup) FROM {WORKER}",
+        f"REVOKE EXECUTE ON ROUTINE public.access_ov(IN public.dup) FROM {WORKER}",
     ]
 
 
@@ -2594,13 +2605,66 @@ def test_a_procedure_that_differs_from_another_in_an_out_argument_is_named_exact
     printed = _repair(migrated_db)
     assert printed == [
         (
-            "REVOKE EXECUTE ON ROUTINE public.access_q(IN integer, OUT integer) "
+            "REVOKE EXECUTE ON ROUTINE "
+            "public.access_q(IN pg_catalog.int4, OUT pg_catalog.int4) "
             f"FROM {WORKER}"
         )
     ]
 
     _owner_executes(migrated_db, *printed)
 
+    assert _gaps(migrated_db) == []
+
+
+def test_repair_qualifies_pg_catalog_types_under_shadowing_search_path(
+    migrated_db: DbEnv,
+) -> None:
+    """With ``search_path = shadow, pg_catalog``, a ``REVOKE`` for
+    ``public.s(pg_catalog.text)`` must not resolve to ``shadow.text``."""
+    _owner_executes(
+        migrated_db,
+        "CREATE SCHEMA shadow",
+        "CREATE TYPE shadow.text AS ENUM ('a')",
+        "CREATE FUNCTION public.access_s(x pg_catalog.text) RETURNS int "
+        "LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION public.access_s(x shadow.text) RETURNS int "
+        "LANGUAGE sql AS 'SELECT 2'",
+        "REVOKE EXECUTE ON FUNCTION public.access_s(pg_catalog.text) FROM PUBLIC",
+        "REVOKE EXECUTE ON FUNCTION public.access_s(shadow.text) FROM PUBLIC",
+        f"GRANT EXECUTE ON FUNCTION public.access_s(pg_catalog.text) TO {WORKER}",
+    )
+
+    printed = _repair(migrated_db)
+    assert printed == [
+        f"REVOKE EXECUTE ON ROUTINE public.access_s(IN pg_catalog.text) FROM {WORKER}"
+    ]
+
+    _owner_executes(migrated_db, "SET search_path = shadow, pg_catalog", *printed)
+    assert _gaps(migrated_db) == []
+
+
+def test_repair_disambiguates_function_from_out_parameter_procedure(
+    migrated_db: DbEnv,
+) -> None:
+    """A function ``am(int)`` beside ``PROCEDURE am(OUT int)`` requires ``IN`` on
+    the function signature so ``REVOKE ... ON ROUTINE`` is unambiguous."""
+    _owner_executes(
+        migrated_db,
+        "CREATE FUNCTION public.access_am(x int) RETURNS int "
+        "LANGUAGE sql AS 'SELECT x'",
+        "CREATE PROCEDURE public.access_am(OUT x int) "
+        "LANGUAGE plpgsql AS 'BEGIN x := 1; END'",
+        "REVOKE EXECUTE ON FUNCTION public.access_am(IN int) FROM PUBLIC",
+        "REVOKE EXECUTE ON PROCEDURE public.access_am(OUT int) FROM PUBLIC",
+        f"GRANT EXECUTE ON FUNCTION public.access_am(IN int) TO {WORKER}",
+    )
+
+    printed = _repair(migrated_db)
+    assert printed == [
+        f"REVOKE EXECUTE ON ROUTINE public.access_am(IN pg_catalog.int4) FROM {WORKER}"
+    ]
+
+    _owner_executes(migrated_db, *printed)
     assert _gaps(migrated_db) == []
 
 
