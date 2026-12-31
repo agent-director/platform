@@ -12,7 +12,7 @@ import pytest
 
 
 def _load_fixture_module() -> ModuleType:
-    path = Path(__file__).with_name("conftest.py")
+    path = Path(__file__).resolve().parents[1] / "pg_plugin.py"
     spec = importlib.util.spec_from_file_location("_db_fixture_module", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

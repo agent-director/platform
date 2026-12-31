@@ -3323,7 +3323,13 @@ def _run_scan(
         proc = subprocess.CompletedProcess(argv, script.returncode, out, err)
     else:
         proc = subprocess.run(
-            argv, cwd=repo, env=child_env, capture_output=True, text=True, check=False
+            argv,
+            cwd=repo,
+            env=child_env,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
         )
     commands: list[str] = []
     for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
@@ -3731,9 +3737,15 @@ def test_an_image_scan_needs_an_image_with_one_platform(
         ("WARN\tUsing severities from other vendors for some vulnerabilities.", True),
         ("WARN\t[secret] The size of the scanned file is too large. Use x", True),
         ("WARN\tUnsupported os\tfamily=none", False),
+        ("WARN\tUnsupported os\tUsing severities from other vendors", False),
         ("WARN\tVersion matching error\terr=x", False),
+        ("ERROR\tUsing severities from other vendors", False),
         ("ERROR\t[secret] Failed to read content during streaming\terr=x", False),
         ("DEBUG\tWalk error\tfile_path=x", False),
+        (
+            "DEBUG\tWalk error\tfile_path=\tWARN\tUsing severities from other vendors",
+            False,
+        ),
     ],
 )
 def test_scan_image_refuses_a_scan_that_logs_trouble(
@@ -3747,6 +3759,64 @@ def test_scan_image_refuses_a_scan_that_logs_trouble(
     # Trouble is shown even where Trivy itself logs it only for debugging.
     assert (line in run.proc.stderr) is not (accepted and line.startswith("DEBUG"))
     assert run.reports == []
+
+
+def test_scan_image_handles_nul_bytes_in_trivy_log(tmp_path: Path) -> None:
+    log = "T\\tDEBUG\\tstarted\\nT\\tWARN\\tUnsupported os\\tblob\\0000tail\\nT\\tDEBUG\\tblob\\0000tail\\n"
+    run = _run_scan(tmp_path, env={"FAKE_TRIVY_LOG": log})
+    assert run.proc.returncode != 0
+    assert "Unsupported os" in run.proc.stderr
+
+
+def test_scan_image_prints_fatal_error_when_log_has_nul_bytes(tmp_path: Path) -> None:
+    log = "T\\tDEBUG\\tblob\\0000tail\\n2026-12-26T00:00:00Z\\tFATAL\\tFatal error\\n"
+    run = _run_scan(tmp_path, env={"FAKE_SCAN_EXIT": "1", "FAKE_TRIVY_LOG": log})
+    assert run.proc.returncode != 0
+    assert "Fatal error" in run.proc.stderr
+
+
+def test_scan_image_handles_invalid_utf8_in_trivy_log(tmp_path: Path) -> None:
+    log = "T\\tDEBUG\\tstarted\\n\\0377T\\tWARN\\tUnsupported os\\n"
+    run = _run_scan(
+        tmp_path,
+        env={"FAKE_TRIVY_LOG": log, "LC_ALL": "en_US.UTF-8"},
+    )
+    assert run.proc.returncode != 0
+    assert "Unsupported os" in run.proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("flag", "log"),
+    [
+        ("-aE", "T\tDEBUG\tstarted\n"),
+        (
+            "-avE",
+            "T\tDEBUG\tstarted\nT\tWARN\tUsing severities from other vendors for some vulnerabilities.\n",
+        ),
+    ],
+)
+def test_scan_image_fails_when_grep_errors(tmp_path: Path, flag: str, log: str) -> None:
+    real_grep = _tool_binary("grep")
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "grep").write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        f"  *{flag}*) exit 2 ;;\n"
+        f'  *) exec "{real_grep}" "$@" ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    (shim / "grep").chmod(0o755)
+    run = _run_scan(
+        tmp_path,
+        env={
+            "FAKE_TRIVY_LOG": log,
+            "PATH": f"{shim}{os.pathsep}{os.environ['PATH']}",
+        },
+    )
+    assert run.proc.returncode != 0
+    assert "grep exit 2" in run.proc.stderr
 
 
 def test_scan_image_refuses_a_log_it_cannot_read(tmp_path: Path) -> None:
