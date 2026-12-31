@@ -41,6 +41,7 @@ norecursedirs = ["tests/integration", "node_modules", ".nx", ".hypothesis"]
 # timeout mark of its own needs on a busy machine, and also applies to the integration tests.
 timeout = 600
 cache_dir = ".cache/pytest"
+tmp_path_retention_policy = "failed"
 asyncio_default_fixture_loop_scope = "function"
 addopts = ["-n", "auto", "--maxprocesses=6", "--dist", "worksteal", "--basetemp=.cache/pytest/tmp"]
 
@@ -68,7 +69,6 @@ extend-select = ["TID251"]
 known-first-party = ["agent_director_db", "contracts", "director", "git_remote", "orchestrator", "repo_scan", "run_state", "sandbox_exec", "scripts", "temporal_access", "unified_api"]
 
 [tool.uv]
-cache-dir = ".cache/uv"
 override-dependencies = ["filelock>=4.2.1"]
 package = false
 

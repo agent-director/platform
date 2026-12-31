@@ -37,7 +37,8 @@ python.compile = false
 UV_NO_CONFIG = "1"
 UV_PYTHON_DOWNLOADS = "never"
 UV_PROJECT_ENVIRONMENT = "{{ config_root }}/.venv"
-UV_CACHE_DIR = "{{ config_root }}/.cache/uv"
+# Local worktrees share this cache, which uv locks for concurrent use. CI saves and restores .cache.
+UV_CACHE_DIR = "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache{% elif env.XDG_CACHE_HOME %}{{ env.XDG_CACHE_HOME }}/agent-director-platform{% else %}{{ env.HOME }}/.cache/agent-director-platform{% endif %}/uv"
 PREK_HOME = "{{ config_root }}/.cache/prek"
 GOTOOLCHAIN = "local"
 # Without -modcacherw Go writes a read-only module cache, which rm and git worktree remove cannot delete.
@@ -52,9 +53,10 @@ HELM_CONFIG_HOME = "{{ config_root }}/.cache/helm/config"
 HELM_DATA_HOME = "{{ config_root }}/.cache/helm/data"
 TRIVY_CACHE_DIR = "{{ config_root }}/.cache/trivy"
 RIPWIRE_CACHE_DIR = "{{ config_root }}/.cache"
-pnpm_config_store_dir = "{{ config_root }}/.cache/pnpm/store"
-pnpm_config_cache_dir = "{{ config_root }}/.cache/pnpm/cache"
-pnpm_config_state_dir = "{{ config_root }}/.cache/pnpm/state"
+# Local worktrees share the pnpm store, cache, and state, which pnpm locks per user. CI saves and restores .cache.
+pnpm_config_store_dir = "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache{% elif env.XDG_CACHE_HOME %}{{ env.XDG_CACHE_HOME }}/agent-director-platform{% else %}{{ env.HOME }}/.cache/agent-director-platform{% endif %}/pnpm/store"
+pnpm_config_cache_dir = "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache{% elif env.XDG_CACHE_HOME %}{{ env.XDG_CACHE_HOME }}/agent-director-platform{% else %}{{ env.HOME }}/.cache/agent-director-platform{% endif %}/pnpm/cache"
+pnpm_config_state_dir = "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache{% elif env.XDG_CACHE_HOME %}{{ env.XDG_CACHE_HOME }}/agent-director-platform{% else %}{{ env.HOME }}/.cache/agent-director-platform{% endif %}/pnpm/state"
 NX_NO_CLOUD = "true"
 NX_DAEMON = "false"
 # Local worktrees share Nx's native per-user cache under ~/.nx/; CI keeps it in .cache/nx.
