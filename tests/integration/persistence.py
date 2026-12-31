@@ -1,15 +1,16 @@
-"""Reads ``persistence.toml``, the fate of everything the platform stores.
+"""Reads ``persistence.toml``, the fate of everything the platform stores and outside egress.
 
-Two guards compare the list with what exists: ``tests/unit/test_persistence_list.py`` with
-the rendered charts, and ``test_persistence_live.py`` with a running cluster.
+Guards compare the list with what exists: ``tests/unit/test_persistence_list.py`` and
+``tests/unit/test_outside_actions.py`` with the rendered charts, and
+``test_persistence_live.py`` with a running cluster.
 """
 
 import re
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from contracts.uids import CUID2_BODY_PATTERN
 from scripts.release import OWNER, one_line
@@ -19,6 +20,9 @@ STORES_FILE = "tests/integration/persistence.toml"
 # The directory whose tests prove that a store is restored.
 PROOF_DIRECTORY = "tests/integration/recovery"
 PROOF_PENDING = "recovery job"
+# The directory whose cluster tests prove that an outside action happens once.
+OUTSIDE_TEST_DIRECTORY = "tests/integration"
+ALLOWED_SECTIONS = frozenset({"store", "outside"})
 
 # What the charts declare.
 CHART_KINDS = ("database", "volume", "bucket", "secret")
@@ -36,6 +40,7 @@ PLACEHOLDERS = {
 
 REQUIRED_FIELDS = ("kind", "name", "fate", "reason", "owner")
 PROOF_FIELDS = ("proof", "proof_pending")
+OUTSIDE_REQUIRED_FIELDS = ("workload", "namespace", "writes", "reason", "owner")
 
 
 class StoreListError(ValueError):
@@ -81,15 +86,69 @@ def in_a_namespace(kind: str, name: str) -> bool:
     return kind == "secret" or (kind == "volume" and not name.startswith("/"))
 
 
-def _entry(where: str, item: dict[str, Any]) -> Entry:
-    for name in REQUIRED_FIELDS:
+def _validate_fields(
+    where: str,
+    item: dict[str, Any],
+    required: tuple[str, ...],
+    allowed: tuple[str, ...],
+    *,
+    bool_fields: frozenset[str] = frozenset(),
+) -> None:
+    for name in required:
         if name not in item:
             raise StoreListError(f"{where}: missing {name}")
     for name, value in item.items():
-        if name not in (*REQUIRED_FIELDS, "namespace", *PROOF_FIELDS):
+        if name not in allowed:
             raise StoreListError(f"{where}: unknown field {one_line(name)}")
+        if name in bool_fields:
+            if not isinstance(value, bool):
+                raise StoreListError(f"{where}: {name} must be true or false")
+            continue
         if not isinstance(value, str) or not value.strip() or one_line(value) != value:
             raise StoreListError(f"{where}: {name} must be one line of text")
+    if OWNER.fullmatch(item["owner"]) is None:
+        raise StoreListError(f"{where}: owner is not a roadmap item id")
+
+
+_EntryT = TypeVar("_EntryT")
+
+
+def _read_section(
+    path: Path,
+    section: str,
+    label_field: str,
+    parse: Callable[[str, dict[str, Any]], _EntryT],
+    key_of: Callable[[_EntryT], Any],
+    duplicate_noun: str,
+) -> list[_EntryT]:
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    if set(data) - ALLOWED_SECTIONS or any(
+        not isinstance(value, list) or not all(isinstance(item, dict) for item in value)
+        for value in data.values()
+    ):
+        raise StoreListError(
+            f"{path.name}: only [[store]] and [[outside]] entries are allowed"
+        )
+    items: list[dict[str, Any]] = data.get(section, [])
+    entries = [
+        parse(
+            f"{path.name}: [[{section}]] #{index} ({item.get(label_field, f'no {label_field}')})",
+            item,
+        )
+        for index, item in enumerate(items, start=1)
+    ]
+    if len({key_of(entry) for entry in entries}) != len(entries):
+        raise StoreListError(f"{path.name}: a {duplicate_noun} is listed twice")
+    return entries
+
+
+def _entry(where: str, item: dict[str, Any]) -> Entry:
+    _validate_fields(
+        where,
+        item,
+        REQUIRED_FIELDS,
+        (*REQUIRED_FIELDS, "namespace", *PROOF_FIELDS),
+    )
     store = Store(item["kind"], item["name"], item.get("namespace", ""))
     if store.kind not in KINDS:
         raise StoreListError(f"{where}: kind must be one of {', '.join(KINDS)}")
@@ -110,8 +169,6 @@ def _entry(where: str, item: dict[str, Any]) -> Entry:
             f"{where}: no backup holds a volume. What comes back is a database or a "
             "bucket, so say restored there, and lost here"
         )
-    if OWNER.fullmatch(item["owner"]) is None:
-        raise StoreListError(f"{where}: owner is not a roadmap item id")
     proofs = [name for name in PROOF_FIELDS if name in item]
     if len(proofs) != (1 if item["fate"] == "restored" else 0):
         raise StoreListError(
@@ -124,17 +181,86 @@ def _entry(where: str, item: dict[str, Any]) -> Entry:
 
 
 def read_stores(path: Path = REPO_ROOT / STORES_FILE) -> list[Entry]:
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
-    items = data.get("store", [])
-    if set(data) - {"store"} or not isinstance(items, list):
-        raise StoreListError(f"{path.name}: only [[store]] entries are allowed")
-    entries = [
-        _entry(f"{path.name}: [[store]] #{index} ({item.get('name', 'no name')})", item)
-        for index, item in enumerate(items, start=1)
-    ]
-    if len({entry.store for entry in entries}) != len(entries):
-        raise StoreListError(f"{path.name}: a store is listed twice")
+    return _read_section(path, "store", "name", _entry, lambda e: e.store, "store")
+
+
+@dataclass(frozen=True, order=True)
+class Workload:
+    """A workload in a namespace."""
+
+    name: str
+    namespace: str
+
+    def __str__(self) -> str:
+        return f"{self.namespace}/{self.name}"
+
+
+@dataclass(frozen=True)
+class OutsideEntry:
+    """A decision about a workload whose NetworkPolicies allow egress to public addresses."""
+
+    workload: Workload
+    writes: bool
+    reason: str
+    owner: str
+    test: str | None
+
+
+def _outside_entry(where: str, item: dict[str, Any]) -> OutsideEntry:
+    _validate_fields(
+        where,
+        item,
+        OUTSIDE_REQUIRED_FIELDS,
+        (*OUTSIDE_REQUIRED_FIELDS, "test"),
+        bool_fields=frozenset({"writes"}),
+    )
+    writes: bool = item["writes"]
+    test: str | None = item.get("test")
+    if writes and test is None:
+        raise StoreListError(
+            f'{where}: a workload with writes = true needs test = "<test>"'
+        )
+    if not writes and test is not None:
+        raise StoreListError(
+            f"{where}: a workload with writes = false may not name a test"
+        )
+    return OutsideEntry(
+        Workload(item["workload"], item["namespace"]),
+        writes,
+        item["reason"],
+        item["owner"],
+        test,
+    )
+
+
+def read_outside(path: Path = REPO_ROOT / STORES_FILE) -> list[OutsideEntry]:
+    entries = _read_section(
+        path, "outside", "workload", _outside_entry, lambda e: e.workload, "workload"
+    )
+    tests = [entry.test for entry in entries if entry.test is not None]
+    if len(set(tests)) != len(tests):
+        raise StoreListError(
+            f"{path.name}: two [[outside]] entries name the same test; each writing "
+            "workload needs its own check_once test"
+        )
     return entries
+
+
+def undecided_outside(workloads: Iterable[Workload]) -> str:
+    """What to do about workloads with public egress and no entry, with the lines to add."""
+    lines = [
+        f'[[outside]]\nworkload = "{workload.name}"\n'
+        f'namespace = "{workload.namespace}"\n'
+        'writes = false\nreason = ""\nowner = ""\n'
+        for workload in sorted(workloads)
+    ]
+    return (
+        "Decide whether these workloads with public egress write to the outside, "
+        f"and add to {STORES_FILE}:\n\n" + "\n".join(lines) + "\n"
+        'When writes = true, also add test = "<test>", a cluster test in '
+        f"{OUTSIDE_TEST_DIRECTORY} that calls check_once. "
+        "See tests/README.md, Outside actions."
+    )
 
 
 def runtime_stores_without_entry(
