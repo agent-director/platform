@@ -1849,7 +1849,11 @@ if "-e" in args and not marker.exists():
             'syswrite($fh, substr("$$", 1) . "\\n")'
         )
     else:
-        replacement = 'syswrite($fh, "$$"); close($fh); exit 0'
+        replacement = (
+            'syswrite($fh, "$$") == length("$$") or die "ready write failed: $!\\n"; '
+            'close($fh) or die "ready close failed: $!\\n"; '
+            "exit 0"
+        )
     updated, count = re.subn(
         r'print \\$fh "\\$\\$\\\\n[^"]*"',
         lambda _m: replacement,
@@ -1869,7 +1873,9 @@ os.execv({real_perl!r}, [{real_perl!r}, *args])
         f'exec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n',
     )
     result = harness.run("test-integration.sh", "owned-unit")
-    assert marker.exists(), "perl wrapper never rewrote the handshake"
+    assert marker.exists(), (
+        f"perl wrapper never rewrote the handshake (rc={result.returncode}): {result.stderr}"
+    )
     assert result.returncode == expected_code, result.stderr
     if expected_code == 1:
         assert "Operational child was not isolated in its own group." in result.stderr
