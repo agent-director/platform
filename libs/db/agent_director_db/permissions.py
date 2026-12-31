@@ -6,7 +6,8 @@ transaction using the PostgreSQL server clock (``now()``) for timestamps and
 follows one global lock ordering matching the database triggers:
 
 1. Restore write-lock check via ``require_unlocked`` (gate Stage 1 only).
-2. ``runs`` row lock (``FOR SHARE`` in gate Stage 1; ``FOR UPDATE`` in taint updates).
+2. ``runs`` row lock (``FOR SHARE`` in gate Stage 1 and ``decide_permission_request``;
+   ``FOR UPDATE`` in taint updates).
 3. ``project_integration_bindings`` row lock (``FOR SHARE``).
 4. ``pg_advisory_xact_lock`` for the grant scope
    (``perm_grant_scope:<project>:<binding>:<class>:<tool>``).
@@ -1825,9 +1826,25 @@ def decide_permission_request(
 
     owner_id = initial["owner_id"]
     project_id = initial["project_id"]
+    run_id = initial["run_id"]
     binding_id = initial["binding_id"]
     account_id = initial["account_id"]
     credential_id = initial["credential_id"]
+
+    # Lock runs FOR SHARE (Level 2) before project_integration_bindings (Level 3)
+    # so the decisions(project_id, run_id) FK check never inverts lock order.
+    runs_t = _table(Run)
+    run_exists = conn.execute(
+        select(runs_t.c.id)
+        .where(
+            runs_t.c.owner_id == owner_id,
+            runs_t.c.project_id == project_id,
+            runs_t.c.id == run_id,
+        )
+        .with_for_update(read=True)
+    ).first()
+    if run_exists is None:
+        raise PermissionNotFoundError("run not found in project")
 
     pib_t = ProjectIntegrationBinding.__table__
     binding_row = (
