@@ -829,6 +829,7 @@ def test_both_databases_share_one_budget(
         (backup, "check_server", "pg_dump"),
         (backup, "dump_database", "the table digests"),
         (backup_set, "snapshot_digests", "the SHA-256 of platform.dump"),
+        (backup_set, "_measure", "pg_restore --list"),
         (backup, "verify_archive", "the SHA-256 of platform.dump"),
     ],
 )
@@ -906,22 +907,23 @@ def test_the_budget_covers_the_last_read_of_the_last_dump(
     assert _names(case.work) == set()
 
 
+@pytest.mark.parametrize("replacement", [b"PG", b"PGDMP-initial-and-more"])
 def test_measure_refuses_a_dump_that_changes_while_it_is_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: bytes
 ) -> None:
     dump = tmp_path / "platform.dump"
     dump.write_bytes(b"PGDMP-initial")
     real_fdopen = os.fdopen
 
-    class ShrinkingSource(io.BufferedReader):
+    class ChangingSource(io.BufferedReader):
         @override
         def read(self, size: int | None = -1, /) -> bytes:
-            dump.write_bytes(b"PG")
+            dump.write_bytes(replacement)
             return super().read(size)
 
     def fdopen(fd: int, mode: str = "r", *arguments: Any, **options: Any) -> Any:
         if mode == "rb":
-            return ShrinkingSource(io.FileIO(fd, mode))
+            return ChangingSource(io.FileIO(fd, mode))
         return real_fdopen(fd, mode, *arguments, **options)
 
     monkeypatch.setattr(backup_set.os, "fdopen", fdopen)

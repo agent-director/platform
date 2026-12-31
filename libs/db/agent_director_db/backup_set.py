@@ -886,6 +886,10 @@ def _measure(
                         break
                     digest.update(chunk)
                     size += len(chunk)
+                    if size > expected:
+                        raise BackupSetError(
+                            f"{name} in {folder.path} changed while it was read"
+                        )
         finally:
             if fd != -1:
                 os.close(fd)
