@@ -56,6 +56,7 @@ from contracts.manifest import (
     SLUG_CONSTRAINT,
     Binary,
     Route,
+    fastapi_responses,
     is_unsafe,
     routes_by_domain,
 )
@@ -1928,3 +1929,21 @@ def test_a_value_that_is_not_an_object_never_names_the_model_class(
     assert format_validation_detail([served(item) for item in raised]) == (
         "pet: Input should be an object"
     )
+
+
+def test_fastapi_responses_returns_documented_non_2xx_models() -> None:
+    assert fastapi_responses("getHealth") == {}
+    assert fastapi_responses("getMe") == {
+        401: {"model": ErrorResponse},
+        403: {"model": ErrorResponse},
+        429: {"model": ErrorResponse},
+    }
+    assert fastapi_responses("listUsers") == {
+        401: {"model": ErrorResponse},
+        403: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+        429: {"model": ErrorResponse},
+    }
+    assert contracts.fastapi_responses is fastapi_responses
+    with pytest.raises(KeyError, match="noSuchOperation"):
+        fastapi_responses("noSuchOperation")

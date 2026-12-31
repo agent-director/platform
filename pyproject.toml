@@ -25,6 +25,7 @@ dev = [
     "openapi-spec-validator==0.9.0",
     "jsonschema==4.26.0",
     "hypothesis==6.177.0",
+    "pact-python==4.3.0",
 ]
 
 [tool.pytest.ini_options]
@@ -35,6 +36,9 @@ testpaths = [
     "apps/sandbox-exec/tests/unit",
     "libs/contracts/tests/unit",
     "libs/db/tests/unit",
+]
+markers = [
+    "contract: Pact provider verification tests (run via core:pact-verify)",
 ]
 norecursedirs = ["tests/integration", "node_modules", ".nx", ".hypothesis"]
 # Only ends a test that hangs, with its fixtures; no test measures time with it. It is far above what a test without a

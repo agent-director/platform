@@ -23,7 +23,12 @@ from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from starlette.types import ASGIApp
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
-from contracts import ConfigUpdateRequest, ConfigUpdateResponse
+from contracts import (
+    ApiHealthResponse,
+    ConfigUpdateRequest,
+    ConfigUpdateResponse,
+    fastapi_responses,
+)
 from unified_api.csrf import CsrfOriginMiddleware
 from unified_api.errors import BodySizeLimitMiddleware, register_error_handlers
 from unified_api.settings import Settings
@@ -467,9 +472,13 @@ async def update_config(
         )
 
 
-@router.get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+@router.get(
+    "/health",
+    response_model=ApiHealthResponse,
+    responses=fastapi_responses("getHealth"),
+)
+async def health() -> ApiHealthResponse:
+    return ApiHealthResponse(status="ok")
 
 
 def configured_cors(application: ASGIApp, settings: Settings | None) -> ASGIApp:

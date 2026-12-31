@@ -164,6 +164,7 @@ from contracts.manifest import (
     SLUG_CONSTRAINT,
     Binary,
     Route,
+    fastapi_responses,
     is_unsafe,
     routes_by_domain,
 )
@@ -472,6 +473,7 @@ __all__ = [
     "compare",
     "derive_subject_key",
     "effective_permissions",
+    "fastapi_responses",
     "fingerprint",
     "format_tool_list",
     "format_validation_detail",
