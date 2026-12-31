@@ -1,12 +1,16 @@
 """Shared fixtures for the backup tests: an in-memory writer and a valid config."""
 
+import contextlib
 import importlib
+import io
 import os
 import stat
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, override
+
+import pytest
 
 from agent_director_db import restore_load
 from agent_director_db.backup import BackupConfig
@@ -66,6 +70,30 @@ def decrypt(data: bytes, identity: Any) -> bytes:
 
 def decrypt_file(source: Path, target: Path, identity: Any) -> None:
     _pyrage.decrypt_file(str(source), str(target), [identity])
+
+
+@contextlib.contextmanager
+def fail_writes(
+    monkeypatch: pytest.MonkeyPatch, error: BaseException, *, after: int = 0
+) -> Generator[None]:
+    """Let files opened for writing raise ``error`` once they hold ``after`` bytes."""
+    real = os.fdopen
+
+    class Sink(io.BufferedWriter):
+        @override
+        def write(self, data: Any, /) -> int:
+            if self.tell() >= after:
+                raise error
+            return super().write(data)
+
+    def fdopen(fd: int, mode: str = "r", *arguments: Any, **options: Any) -> Any:
+        if mode == "wb":
+            return Sink(io.FileIO(fd, mode))
+        return real(fd, mode, *arguments, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", fdopen)
+        yield
 
 
 def backup_environment(

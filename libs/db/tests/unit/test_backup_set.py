@@ -5,9 +5,11 @@ import contextlib
 import dataclasses
 import errno
 import hashlib
+import io
 import json
 import logging
 import os
+import resource
 import signal
 import stat
 import subprocess
@@ -19,7 +21,7 @@ from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 import pytest
 from _backup_support import (
@@ -27,6 +29,7 @@ from _backup_support import (
     SENTINEL,
     Identity,
     decrypt,
+    fail_writes,
     new_identity,
     restore_archive,
 )
@@ -178,6 +181,11 @@ def _is_held(directory: Path) -> bool:
 
 def _contents(directory: Path) -> dict[str, bytes]:
     return {path.name: path.read_bytes() for path in directory.iterdir()}
+
+
+def _without_marker(work: Path) -> dict[str, bytes]:
+    """What is in ``work`` but for the note that a replacement had begun."""
+    return {k: v for k, v in _contents(work).items() if k != "keep-dumps"}
 
 
 def _names(directory: Path) -> set[str]:
@@ -807,10 +815,11 @@ def test_both_databases_share_one_budget(
 
     monkeypatch.setattr(backup, "_monotonic", lambda: now)
     monkeypatch.setattr(backup, "verify_archive", slow)
-    case.dump(dump_timeout_s=150)
+    case.dump(dump_timeout_s=250)
     assert _names(case.work) == _PLAIN
-    with pytest.raises(BackupTimeoutError, match="limited to 90 seconds"):
-        case.dump(dump_timeout_s=90)
+    # Enough for either database alone.
+    with pytest.raises(BackupTimeoutError, match="limited to 150 seconds"):
+        case.dump(dump_timeout_s=150)
     assert _names(case.work) == set()
 
 
@@ -819,7 +828,8 @@ def test_both_databases_share_one_budget(
     [
         (backup, "check_server", "pg_dump"),
         (backup, "dump_database", "the table digests"),
-        (backup_set, "snapshot_digests", "pg_restore --list"),
+        (backup_set, "snapshot_digests", "the SHA-256 of platform.dump"),
+        (backup, "verify_archive", "the SHA-256 of platform.dump"),
     ],
 )
 def test_the_budget_covers_every_step(
@@ -842,6 +852,57 @@ def test_the_budget_covers_every_step(
     monkeypatch.setattr(module, slow_step, slow)
     with pytest.raises(BackupTimeoutError, match=f"before {next_step};"):
         case.dump(vikunja_credentials=None, dump_timeout_s=90)
+    assert _names(case.work) == set()
+
+
+def test_the_budget_ends_the_hashing_of_a_large_dump(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dump = dumped.work / "platform.dump"
+    dump.write_bytes(b"PGDMP" * 1024**2)
+    ticks = iter(range(100))
+    monkeypatch.setattr(backup, "_monotonic", lambda: next(ticks))
+    with backup_set.Folder(dumped.work) as folder:
+        folder.hold()
+        with pytest.raises(BackupTimeoutError, match="limited to 3 seconds"):
+            backup_set._measure(folder, dump.name, backup.Budget(3))
+        # Not only once before or after the file.
+        assert next(ticks) == 4
+        measured = backup_set._measure(folder, dump.name, backup.Budget(50))
+    data = dump.read_bytes()
+    assert measured == (len(data), hashlib.sha256(data).hexdigest())
+
+
+def test_the_budget_covers_the_last_read_of_the_last_dump(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now, checked = 0.0, False
+    real_verify, real_fdopen = backup.verify_archive, os.fdopen
+
+    def verify(*arguments: Any) -> None:
+        nonlocal checked
+        real_verify(*arguments)
+        checked = True
+
+    class Source(io.BufferedReader):
+        @override
+        def read(self, size: int | None = -1, /) -> bytes:
+            nonlocal now
+            chunk = super().read(size)
+            if checked and not chunk:
+                now = 11.0
+            return chunk
+
+    def fdopen(fd: int, mode: str = "r", *arguments: Any, **options: Any) -> Any:
+        if mode == "rb":
+            return Source(io.FileIO(fd, mode))
+        return real_fdopen(fd, mode, *arguments, **options)
+
+    monkeypatch.setattr(backup, "_monotonic", lambda: now)
+    monkeypatch.setattr(backup, "verify_archive", verify)
+    monkeypatch.setattr(backup_set.os, "fdopen", fdopen)
+    with pytest.raises(BackupTimeoutError, match=r"the SHA-256 of platform\.dump"):
+        case.dump(vikunja_credentials=None, dump_timeout_s=10)
     assert _names(case.work) == set()
 
 
@@ -990,7 +1051,7 @@ def test_a_signal_during_the_removal_leaves_nothing(
         with pytest.raises(SystemExit) as caught:
             termination.run_until_signal(action, cleanup=folder.discard)
     assert caught.value.code == 143
-    assert set(seen) == {*_PLAIN, "set.json"}
+    assert set(seen) == {*_PLAIN, "set.json", "keep-dumps"}
     assert _names(dumped.work) == set()
 
 
@@ -1506,7 +1567,8 @@ def test_a_signal_at_any_moment_leaves_nothing_or_a_finished_result(
 ) -> None:
     """No plain file outlives a command that is stopped after it took its folder.
 
-    A stopped ``seal`` also leaves an earlier set whole or not at all.
+    The exception is a ``seal`` that is stopped while it replaces an earlier set: it
+    keeps the dumps. So there is always a whole set, or everything to make one.
     """
     work, out = tmp_path / "work", tmp_path / "out"
     facts = json.dumps(_facts())
@@ -1521,14 +1583,14 @@ def test_a_signal_at_any_moment_leaves_nothing_or_a_finished_result(
         )
 
     def encrypt(
-        _source: Path, target: Path, _recipients: object, **_options: Any
+        source: Path, target: Path, _recipients: object, **_options: Any
     ) -> backup_crypto.EncryptedFile:
         target.write_bytes(b"cipher")
         if fails:
             raise BackupVerificationError("no")
         return backup_crypto.EncryptedFile(
-            plain_sha256="0" * 64,
-            plain_bytes=5,
+            plain_sha256=backup_crypto.digest_file(source).sha256_hex,
+            plain_bytes=source.stat().st_size,
             cipher=backup_crypto.digest_file(target),
             cipher_bytes=6,
         )
@@ -1550,6 +1612,7 @@ def test_a_signal_at_any_moment_leaves_nothing_or_a_finished_result(
     codes: list[int] = []
     # The folders that a run at an earlier position had already begun to change.
     begun: set[Path] = set()
+    kept: set[str] = set()
     reached = True
     while reached:
         given: dict[Path, dict[str, bytes]] = {work: {}, out: {}}
@@ -1569,6 +1632,22 @@ def test_a_signal_at_any_moment_leaves_nothing_or_a_finished_result(
         code, reached = _run_with_a_signal_at(len(codes) + 1, arguments)
         codes.append(code)
         left = {folder: _contents(folder) for folder in (work, out)}
+        if command == "seal" and code != 0:
+            where = f"position {len(codes)}"
+            if left[out] == {}:
+                assert _without_marker(work) == given[work], where
+                kept.add("dumps")
+            elif left[out] == earlier:
+                assert _without_marker(work) in ({}, given[work]), where
+                kept.add("earlier set")
+            else:
+                assert left[out].keys() == _SEALED, where
+                assert b"earlier" not in left[out].values(), where
+                assert left[work] == {}, where
+                kept.add("new set")
+            assert not _is_held(work)
+            assert not _is_held(out)
+            continue
         if code == 0:
             begun.add(finished[0])
             assert left.pop(finished[0]).keys() == finished[1]
@@ -1583,7 +1662,10 @@ def test_a_signal_at_any_moment_leaves_nothing_or_a_finished_result(
     assert len(codes) > 50
     assert set(codes) == {143, 1 if fails else 0}
     if command == "seal":
-        assert begun == {work, out}
+        # A failed encryption keeps the earlier set.
+        assert kept == (
+            {"earlier set"} if fails else {"earlier set", "dumps", "new set"}
+        )
 
 
 @pytest.mark.usefixtures("stray_signals")
@@ -2008,7 +2090,8 @@ def test_a_refused_setting_keeps_the_finished_set(
     with pytest.raises(BackupError, match=error):
         _seal_set({**dumped.sealing(), name: value}, dumped.work, dumped.out)
     assert _contents(dumped.out) == before
-    assert _names(dumped.work) == set()
+    # Without space the same dumps can be sealed again; see the tests below.
+    assert _names(dumped.work) == (_PLAIN if value == "1" else set())
 
 
 @pytest.mark.parametrize(
@@ -2033,25 +2116,35 @@ def test_incomplete_dumps_keep_the_finished_set(
     assert _names(dumped.work) == set()
 
 
-@pytest.mark.parametrize(("missing", "configured"), [(0, False), (1, False), (1, True)])
-def test_a_new_set_may_need_the_space_of_the_earlier_one(
-    dumped: _Case, monkeypatch: pytest.MonkeyPatch, missing: int, configured: bool
+@pytest.mark.parametrize("finished", [True, False])
+@pytest.mark.parametrize("configured", [True, False])
+@pytest.mark.parametrize("missing", [0, 1])
+def test_a_new_set_needs_space_beside_a_finished_one_only(
+    dumped: _Case,
+    monkeypatch: pytest.MonkeyPatch,
+    missing: int,
+    configured: bool,
+    finished: bool,
 ) -> None:
     environ = dumped.sealing()
     recipients = backup_crypto.parse_recipients(environ["DB_BACKUP_AGE_RECIPIENTS"])
     needed = _needed(dumped, recipients)
     dumped.out.mkdir()
-    for name in _SEALED:
+    # Without ``upload.json`` it is not finished, so it goes before the new one.
+    names = _SEALED if finished else _SEALED - {"upload.json"}
+    for name in names:
         (dumped.out / name).write_bytes(b"earlier")
-    free = needed - len(_SEALED) * len(b"earlier") - missing
+    taken = len(names) * len(b"earlier")
+    free = needed - missing - (0 if finished else taken)
 
     def usage(_path: Path) -> types.SimpleNamespace:
         return types.SimpleNamespace(free=free)
 
     monkeypatch.setattr(backup.shutil, "disk_usage", usage)
     if configured:
-        # This limit is for the new set alone.
-        environ["DB_BACKUP_SCRATCH_LIMIT_BYTES"] = str(needed - missing)
+        # This limit is for all files of the command in the folder.
+        limit = needed - missing + (taken if finished else 0)
+        environ["DB_BACKUP_SCRATCH_LIMIT_BYTES"] = str(limit)
     if missing:
         with pytest.raises(BackupPreflightError, match="more space"):
             _seal_set(environ, dumped.work, dumped.out)
@@ -2059,6 +2152,372 @@ def test_a_new_set_may_need_the_space_of_the_earlier_one(
     else:
         _seal_set(environ, dumped.work, dumped.out)
         assert b"earlier" not in _contents(dumped.out).values()
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_a_refusal_for_space_keeps_both_the_finished_set_and_the_dumps(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, configured: bool
+) -> None:
+    """On a volume for one set, and the operator can then make room and go on."""
+    dumped.seal(keep_plain=True)
+    # What a killed run left in plain text is no input, so it still goes.
+    (dumped.work / "set.json").write_text("left over", encoding="utf-8")
+    before = _contents(dumped.out)
+    plain = {name: (dumped.work / name).read_bytes() for name in _PLAIN}
+    environ = dumped.sealing()
+    recipients = backup_crypto.parse_recipients(environ["DB_BACKUP_AGE_RECIPIENTS"])
+    needed = _needed(dumped, recipients)
+    if configured:
+        environ["DB_BACKUP_SCRATCH_LIMIT_BYTES"] = str(needed)
+    else:
+
+        def usage(_path: Path) -> types.SimpleNamespace:
+            return types.SimpleNamespace(free=needed - 1)
+
+        monkeypatch.setattr(backup.shutil, "disk_usage", usage)
+    with pytest.raises(BackupPreflightError) as caught:
+        _seal_set(environ, dumped.work, dumped.out)
+    message = str(caught.value)
+    assert f"needs {needed} bytes" in message
+    assert "beside the earlier set" in message
+    assert "nothing was deleted" in message
+    assert _contents(dumped.out) == before
+    assert _contents(dumped.work) == plain
+
+    elsewhere = dumped.out.with_name("elsewhere")
+    dumped.out.rename(elsewhere)
+    monkeypatch.undo()
+    _seal_set(environ, dumped.work, dumped.out)
+    assert _names(dumped.out) == _SEALED
+    assert _names(dumped.work) == set()
+
+
+@pytest.mark.parametrize("finished", [True, False])
+@pytest.mark.parametrize("full", ["work", "out"])
+def test_a_generous_limit_does_not_hide_a_full_volume(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, full: str, finished: bool
+) -> None:
+    """The two folders can be on different volumes, and each must have room."""
+    if finished:
+        dumped.seal(keep_plain=True)
+    else:
+        dumped.out.mkdir(mode=0o700)
+    before, plain = _contents(dumped.out), _contents(dumped.work)
+    folder = getattr(dumped, full)
+
+    def usage(path: Path) -> types.SimpleNamespace:
+        return types.SimpleNamespace(free=100 if path == folder else 10**12)
+
+    environ = {**dumped.sealing(), "DB_BACKUP_SCRATCH_LIMIT_BYTES": str(10**12)}
+    with monkeypatch.context() as patch:
+        patch.setattr(backup.shutil, "disk_usage", usage)
+        with pytest.raises(BackupPreflightError, match="nothing was deleted") as caught:
+            _seal_set(environ, dumped.work, dumped.out)
+    assert f"100 byte limit of {folder}" in str(caught.value)
+    assert _contents(dumped.out) == before
+    assert _contents(dumped.work) == plain
+    _seal_set(environ, dumped.work, dumped.out)
+    assert _names(dumped.out) == _SEALED
+
+
+@pytest.mark.parametrize("number", [errno.ENOSPC, errno.EDQUOT])
+@pytest.mark.parametrize("step", ["encrypt", "describe", "sync"])
+def test_a_volume_that_fills_up_after_the_check_keeps_the_dumps(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, step: str, number: int
+) -> None:
+    plain = _contents(dumped.work)
+
+    def fail(*_: object, **__: object) -> None:
+        raise OSError(number, os.strerror(number))
+
+    with monkeypatch.context() as patch:
+        if step == "encrypt":
+            # More than the library buffers. It makes an error of its own out of it.
+            (dumped.work / "platform.dump").write_bytes(b"PGDMP" * 100_000)
+            plain = _contents(dumped.work)
+            patch.setattr(backup_crypto._HashingWriter, "write", fail)
+        elif step == "describe":
+            patch.setattr(backup_set, "_write_private", fail)
+        else:
+            patch.setattr(backup_set.os, "fsync", fail)
+        with pytest.raises(Exception, match=os.strerror(number)):
+            dumped.seal()
+    assert _contents(dumped.work) == plain
+    assert _names(dumped.out) == set()
+    dumped.seal()
+    assert _names(dumped.out) == _SEALED
+
+
+def test_an_earlier_set_that_cannot_be_examined_is_not_taken_for_an_unfinished_one(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dumped.seal(keep_plain=True)
+    before = _contents(dumped.out)
+    real = os.stat
+
+    def fail(name: Any, *arguments: Any, **options: Any) -> os.stat_result:
+        if name == "upload.json":
+            raise OSError(errno.EIO, "Input/output error")
+        return real(name, *arguments, **options)
+
+    def encrypt(*_: object, **__: object) -> None:
+        raise AssertionError("went on without knowing whether a set is there")
+
+    monkeypatch.setattr(backup_set.os, "stat", fail)
+    monkeypatch.setattr(backup_crypto, "encrypt_file", encrypt)
+    with pytest.raises(BackupSetError, match=r"upload\.json .*Input/output error"):
+        dumped.seal()
+    monkeypatch.undo()
+    assert _contents(dumped.out) == before
+
+
+def _fail_in_the_swap(
+    dumped: _Case,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+    action: Callable[[], None],
+) -> None:
+    """Call ``action`` in place of one step of the replacement of a finished set."""
+    real_rename, real_write = os.rename, backup_set._write_private
+    real_sync, real_unlink = os.fsync, os.unlink
+    renamed: list[str] = []
+
+    def unlink(name: Any, *, dir_fd: int | None = None) -> None:
+        if (step, name) == ("remove upload.json", "upload.json") and not renamed:
+            renamed.append("failed")
+            action()
+        real_unlink(name, dir_fd=dir_fd)
+
+    def rename(name: str, target: str, **options: Any) -> None:
+        if step == f"rename {target}":
+            action()
+        real_rename(name, target, **options)
+        renamed.append(target)
+
+    def write(path: Path, model: Any, **options: Any) -> None:
+        real_write(path, model, **options)
+        if step == f"write {path.name}":
+            action()
+
+    def sync(descriptor: int) -> None:
+        upload = dumped.out / "upload.json"
+        done = len(renamed) == 3 and upload.exists()
+        if step == "sync upload.json" and done:
+            action()
+        real_sync(descriptor)
+
+    monkeypatch.setattr(backup_set.os, "unlink", unlink)
+    monkeypatch.setattr(backup_set.os, "rename", rename)
+    monkeypatch.setattr(backup_set.os, "fsync", sync)
+    monkeypatch.setattr(backup_set, "_write_private", write)
+
+
+_SWAP_STEPS = [
+    "remove upload.json",
+    "rename platform.dump.age",
+    "rename vikunja.dump.age",
+    "rename set.json.age",
+    "write upload.json",
+    "sync upload.json",
+]
+
+
+@pytest.mark.parametrize("step", _SWAP_STEPS)
+def test_an_error_while_a_set_is_replaced_keeps_the_dumps(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    dumped.seal(keep_plain=True)
+    earlier = _contents(dumped.out)
+    plain = _contents(dumped.work)
+
+    def fail() -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    with monkeypatch.context() as patch:
+        _fail_in_the_swap(dumped, patch, step, fail)
+        with pytest.raises((BackupSetError, OSError), match="Input/output error"):
+            dumped.seal()
+    assert _without_marker(dumped.work) == plain
+    # The first step fails before the earlier set has changed.
+    assert _contents(dumped.out) == (earlier if step == _SWAP_STEPS[0] else {})
+    dumped.seal()
+    assert _names(dumped.out) == _SEALED
+    assert _names(dumped.work) == set()
+
+
+class _KilledError(BaseException):
+    """Stands in for ``SIGKILL``."""
+
+
+@pytest.mark.parametrize("step", _SWAP_STEPS)
+def test_a_kill_while_a_set_is_replaced_keeps_the_dumps(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    dumped.seal(keep_plain=True)
+    plain = _contents(dumped.work)
+
+    def kill() -> None:
+        raise _KilledError
+
+    def noop_discard(_folder: backup_set.Folder) -> None:
+        return None
+
+    with monkeypatch.context() as patch:
+        # A killed process cleans nothing up.
+        patch.setattr(backup_set.Folder, "discard", noop_discard)
+        _fail_in_the_swap(dumped, patch, step, kill)
+        with pytest.raises(_KilledError):
+            dumped.seal()
+    left = _without_marker(dumped.work)
+    left.pop("set.json", None)
+    assert left == plain
+    manifest = dumped.seal()
+    assert _names(dumped.out) == _SEALED
+    assert _names(dumped.work) == set()
+    for file in manifest.files:
+        data = (dumped.out / file.name).read_bytes()
+        assert file.sha256 == hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.parametrize("killed", [False, True])
+@pytest.mark.parametrize("again", ["an I/O error", "a refused setting", "a signal"])
+@pytest.mark.usefixtures("stray_signals")
+def test_a_retry_that_fails_after_a_broken_replacement_keeps_the_dumps(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, again: str, killed: bool
+) -> None:
+    """The earlier set is gone by then, so the dumps are all there is."""
+    dumped.seal(keep_plain=True)
+    plain = _contents(dumped.work)
+
+    def fail() -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    def noop_discard(_folder: backup_set.Folder) -> None:
+        return None
+
+    with monkeypatch.context() as patch:
+        if killed:
+            patch.setattr(backup_set.Folder, "discard", noop_discard)
+        _fail_in_the_swap(dumped, patch, "rename vikunja.dump.age", fail)
+        with pytest.raises(BackupSetError, match="Input/output error"):
+            dumped.seal()
+    environ = dumped.sealing()
+    if again == "a refused setting":
+        environ = {"DB_BACKUP_AGE_RECIPIENTS": ""}
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    command = ["backup", "seal", "--work", str(dumped.work), "--out", str(dumped.out)]
+    real_sync = os.fsync
+
+    def sync(descriptor: int) -> None:
+        if (dumped.out / "upload.json").exists():
+            fail()
+        real_sync(descriptor)
+
+    def stop(*_: object, **__: object) -> None:
+        signal.raise_signal(signal.SIGTERM)
+
+    for _ in range(2):
+        with monkeypatch.context() as patch:
+            if again == "an I/O error":
+                patch.setattr(backup_set.os, "fsync", sync)
+            if again == "a signal":
+                patch.setattr(backup_crypto, "encrypt_file", stop)
+                with pytest.raises(SystemExit):
+                    cli.main(command)
+            else:
+                assert cli.main(command) == 1
+        assert _without_marker(dumped.work) == plain
+    dumped.seal(keep_plain=True)
+    assert _names(dumped.out) == _SEALED
+    # With a finished set, the dumps are again deleted after an error.
+    assert _contents(dumped.work) == plain
+    with pytest.raises(BackupError):
+        _seal_set({}, dumped.work, dumped.out)
+    assert _names(dumped.work) == set()
+
+
+@pytest.mark.usefixtures("stray_signals")
+@pytest.mark.parametrize("finished", [True, False])
+def test_a_signal_once_the_set_is_on_the_disk_keeps_the_set(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, finished: bool
+) -> None:
+    if finished:
+        dumped.seal(keep_plain=True)
+    real = backup_set.Folder.sync
+
+    def sync(self: backup_set.Folder, name: str) -> None:
+        real(self, name)
+        if name == "upload.json":
+            signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(backup_set.Folder, "sync", sync)
+    for name, value in dumped.sealing().items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(SystemExit) as caught:
+        cli.main(
+            ["backup", "seal", "--work", str(dumped.work), "--out", str(dumped.out)]
+        )
+    assert caught.value.code == 143
+    assert _names(dumped.out) == _SEALED
+    assert _names(dumped.work) == set()
+
+
+@pytest.mark.parametrize("step", ["the replacement", "the manifest"])
+def test_an_output_folder_that_is_replaced_at_the_end_keeps_the_dumps(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    if step == "the replacement":
+        dumped.seal(keep_plain=True)
+    plain = _contents(dumped.work)
+    moved = dumped.out.with_name("moved")
+    real_names, real_sync = backup_set.Folder.sync_names, backup_set.Folder.sync
+    calls: list[object] = []
+
+    def replace() -> None:
+        dumped.out.rename(moved)
+        dumped.out.mkdir(mode=0o700)
+
+    def sync_names(self: backup_set.Folder) -> None:
+        real_names(self)
+        calls.append(self)
+        if len(calls) == 2:
+            replace()
+
+    def sync(self: backup_set.Folder, name: str) -> None:
+        real_sync(self, name)
+        if step == "the manifest" and name == "upload.json":
+            replace()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backup_set.Folder, "sync_names", sync_names)
+        patch.setattr(backup_set.Folder, "sync", sync)
+        with pytest.raises(BackupSetError, match="was moved, deleted or replaced"):
+            dumped.seal()
+    assert _without_marker(dumped.work) == plain
+    assert _names(dumped.out) == set()
+    # It is finished, so it stays as well.
+    assert _names(moved) == _SEALED
+    dumped.seal()
+    assert _names(dumped.out) == _SEALED
+    assert _names(dumped.work) == set()
+
+
+def test_a_set_without_vikunja_replaces_one_with_it(dumped: _Case) -> None:
+    dumped.seal(keep_plain=True)
+    facts = _facts()
+    del facts["databases"]["vikunja"]
+    (dumped.work / "facts.json").write_text(json.dumps(facts), encoding="utf-8")
+    (dumped.work / "vikunja.dump").unlink()
+    manifest = dumped.seal()
+    assert _names(dumped.out) == _SEALED - {"vikunja.dump.age"}
+    assert [file.name for file in manifest.files] == [
+        "platform.dump.age",
+        "set.json.age",
+    ]
+    for file in manifest.files:
+        data = (dumped.out / file.name).read_bytes()
+        assert file.sha256 == hashlib.sha256(data).hexdigest()
 
 
 def test_only_the_encrypted_files_and_last_the_manifest_enter_the_output_folder(
@@ -2090,18 +2549,38 @@ def test_only_the_encrypted_files_and_last_the_manifest_enter_the_output_folder(
 def test_the_readable_file_of_an_earlier_set_goes_first(
     dumped: _Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """And is gone from the disk before a file that it names is replaced or removed."""
     dumped.seal(keep_plain=True)
-    real = os.unlink
-    removed: list[str] = []
+    facts = _facts()
+    del facts["databases"]["vikunja"]
+    (dumped.work / "facts.json").write_text(json.dumps(facts), encoding="utf-8")
+    real_unlink, real_rename, real_sync = os.unlink, os.rename, os.fsync
+    done: list[str] = []
 
     def unlink(name: Any, *, dir_fd: int | None = None) -> None:
-        removed.append(name)
-        real(name, dir_fd=dir_fd)
+        real_unlink(name, dir_fd=dir_fd)
+        if name in _SEALED:
+            done.append(f"no {name}")
+
+    def rename(name: str, target: str, **options: Any) -> None:
+        real_rename(name, target, **options)
+        done.append(target)
+
+    def sync(descriptor: int) -> None:
+        real_sync(descriptor)
+        if os.path.samestat(os.fstat(descriptor), dumped.out.stat()):
+            done.append("sync")
 
     monkeypatch.setattr(backup_set.os, "unlink", unlink)
+    monkeypatch.setattr(backup_set.os, "rename", rename)
+    monkeypatch.setattr(backup_set.os, "fsync", sync)
     dumped.seal()
-    assert removed[0] == "upload.json"
-    assert set(removed[:4]) == _SEALED
+    swap = done[done.index("no upload.json") :]
+    assert swap == [
+        *("no upload.json", "sync"),
+        *("platform.dump.age", "set.json.age", "no vikunja.dump.age", "sync"),
+        "sync",
+    ]
 
 
 @pytest.mark.parametrize("stderr", ["a broken pipe", "closed"])
@@ -2229,7 +2708,9 @@ def test_plain_files_that_cannot_be_deleted_are_an_error(
     monkeypatch.setattr(backup_set.os, "unlink", unlink)
     with pytest.raises(BackupSetError, match="cannot remove"):
         dumped.seal()
-    assert _names(dumped.out) == set()
+    # The dumps are gone, so the finished set is all there is.
+    assert _names(dumped.work) == {"facts.json"}
+    assert _names(dumped.out) == _SEALED
 
 
 @pytest.mark.parametrize("failing", ["set.json", "upload.json"])
@@ -2292,7 +2773,7 @@ def test_the_encrypted_files_must_fit(
     needed = _needed(dumped, recipients)
 
     def usage(path: Path) -> types.SimpleNamespace:
-        assert path == dumped.out
+        assert path in (dumped.out, dumped.work)
         return types.SimpleNamespace(free=needed - missing)
 
     if configured:
@@ -2303,29 +2784,11 @@ def test_the_encrypted_files_must_fit(
         with pytest.raises(BackupPreflightError, match="more space"):
             _seal_set(environ, dumped.work, dumped.out)
         assert _names(dumped.out) == set()
+        assert _names(dumped.work) == _PLAIN
     else:
         _seal_set(environ, dumped.work, dumped.out)
         assert _names(dumped.out) == _SEALED
-    assert _names(dumped.work) == set()
-
-
-@pytest.mark.parametrize("keep_plain", [False, True])
-def test_a_plain_dump_goes_as_soon_as_it_is_encrypted(
-    dumped: _Case, monkeypatch: pytest.MonkeyPatch, keep_plain: bool
-) -> None:
-    real = backup_crypto.encrypt_file
-    before: dict[str, set[str]] = {}
-
-    def encrypt(
-        source: Path, *arguments: Any, **options: Any
-    ) -> backup_crypto.EncryptedFile:
-        before[source.name] = _names(dumped.work)
-        return real(source, *arguments, **options)
-
-    monkeypatch.setattr(backup_crypto, "encrypt_file", encrypt)
-    dumped.seal(keep_plain=keep_plain)
-    assert ("platform.dump" in before["vikunja.dump"]) is keep_plain
-    assert ("vikunja.dump" in before["set.json"]) is keep_plain
+        assert _names(dumped.work) == set()
 
 
 def test_what_a_file_replaces_goes_only_when_the_file_is_on_the_disk(
@@ -2349,10 +2812,9 @@ def test_what_a_file_replaces_goes_only_when_the_file_is_on_the_disk(
     dumped.seal()
     monkeypatch.undo()
     assert done == [
-        *("platform.dump.age", "out", "no platform.dump"),
-        *("vikunja.dump.age", "out", "no vikunja.dump"),
+        *("platform.dump.age", "out", "vikunja.dump.age", "out"),
         *("set.json.age", "out", "upload.json", "out"),
-        *("no facts.json", "no set.json"),
+        *("no platform.dump", "no vikunja.dump", "no facts.json", "no set.json"),
     ]
 
 
@@ -2452,6 +2914,380 @@ def test_a_signal_during_the_encryption_deletes_everything(
     assert _names(dumped.out) == set()
 
 
+# --- the dump that was checked is the dump that is sealed ----------------------------
+
+
+def _record_dumps(work: Path) -> None:
+    """Write ``facts.json`` as ``dump`` does: with the size and digest of each dump."""
+    facts = _facts()
+    facts["databases"] = {
+        name: {
+            **database,
+            "plain_bytes": (work / f"{name}.dump").stat().st_size,
+            "plain_sha256": hashlib.sha256(
+                (work / f"{name}.dump").read_bytes()
+            ).hexdigest(),
+        }
+        for name, database in facts["databases"].items()
+    }
+    (work / "facts.json").write_text(json.dumps(facts), encoding="utf-8")
+
+
+def test_the_facts_record_the_size_and_digest_of_each_dump(case: _Case) -> None:
+    facts = case.dump()
+    for name, database in facts.databases.items():
+        data = (case.work / f"{name}.dump").read_bytes()
+        assert database.plain_bytes == len(data)
+        assert database.plain_sha256 == hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.parametrize("name", ["platform", "vikunja"])
+@pytest.mark.parametrize("damage", ["emptied", "truncated", "altered"])
+def test_a_dump_that_changed_after_the_dump_command_keeps_the_earlier_set(
+    case: _Case, name: str, damage: str
+) -> None:
+    case.dump()
+    case.seal()
+    earlier = _contents(case.out)
+    case.dump()
+    path = case.work / f"{name}.dump"
+    data = path.read_bytes()
+    path.write_bytes(
+        {
+            "emptied": b"",
+            "truncated": data[: len(data) // 2],
+            "altered": data[:-1] + bytes([data[-1] ^ 1]),
+        }[damage]
+    )
+    with pytest.raises(BackupSetError, match=rf"{name}\.dump .*(empty|not the file)"):
+        case.seal()
+    assert _contents(case.out) == earlier
+    assert _names(case.work) == set()
+
+
+def test_an_empty_dump_is_refused_also_when_the_facts_do_not_record_it(
+    dumped: _Case,
+) -> None:
+    dumped.seal(keep_plain=True)
+    earlier = _contents(dumped.out)
+    (dumped.work / "platform.dump").write_bytes(b"")
+    with pytest.raises(BackupSetError, match=r"platform\.dump .* is empty"):
+        dumped.seal()
+    assert _contents(dumped.out) == earlier
+
+
+def test_facts_without_a_record_of_the_dumps_are_sealed_with_a_warning(
+    dumped: _Case, caplog: pytest.LogCaptureFixture
+) -> None:
+    dumped.seal(keep_plain=True)
+    assert "facts.json does not record platform.dump" in caplog.text
+    caplog.clear()
+    _record_dumps(dumped.work)
+    dumped.seal()
+    assert "does not record" not in caplog.text
+    assert _names(dumped.out) == _SEALED
+
+
+def test_a_dump_that_changes_after_the_check_makes_no_set(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _record_dumps(dumped.work)
+    real = backup_crypto.encrypt_file
+
+    def encrypt(
+        source: Path, *arguments: Any, **options: Any
+    ) -> backup_crypto.EncryptedFile:
+        if source.name == "vikunja.dump":
+            source.write_bytes(b"PGDMP")
+        return real(source, *arguments, **options)
+
+    monkeypatch.setattr(backup_crypto, "encrypt_file", encrypt)
+    with pytest.raises(BackupSetError, match=r"vikunja\.dump .* not the file"):
+        dumped.seal()
+    assert _names(dumped.out) == set()
+    assert _names(dumped.work) == set()
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+@pytest.mark.parametrize("name", ["platform", "vikunja"])
+@pytest.mark.parametrize("content", [b"", b"PGDMP"])
+def test_a_dump_that_changes_after_the_check_keeps_the_earlier_set(
+    dumped: _Case,
+    monkeypatch: pytest.MonkeyPatch,
+    recorded: bool,
+    name: str,
+    content: bytes,
+) -> None:
+    """Also when ``facts.json`` is of an earlier release and records nothing."""
+    dumped.seal(keep_plain=True)
+    earlier = _contents(dumped.out)
+    if recorded:
+        _record_dumps(dumped.work)
+    real = backup_crypto.encrypt_file
+
+    def encrypt(
+        source: Path, *arguments: Any, **options: Any
+    ) -> backup_crypto.EncryptedFile:
+        if source.name == f"{name}.dump":
+            source.write_bytes(content)
+        return real(source, *arguments, **options)
+
+    monkeypatch.setattr(backup_crypto, "encrypt_file", encrypt)
+    with pytest.raises(BackupSetError, match=rf"{name}\.dump .* not the file"):
+        dumped.seal()
+    assert _contents(dumped.out) == earlier
+    assert _names(dumped.work) == set()
+
+
+@pytest.mark.parametrize("failing", ["platform.dump", "vikunja.dump", "set.json"])
+def test_a_failed_encryption_keeps_the_earlier_set(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    dumped.seal(keep_plain=True)
+    earlier = _contents(dumped.out)
+    real = backup_crypto.encrypt_file
+
+    def encrypt(
+        source: Path, *arguments: Any, **options: Any
+    ) -> backup_crypto.EncryptedFile:
+        result = real(source, *arguments, **options)
+        if source.name == failing:
+            raise OSError("disk full")
+        return result
+
+    monkeypatch.setattr(backup_crypto, "encrypt_file", encrypt)
+    with pytest.raises(OSError, match="disk full"):
+        dumped.seal()
+    assert _contents(dumped.out) == earlier
+    assert _names(dumped.work) == set()
+
+
+@pytest.mark.parametrize("failing", ["platform.dump", "vikunja.dump", "set.json"])
+def test_a_full_volume_at_the_last_write_keeps_the_earlier_set_and_the_dumps(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    dumped.seal(keep_plain=True)
+    earlier, plain = _contents(dumped.out), _contents(dumped.work)
+    real = backup_crypto.encrypt_file
+    error = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    def encrypt(
+        source: Path, *arguments: Any, **options: Any
+    ) -> backup_crypto.EncryptedFile:
+        if source.name != failing:
+            return real(source, *arguments, **options)
+        with fail_writes(monkeypatch, error):
+            return real(source, *arguments, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backup_crypto, "encrypt_file", encrypt)
+        with pytest.raises(OSError) as caught:
+            dumped.seal()
+    assert caught.value is error
+    assert _contents(dumped.out) == earlier
+    assert _contents(dumped.work) == plain
+    dumped.seal()
+    assert _names(dumped.out) == _SEALED
+
+
+@pytest.mark.parametrize("size", [5, 500_000])
+def test_a_file_size_limit_keeps_the_earlier_set_and_the_dumps(
+    dumped: _Case, size: int
+) -> None:
+    """A real failure, at the last write of a file and before it."""
+    dumped.seal(keep_plain=True)
+    (dumped.work / "platform.dump").write_bytes(b"x" * size)
+    earlier, plain = _contents(dumped.out), _contents(dumped.work)
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (100, hard))
+    try:
+        with pytest.raises(OSError) as caught:
+            dumped.seal()
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert caught.value.errno == errno.EFBIG
+    assert _contents(dumped.out) == earlier
+    assert _contents(dumped.work) == plain
+
+
+@pytest.mark.parametrize("number", [errno.ENOSPC, errno.EDQUOT, errno.EFBIG])
+@pytest.mark.parametrize("size", [5, 500_000])
+def test_a_full_volume_is_recognised_by_the_number_of_the_error(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch, size: int, number: int
+) -> None:
+    (dumped.work / "platform.dump").write_bytes(b"x" * size)
+    plain = _contents(dumped.work)
+    with (
+        fail_writes(monkeypatch, OSError(number, "disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        dumped.seal()
+    assert _contents(dumped.work) == plain
+    assert _names(dumped.out) == set()
+
+
+@pytest.mark.usefixtures("stray_signals")
+def test_a_signal_during_a_last_write_that_fails_keeps_the_dumps(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dumped.seal(keep_plain=True)
+    earlier, plain = _contents(dumped.out), _contents(dumped.work)
+    for name, value in dumped.sealing().items():
+        monkeypatch.setenv(name, value)
+    real = backup_crypto._HashingWriter.write
+
+    def write(self: Any, data: bytes) -> int:
+        signal.raise_signal(signal.SIGTERM)
+        return real(self, data)
+
+    monkeypatch.setattr(backup_crypto._HashingWriter, "write", write)
+    with (
+        fail_writes(monkeypatch, OSError(errno.ENOSPC, "disk full")),
+        pytest.raises(SystemExit) as caught,
+    ):
+        cli.main(
+            ["backup", "seal", "--work", str(dumped.work), "--out", str(dumped.out)]
+        )
+    assert caught.value.code == 143
+    assert _contents(dumped.out) == earlier
+    assert _contents(dumped.work) == plain
+
+
+@pytest.mark.usefixtures("stray_signals")
+def test_a_signal_at_any_moment_after_a_full_volume_keeps_the_dumps(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dumped.seal(keep_plain=True)
+    earlier, plain = _contents(dumped.out), _contents(dumped.work)
+    for name, value in dumped.sealing().items():
+        monkeypatch.setenv(name, value)
+    command = ["backup", "seal", "--work", str(dumped.work), "--out", str(dumped.out)]
+    ours = {backup_set.__file__, termination.__file__}
+    stray = signal.getsignal(signal.SIGTERM)
+    full, seen, position = False, 0, 0
+
+    def fail(_descriptor: int) -> None:
+        nonlocal full
+        full = True
+        raise OSError(errno.ENOSPC, "disk full")
+
+    def trace(frame: Any, event: str, _argument: object) -> Any:
+        nonlocal seen
+        if frame.f_code.co_filename not in ours:
+            return None
+        # Python runs no signal handler while it looks for the block that handles an
+        # error, which is when the other events come.
+        running = event in ("call", "line")
+        if full and running and signal.getsignal(signal.SIGTERM) is not stray:
+            seen += 1
+            if seen == position:
+                signal.raise_signal(signal.SIGTERM)
+        return trace
+
+    def run() -> Generator[int]:
+        yield cli.main(command)
+
+    monkeypatch.setattr(backup_set.os, "fsync", fail)
+    codes: list[int] = []
+    before = sys.gettrace()
+    while seen >= position:
+        full, seen, position = False, 0, position + 1
+        sys.settrace(trace)
+        try:
+            # In a generator for the reason given in ``_run_with_a_signal_at``.
+            codes.append(next(run()))
+        except SystemExit as exc:
+            assert isinstance(exc.code, int)
+            codes.append(exc.code)
+        finally:
+            sys.settrace(before)
+        assert _contents(dumped.out) == earlier, position
+        assert _contents(dumped.work) == plain, position
+    assert len(codes) > 10
+    # A signal that comes too late leaves the exit code of the error.
+    assert set(codes) == {143, 1}
+    assert codes == sorted(codes, reverse=True)
+
+
+@pytest.mark.usefixtures("stray_signals")
+def test_a_signal_just_before_the_last_write_keeps_the_earlier_set(
+    dumped: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python handles a signal that arrives in the library when ``write`` is entered."""
+    dumped.seal(keep_plain=True)
+    earlier = _contents(dumped.out)
+    for name, value in dumped.sealing().items():
+        monkeypatch.setenv(name, value)
+    entered = backup_crypto._HashingWriter.write.__code__
+
+    def trace(frame: Any, _event: str, _argument: object) -> None:
+        if frame.f_code is entered:
+            sys.settrace(None)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        with pytest.raises(SystemExit) as caught:
+            cli.main(
+                ["backup", "seal", "--work", str(dumped.work), "--out", str(dumped.out)]
+            )
+    finally:
+        sys.settrace(before)
+    assert caught.value.code == 143
+    assert _contents(dumped.out) == earlier
+    assert _names(dumped.work) == set()
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_the_new_files_of_a_killed_seal_are_replaced(
+    dumped: _Case, finished: bool
+) -> None:
+    dumped.seal(keep_plain=True)
+    if not finished:
+        (dumped.out / "upload.json").unlink()
+    for name in _SEALED - {"upload.json"}:
+        (dumped.out / f"{name}.new").write_bytes(b"left over")
+    manifest = dumped.seal()
+    assert _names(dumped.out) == _SEALED
+    for file in manifest.files:
+        data = (dumped.out / file.name).read_bytes()
+        assert file.sha256 == hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_dump_that_changes_around_the_archive_check_is_refused(
+    case: _Case, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    real = backup.verify_archive
+
+    def verify(tool: str, dump: Path, *arguments: Any) -> None:
+        data = dump.read_bytes()
+        if when == "before":
+            # The list of contents is at the start, so it is still complete.
+            dump.write_bytes(data[:-1])
+        real(tool, dump, *arguments)
+        if when == "after":
+            dump.write_bytes(b"PGDMP")
+
+    monkeypatch.setattr(backup, "verify_archive", verify)
+    with pytest.raises(BackupSetError, match=r"platform\.dump .* not the file"):
+        case.dump(vikunja_credentials=None)
+    assert _names(case.work) == set()
+
+
+def test_an_empty_dump_that_passes_the_archive_check_is_refused(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def verify(_tool: str, dump: Path, *_: object) -> None:
+        dump.write_bytes(b"")
+
+    monkeypatch.setattr(backup, "verify_archive", verify)
+    with pytest.raises(BackupSetError, match=r"platform\.dump .* is empty"):
+        case.dump(vikunja_credentials=None)
+    assert _names(case.work) == set()
+
+
 # --- the file formats ----------------------------------------------------------------
 
 
@@ -2518,6 +3354,8 @@ def test_changed_facts_are_refused() -> None:
         (("databases", "platform", "surprise"), 1),
         (("databases", "platform", "database_bytes"), -1),
         (("databases", "platform", "revision"), ""),
+        (("databases", "platform", "plain_bytes"), 0),
+        (("databases", "platform", "plain_sha256"), "A" * 64),
     ):
         with pytest.raises(BackupSetError, match="facts.json is not valid"):
             backup_set.parse_facts(_changed(facts, *path, value=value))

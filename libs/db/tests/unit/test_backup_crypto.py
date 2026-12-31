@@ -1,13 +1,20 @@
 """age encryption, recipient validation, and single-pass digests."""
 
 import base64
+import errno
 import hashlib
 import os
 import stat
 from pathlib import Path
 
 import pytest
-from _backup_support import AGE_HEADER, DecryptError, decrypt, new_identity
+from _backup_support import (
+    AGE_HEADER,
+    DecryptError,
+    decrypt,
+    fail_writes,
+    new_identity,
+)
 
 from agent_director_db import backup_crypto
 from agent_director_db.backup_types import BackupConfigError, BackupNotConfigured
@@ -194,6 +201,24 @@ def test_encrypt_file_supports_explicit_dir_fds(tmp_path: Path) -> None:
         os.close(cipher_fd)
     assert encrypted.plain_bytes == len(b"PGDMP-dir-fd")
     assert decrypt(cipher.read_bytes(), identity) == b"PGDMP-dir-fd"
+
+
+@pytest.mark.parametrize("size", [0, 5, 65536 + 5])
+@pytest.mark.parametrize(
+    "error", [OSError(errno.ENOSPC, "No space left on device"), SystemExit(143)]
+)
+def test_an_error_in_the_last_write_is_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: int, error: BaseException
+) -> None:
+    """The library writes the last bytes when it drops its buffer, and ignores errors."""
+    plain = tmp_path / "plain.bin"
+    plain.write_bytes(b"x" * size)
+    with (
+        fail_writes(monkeypatch, error, after=size // 65536 * 65536),
+        pytest.raises(type(error)) as caught,
+    ):
+        backup_crypto.encrypt_file(plain, tmp_path / "plain.bin.age", [_VALID])
+    assert caught.value is error
 
 
 def test_digest_file_matches_hashlib_in_one_pass(tmp_path: Path) -> None:

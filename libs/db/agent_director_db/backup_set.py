@@ -12,13 +12,14 @@ Imported lazily by the CLI, because it needs the ``ops`` extra.
 import contextlib
 import errno
 import fcntl
+import hashlib
 import logging
 import os
 import re
 import secrets
 import stat
 from collections.abc import Callable, Generator, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Final, Literal, Self, TypeVar, get_args
@@ -36,6 +37,7 @@ from agent_director_db import backup, backup_crypto, migrate, vikunja
 from agent_director_db.backup_types import (
     DEFAULT_DUMP_TIMEOUT_S,
     DEFAULT_VIKUNJA_DATABASE,
+    INSTALLATION_NAME,
     BackupConfigError,
     BackupPreflightError,
     BackupSetError,
@@ -57,6 +59,9 @@ FACTS_FILE = "facts.json"
 SET_FILE = "set.json"
 SEALED_SET_FILE = "set.json.age"
 UPLOAD_FILE = "upload.json"
+# In the work folder from the moment a finished set is being replaced until there is
+# a finished one again: the dumps can be all that is left, also for a later run.
+KEEP_FILE = "keep-dumps"
 
 DatabaseName = Literal["platform", "vikunja"]
 SealedName = Literal["platform.dump.age", "vikunja.dump.age", "set.json.age"]
@@ -65,6 +70,7 @@ DATABASE_NAMES: Final[tuple[DatabaseName, ...]] = get_args(DatabaseName)
 _PRIVATE_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 _MAX_CREDENTIAL_BYTES = 1024
 _MAX_FACTS_BYTES = 16 * 1024**2
+_HASH_CHUNK = 1024**2
 _TCP_USER_TIMEOUT_MS = 80_000
 _IDLE_LIMIT = "60s"
 # For ``upload.json``, for what ``set.json`` adds to ``facts.json``, and for the
@@ -74,8 +80,7 @@ _SPACE_HINT = (
     "give the volume of the backup more space, and raise "
     f"{backup.SCRATCH_LIMIT_VARIABLE} if it is set"
 )
-_INSTALLATION_NAME = r"[a-z0-9-]{1,40}"
-_INSTALLATION = rf"^{_INSTALLATION_NAME}$"
+_INSTALLATION = rf"^{INSTALLATION_NAME}$"
 _RELEASE = r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
 
 _logger = logging.getLogger("agent_director_db.backup_set")
@@ -90,11 +95,14 @@ class DatabaseFacts(DatabaseDigests):
 
     ``revision`` is the schema revision of the platform database, or Vikunja's newest
     migration. ``database_bytes`` is not from the snapshot: it is the size of the whole
-    database, read just after the digests.
+    database, read just after the digests. ``plain_bytes`` and ``plain_sha256`` are of
+    the dump that passed the archive check. Facts of an earlier release lack them.
     """
 
     revision: str = Field(min_length=1)
     database_bytes: int = Field(ge=0)
+    plain_bytes: int | None = Field(default=None, ge=1)
+    plain_sha256: _Sha256 | None = None
 
 
 class SealedDatabase(DatabaseFacts):
@@ -119,7 +127,11 @@ def _require_platform(databases: Mapping[DatabaseName, object]) -> None:
 
 
 class SetFacts(_Header):
-    """``facts.json``: what ``dump_set`` saw, and what ``seal_set`` describes."""
+    """``facts.json``: what ``dump_set`` saw, and what ``seal_set`` describes.
+
+    Unknown fields are refused and ``version`` does not count added ones, so ``seal``
+    must run from the image that ran ``dump``.
+    """
 
     databases: dict[DatabaseName, DatabaseFacts]
 
@@ -154,7 +166,7 @@ class UploadManifest(StrictModel):
 
     version: Literal[1]
     prefix: str = Field(
-        pattern=rf"^{_INSTALLATION_NAME}"
+        pattern=rf"^{INSTALLATION_NAME}"
         r"/[0-9]{1,20}/[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}/$"
     )
     taken_at: AwareDatetime
@@ -205,9 +217,18 @@ def _dump_name(name: DatabaseName) -> str:
     return f"{name}.dump"
 
 
-PLAIN_FILES: Final = (*map(_dump_name, DATABASE_NAMES), FACTS_FILE, SET_FILE)
+# ``keep-dumps`` goes first: it must not protect what is left of deleted dumps.
+PLAIN_FILES: Final = (
+    KEEP_FILE,
+    *map(_dump_name, DATABASE_NAMES),
+    FACTS_FILE,
+    SET_FILE,
+)
 # ``upload.json`` goes first, so that it never names a file that is gone.
 _SEALED_FILES: Final = (UPLOAD_FILE, *get_args(SealedName))
+# A new encrypted file has this name until it can replace that of a finished set.
+_NEW_SUFFIX = ".new"
+_NEW_FILES: Final = tuple(f"{name}{_NEW_SUFFIX}" for name in get_args(SealedName))
 
 
 def _open_own_directory(path: Path) -> int:
@@ -296,13 +317,14 @@ class Folder:
 
     def hold(
         self,
-        names: tuple[str, ...] = (),
+        names: tuple[str, ...] | Callable[[Self], tuple[str, ...]] = (),
         *,
         opener: Callable[[Path], int] | None = None,
     ) -> None:
         """Lock the folder and claim ``names``, without a signal in between.
 
-        ``LockTimeout`` says that another run holds it. Nothing is claimed then.
+        A function as ``names`` is called when the folder is held. ``LockTimeout`` says
+        that another run holds it. Nothing is claimed then.
         """
         with hold_signals():
             try:
@@ -323,7 +345,7 @@ class Folder:
                     f"cannot use {self.path}: {exc.strerror}"
                 ) from None
             self.require()
-            self._claimed = names
+            self._claimed = names(self) if callable(names) else names
 
     def require(self) -> None:
         """Raise when the path no longer names the folder that this run holds."""
@@ -356,6 +378,26 @@ class Folder:
                 f"cannot write {name} to {self.path}: {exc.strerror}"
             ) from None
 
+    def mark(self, name: str) -> None:
+        """Return when the empty file ``name`` is on the disk. It may be there already."""
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            os.close(os.open(name, flags, 0o600, dir_fd=self.fd))
+        except OSError as exc:
+            raise BackupSetError(
+                f"cannot write {name} to {self.path}: {exc.strerror}"
+            ) from None
+        self.sync(name)
+
+    def sync_names(self) -> None:
+        """Return when the removals and renames so far are on the disk."""
+        try:
+            os.fsync(self.fd)
+        except OSError as exc:
+            raise BackupSetError(
+                f"cannot write to {self.path}: {exc.strerror}"
+            ) from None
+
     def remove(self, names: Iterable[str]) -> None:
         """Remove what is there, and try every name before the first error is raised."""
         assert self._descriptor is not None
@@ -370,6 +412,20 @@ class Folder:
         if failure is not None:
             raise BackupSetError(
                 f"cannot remove a file from {self.path}: {failure.strerror}"
+            ) from None
+
+    def rename(self, name: str, target: str) -> None:
+        assert self._descriptor is not None
+        try:
+            os.rename(
+                name,
+                target,
+                src_dir_fd=self._descriptor,
+                dst_dir_fd=self._descriptor,
+            )
+        except OSError as exc:
+            raise BackupSetError(
+                f"cannot write {target} to {self.path}: {exc.strerror}"
             ) from None
 
     def clear(self) -> None:
@@ -558,15 +614,20 @@ class _Dumper:
                     )
         finally:
             engine.dispose()
-        # Not earlier, so that a waiting migration can go on.
+        # Not earlier, so that a waiting migration can go on. Measured before and after
+        # the check, so that what is recorded is what was checked.
+        name = _dump_name(source.name)
+        facts = _with_record(dumped.facts, *_measure(self._folder, name, budget))
         backup.verify_archive(
             pg_restore,
-            self._folder.path / _dump_name(source.name),
+            self._folder.path / name,
             source.version_table,
             source.environ,
             budget,
         )
-        return dumped
+        measured = _measure(self._folder, name, budget)
+        _require_recorded(self._folder, name, facts, *measured)
+        return replace(dumped, facts=facts)
 
     def _dump_locked(
         self,
@@ -785,44 +846,169 @@ def _regular_size(folder: Folder, name: str) -> int:
         ) from None
     if not stat.S_ISREG(info.st_mode):
         raise BackupSetError(f"{name} in {folder.path} is not a regular file")
+    if not info.st_size:
+        raise BackupSetError(f"{name} in {folder.path} is empty")
     return info.st_size
+
+
+def _measure(
+    folder: Folder, name: str, budget: backup.Budget | None = None
+) -> tuple[int, str]:
+    """The size and SHA-256 of a file that is not empty, from one read pass.
+
+    It ends with ``BackupTimeoutError`` when ``budget`` is spent.
+    """
+    expected = _regular_size(folder, name)
+    digest, size = hashlib.sha256(), 0
+    try:
+        fd = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder.fd
+        )
+        with os.fdopen(fd, "rb") as handle:
+            while True:
+                if budget is not None:
+                    budget.remaining(f"the SHA-256 of {name}")
+                chunk = handle.read(_HASH_CHUNK)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                size += len(chunk)
+        if budget is not None:
+            # The last read can have spent it.
+            budget.remaining(f"the SHA-256 of {name}")
+    except OSError as exc:
+        raise BackupSetError(
+            f"cannot read {name} in {folder.path}: {exc.strerror}"
+        ) from None
+    if size != expected:
+        raise BackupSetError(f"{name} in {folder.path} changed while it was read")
+    return size, digest.hexdigest()
+
+
+def _with_record(facts: DatabaseFacts, size: int, sha256: str) -> DatabaseFacts:
+    return facts.model_copy(update={"plain_bytes": size, "plain_sha256": sha256})
+
+
+def _require_recorded(
+    folder: Folder, name: str, facts: DatabaseFacts, size: int, sha256: str
+) -> None:
+    """Raise when a dump is not the one that was checked and recorded in ``facts``."""
+    if (facts.plain_bytes, facts.plain_sha256) != (size, sha256):
+        raise BackupSetError(
+            f"{name} in {folder.path} is not the file that was checked: its size or "
+            "SHA-256 differs; run 'backup dump' again"
+        )
+
+
+def _sizes(folder: Folder, names: Iterable[str]) -> list[int]:
+    """The sizes of those of ``names`` that are there.
+
+    Any other error is raised: a finished set must not be taken for a missing one.
+    """
+    sizes: list[int] = []
+    for name in names:
+        try:
+            info = os.stat(name, dir_fd=folder.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise BackupSetError(
+                f"cannot use {name} in {folder.path}: {exc.strerror}"
+            ) from None
+        sizes.append(info.st_size)
+    return sizes
+
+
+def _disposable(work_folder: Folder) -> tuple[str, ...]:
+    """What goes after an error: not the dumps when an earlier run left only them."""
+    return (SET_FILE,) if _sizes(work_folder, (KEEP_FILE,)) else PLAIN_FILES
+
+
+def _free_bytes(folder: Folder, goes: Iterable[str]) -> int:
+    """The free space of the volume of ``folder`` once the files ``goes`` are gone."""
+    return backup.scratch_limit({}, folder.path) + sum(_sizes(folder, goes))
+
+
+# A full volume, a disk quota, and the file size limit of the process.
+_OUT_OF_SPACE: Final = (errno.ENOSPC, errno.EDQUOT, errno.EFBIG)
+
+
+def _is_out_of_space(exc: BaseException | None) -> bool:
+    """Whether ``exc``, or an error that it took the place of, says so.
+
+    A ``BackupSetError`` takes the place of an ``OSError``, and so does the
+    ``SystemExit`` of a signal that arrives just after it. The text is for an error
+    that was turned into another one without a trace.
+    """
+    while exc is not None:
+        if isinstance(exc, OSError) and exc.errno in _OUT_OF_SPACE:
+            return True
+        if any(os.strerror(number) in str(exc) for number in _OUT_OF_SPACE):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 def _check_space(
     environ: Mapping[str, str],
+    work_folder: Folder,
     out_folder: Folder,
     facts_bytes: int,
     plain_sizes: Iterable[int],
     recipients: tuple[str, ...],
+    *,
+    replaces: bool,
 ) -> None:
     dumps = sum(
         backup_crypto.max_cipher_bytes(size, recipients) for size in plain_sizes
     )
     # ``set.json`` is about as large as ``facts.json``. Both folders may be on one
     # volume, which then holds it in plain text and encrypted.
-    needed = dumps + 2 * facts_bytes + _SMALL_FILES_BYTES
-    limit = backup.scratch_limit(environ, out_folder.path)
-    if not environ.get(backup.SCRATCH_LIMIT_VARIABLE):
-        # An earlier set goes before the new one is written.
-        for name in _SEALED_FILES:
-            with contextlib.suppress(OSError):
-                limit += os.stat(
-                    name, dir_fd=out_folder.fd, follow_symlinks=False
-                ).st_size
+    described = facts_bytes + _SMALL_FILES_BYTES
+    needed = dumps + facts_bytes + described
+    # A finished set stays until the new one is encrypted; the rest goes before.
+    goes = _NEW_FILES if replaces else (*_SEALED_FILES, *_NEW_FILES)
+    limit = _free_bytes(out_folder, goes)
+    if environ.get(backup.SCRATCH_LIMIT_VARIABLE):
+        # The configured limit can be above what the volume has.
+        stays = sum(_sizes(out_folder, _SEALED_FILES)) if replaces else 0
+        configured = backup.scratch_limit(environ, out_folder.path)
+        limit = min(limit, max(0, configured - stays))
+    work_limit = _free_bytes(work_folder, (SET_FILE,))
     if needed > limit:
-        raise BackupPreflightError(
+        problem = (
             f"the encrypted set needs {needed} bytes, above the {limit} byte limit "
-            f"of {out_folder.path}; {_SPACE_HINT}"
+            f"of {out_folder.path}{' beside the earlier set' if replaces else ''}"
         )
+        cure = _SPACE_HINT
+        if replaces:
+            cure += ", or move the earlier set elsewhere"
+    elif described > work_limit:
+        problem = (
+            f"the description of the set needs {described} bytes, above the "
+            f"{work_limit} byte limit of {work_folder.path}"
+        )
+        cure = "give that volume more space"
+    else:
+        return
+    # The dumps stay, so that ``seal`` can be repeated when there is room.
+    work_folder.claim((SET_FILE,))
+    raise BackupPreflightError(
+        f"{problem}; nothing was deleted: {cure}, and run 'backup seal' again"
+    )
 
 
 @dataclass(frozen=True)
 class _Input:
-    """What a set is made of, checked before anything is written or replaced."""
+    """What a set is made of, checked before anything is written or replaced.
+
+    ``facts`` record every dump, and ``replaces`` says that a finished set is there.
+    """
 
     recipients: tuple[str, ...]
     facts: SetFacts
     plain: Mapping[DatabaseName, Path]
+    replaces: bool
 
 
 def _read_input(
@@ -832,21 +1018,65 @@ def _read_input(
     facts, facts_bytes = _read_facts(work_folder)
     plain = {name: work_folder.path / _dump_name(name) for name in facts.databases}
     plain_sizes = [_regular_size(work_folder, path.name) for path in plain.values()]
-    _check_space(environ, out_folder, facts_bytes, plain_sizes, recipients)
-    return _Input(recipients, facts, plain)
+    replaces = bool(_sizes(out_folder, (UPLOAD_FILE,)))
+    _check_space(
+        environ,
+        work_folder,
+        out_folder,
+        facts_bytes,
+        plain_sizes,
+        recipients,
+        replaces=replaces,
+    )
+    databases: dict[DatabaseName, DatabaseFacts] = {}
+    for name, path in plain.items():
+        database = facts.databases[name]
+        measured = _measure(work_folder, path.name)
+        if database.plain_bytes is None and database.plain_sha256 is None:
+            _logger.warning(
+                "%s does not record %s; it is sealed as it is now",
+                FACTS_FILE,
+                path.name,
+            )
+            database = _with_record(database, *measured)
+        _require_recorded(work_folder, path.name, database, *measured)
+        databases[name] = database
+    facts = facts.model_copy(update={"databases": databases})
+    return _Input(recipients, facts, plain, replaces)
 
 
-def _seal(
-    given: _Input, work_folder: Folder, out_folder: Folder, *, keep_plain: bool
-) -> UploadManifest:
+def _swap(manifest: UploadManifest, work_folder: Folder, out_folder: Folder) -> None:
+    """Put the ``.new`` files in the place of a finished set, without ``upload.json``.
+
+    From here on an error can cost both sets, so the dumps are no longer claimed, and
+    ``keep-dumps`` says so to the next run.
+    """
+    with hold_signals():
+        work_folder.claim((SET_FILE,))
+        work_folder.mark(KEEP_FILE)
+        # First, and on the disk before the rest, so that it never names a file that
+        # is gone. Until it is removed, the earlier set is not claimed.
+        out_folder.remove((UPLOAD_FILE,))
+        out_folder.claim((*_SEALED_FILES, *_NEW_FILES))
+    out_folder.sync_names()
+    names = [file.name for file in manifest.files]
+    for name in names:
+        out_folder.rename(f"{name}{_NEW_SUFFIX}", name)
+    out_folder.remove(name for name in get_args(SealedName) if name not in names)
+    out_folder.sync_names()
+
+
+def _seal(given: _Input, work_folder: Folder, out_folder: Folder) -> UploadManifest:
     recipients, facts, plain = given.recipients, given.facts, given.plain
     work, out = work_folder.path, out_folder.path
+    suffix = _NEW_SUFFIX if given.replaces else ""
 
     def encrypt(source: Path) -> tuple[backup_crypto.EncryptedFile, UploadFile]:
         """The encryption metadata of ``source``, and its entry in ``upload.json``."""
         work_folder.require()
         out_folder.require()
-        cipher = out / f"{source.name}.age"
+        name = f"{source.name}.age"
+        cipher = out / f"{name}{suffix}"
         encrypted = backup_crypto.encrypt_file(
             source,
             cipher,
@@ -856,7 +1086,7 @@ def _seal(
         )
         out_folder.sync(cipher.name)
         file = {
-            "name": cipher.name,
+            "name": name,
             "sha256": encrypted.cipher.sha256_hex,
             "md5": encrypted.cipher.md5_b64,
         }
@@ -866,16 +1096,21 @@ def _seal(
     databases: dict[DatabaseName, SealedDatabase] = {}
     for name, path in plain.items():
         encrypted, sealed = encrypt(path)
+        # Again, because the file can have changed since ``_read_input``. An earlier
+        # set is still there.
+        _require_recorded(
+            work_folder,
+            path.name,
+            facts.databases[name],
+            encrypted.plain_bytes,
+            encrypted.plain_sha256,
+        )
         dumps.append(sealed)
         databases[name] = SealedDatabase(
             **dict(facts.databases[name]),
-            plain_bytes=encrypted.plain_bytes,
-            plain_sha256=encrypted.plain_sha256,
             cipher_bytes=encrypted.cipher_bytes,
             cipher_sha256=sealed.sha256,
         )
-        if not keep_plain:
-            work_folder.remove((path.name,))
     header = {name: getattr(facts, name) for name in _Header.model_fields}
     # In the work folder, so that nothing readable is ever in the output folder.
     description = work / SET_FILE
@@ -896,8 +1131,17 @@ def _seal(
     )
     work_folder.require()
     out_folder.require()
-    _write_private(out / UPLOAD_FILE, manifest, dir_fd=out_folder.fd)
-    out_folder.sync(UPLOAD_FILE)
+    if given.replaces:
+        _swap(manifest, work_folder, out_folder)
+    with hold_signals():
+        _write_private(out / UPLOAD_FILE, manifest, dir_fd=out_folder.fd)
+        out_folder.sync(UPLOAD_FILE)
+        # The set is finished, so it stays. The dumps go only when it is also where
+        # it was asked for.
+        out_folder.claim(())
+        work_folder.claim((SET_FILE,))
+        out_folder.require()
+        work_folder.claim(PLAIN_FILES)
     return manifest
 
 
@@ -910,33 +1154,53 @@ def seal_set(
 ) -> UploadManifest:
     """Encrypt what ``dump_set`` wrote for every recipient, without a database login.
 
-    The plain files are deleted, also after an error; one that cannot be removed is
-    logged or ends the run. Only ``keep_plain`` leaves the dumps and ``facts.json``
-    after success, for the check that restores them.
+    The plain files are deleted once ``upload.json`` is on the disk, and also after an
+    error; one that cannot be removed is logged or ends the run. ``keep_plain`` leaves
+    the dumps and ``facts.json`` after success, for the check that restores them. They
+    also stay when there is no space for the set, when the output folder is replaced
+    at the very end, and after an error while a finished set is replaced. In the last
+    case ``keep-dumps`` stays beside them, and no later error deletes them until a set
+    is finished.
 
-    An earlier set in the output folder stays until everything that the new one needs
-    has been checked. After a later error the folder holds none of the set's files.
+    A finished set in the output folder stays until every file of the new one is
+    encrypted beside it and the dumps in them are those that were checked, so the folder
+    needs space for both. After a later error it holds none of the set's files. A set
+    whose ``upload.json`` is on the disk is never deleted again.
     When another run uses one of the folders, or the work folder is refused, nothing is
     deleted. The caller calls ``discard`` of both folders when a signal ends this
     function.
     """
     work, out = work_folder.path, out_folder.path
-    work_folder.hold(PLAIN_FILES, opener=_open_own_directory)
-    try:
-        _require_apart(work, out)
-        out_folder.hold(opener=_open_private_directory)
-        given = _read_input(environ, work_folder, out_folder)
-        out_folder.claim(_SEALED_FILES)
-        out_folder.clear()
-        work_folder.remove((SET_FILE,))
-        manifest = _seal(given, work_folder, out_folder, keep_plain=keep_plain)
-        work_folder.remove((SET_FILE,) if keep_plain else PLAIN_FILES)
-    except LockTimeout:
-        # Only the output folder is in use, so this run can be repeated.
-        raise
-    except BaseException:
+
+    def clean_up(exc: BaseException) -> None:
+        if _is_out_of_space(exc):
+            work_folder.claim((SET_FILE,))
         out_folder.discard()
         work_folder.discard()
+
+    work_folder.hold(_disposable, opener=_open_own_directory)
+    try:
+        try:
+            _require_apart(work, out)
+            out_folder.hold(opener=_open_private_directory)
+            given = _read_input(environ, work_folder, out_folder)
+            out_folder.claim(
+                _NEW_FILES if given.replaces else (*_SEALED_FILES, *_NEW_FILES)
+            )
+            out_folder.clear()
+            work_folder.remove((SET_FILE,))
+            manifest = _seal(given, work_folder, out_folder)
+            work_folder.remove((KEEP_FILE, SET_FILE) if keep_plain else PLAIN_FILES)
+        except LockTimeout:
+            # Only the output folder is in use, so this run can be repeated.
+            raise
+        except BaseException as exc:
+            clean_up(exc)
+            raise
+    except SystemExit as exc:
+        # A signal can come before ``clean_up`` has made the dumps safe, and the caller
+        # then discards what is still claimed. It is raised only once, so not here.
+        clean_up(exc)
         raise
     return manifest
 
