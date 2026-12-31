@@ -13,8 +13,6 @@ Cluster tests for workloads that write to the outside implement ``OutsideGate`` 
 ``check_once(gate, service)``.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
@@ -53,6 +51,7 @@ class FakeOutsideService:
     supports_lookup: bool = True
     lose_next_answer: bool = False
     actions: list[str] = field(default_factory=list)
+    lookup_keys: list[str] = field(default_factory=list)
     send_calls: int = 0
     lookup_calls: int = 0
 
@@ -62,6 +61,7 @@ class FakeOutsideService:
         self.supports_lookup = supports_lookup
         self.lose_next_answer = lose_next_answer
         self.actions.clear()
+        self.lookup_keys.clear()
         self.send_calls = 0
         self.lookup_calls = 0
 
@@ -82,6 +82,7 @@ class FakeOutsideService:
     def lookup(self, key: str) -> bool:
         """Return whether ``key`` was already accepted by the service."""
         self.lookup_calls += 1
+        self.lookup_keys.append(key)
         if not self.supports_lookup:
             raise LookupNotSupportedError("service does not offer lookup")
         return key in self.actions
@@ -154,47 +155,33 @@ def _check_stop_after_send(gate: OutsideGate, service: FakeOutsideService) -> No
         )
 
 
-def _check_answer_lost(gate: OutsideGate, service: FakeOutsideService) -> None:
-    service.reset_for_check(supports_lookup=True, lose_next_answer=True)
-    action_id = "action-answer-lost"
+def _check_lost_answer(
+    gate: OutsideGate,
+    service: FakeOutsideService,
+    *,
+    supports_lookup: bool,
+    action_id: str,
+    label: str,
+    expected_status: ActionStatus,
+) -> None:
+    service.reset_for_check(supports_lookup=supports_lookup, lose_next_answer=True)
     outcome = _perform_allowing_retry(gate, action_id)
-    if outcome is not ActionStatus.DONE:
-        raise AssertionError(
-            f"[check 2: answer lost] expected {ActionStatus.DONE} after lookup, "
-            f"got {outcome!r}"
-        )
-    if service.lookup_calls < 1:
-        raise AssertionError(
-            "[check 2: answer lost] gate did not look up the action after losing the answer"
-        )
+    if outcome is not expected_status:
+        raise AssertionError(f"[{label}] expected {expected_status}, got {outcome!r}")
     if service.send_calls != 1:
         raise AssertionError(
-            f"[check 2: answer lost] gate sent the action {service.send_calls} times "
-            "instead of looking it up once"
+            f"[{label}] gate sent the action {service.send_calls} times instead of once"
         )
     if len(service.actions) != 1:
         raise AssertionError(
-            f"[check 2: answer lost] expected 1 stored action, got {service.actions!r}"
+            f"[{label}] expected 1 stored action, got {service.actions!r}"
         )
-
-
-def _check_no_lookup(gate: OutsideGate, service: FakeOutsideService) -> None:
-    service.reset_for_check(supports_lookup=False, lose_next_answer=True)
-    action_id = "action-no-lookup"
-    outcome = _perform_allowing_retry(gate, action_id)
-    if outcome is not ActionStatus.NEEDS_HUMAN:
+    if supports_lookup and (
+        service.lookup_calls < 1 or service.actions[0] not in service.lookup_keys
+    ):
         raise AssertionError(
-            f"[check 3: no lookup] expected {ActionStatus.NEEDS_HUMAN} when lookup is "
-            f"not offered, got {outcome!r}"
-        )
-    if service.send_calls != 1:
-        raise AssertionError(
-            f"[check 3: no lookup] gate sent the action {service.send_calls} times "
-            "instead of stopping to ask a person"
-        )
-    if len(service.actions) != 1:
-        raise AssertionError(
-            f"[check 3: no lookup] expected 1 stored action, got {service.actions!r}"
+            f"[{label}] gate did not look up the sent key {service.actions[0]!r} "
+            f"(looked up: {service.lookup_keys!r})"
         )
 
 
@@ -220,12 +207,24 @@ def _check_restore_lock(gate: OutsideGate, service: FakeOutsideService) -> None:
         raise AssertionError(
             "[check 4: restore lock] gate sent an action while outside writes were locked"
         )
+    lookups_before_unlock = service.lookup_calls
     gate.unlock_writes()
     after_unlock = gate.perform(action_id)
     if after_unlock is not ActionStatus.DONE:
         raise AssertionError(
             f"[check 4: restore lock] expected {ActionStatus.DONE} after unlocking, "
             f"got {after_unlock!r}"
+        )
+    if service.send_calls != sends_before_restore:
+        raise AssertionError(
+            "[check 4: restore lock] gate resent the action after restore and unlock "
+            "instead of reconciling via lookup"
+        )
+    lookups_after_unlock = service.lookup_keys[lookups_before_unlock:]
+    if service.actions[0] not in lookups_after_unlock:
+        raise AssertionError(
+            f"[check 4: restore lock] gate did not look up {service.actions[0]!r} "
+            f"after restore and unlock (looked up: {lookups_after_unlock!r})"
         )
     if len(service.actions) != 1:
         raise AssertionError(
@@ -237,6 +236,20 @@ def _check_restore_lock(gate: OutsideGate, service: FakeOutsideService) -> None:
 def check_once(gate: OutsideGate, service: FakeOutsideService) -> None:
     """Run all four once-only outside-action checks against ``gate`` and ``service``."""
     _check_stop_after_send(gate, service)
-    _check_answer_lost(gate, service)
-    _check_no_lookup(gate, service)
+    _check_lost_answer(
+        gate,
+        service,
+        supports_lookup=True,
+        action_id="action-answer-lost",
+        label="check 2: answer lost",
+        expected_status=ActionStatus.DONE,
+    )
+    _check_lost_answer(
+        gate,
+        service,
+        supports_lookup=False,
+        action_id="action-no-lookup",
+        label="check 3: no lookup",
+        expected_status=ActionStatus.NEEDS_HUMAN,
+    )
     _check_restore_lock(gate, service)

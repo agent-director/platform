@@ -214,7 +214,7 @@ The guard renders every chart with its defaults and finds every workload whose N
 | `writes` | `true` if the workload performs outside actions, `false` otherwise. |
 | `reason` | Why `writes` is `true` or `false`. |
 | `owner` | The number of the item in the maintainers' roadmap responsible for the workload. |
-| `test` | Required when `writes = true` and forbidden when `writes = false`: the name of a `test_*` function in `tests/integration/` that calls `check_once`. |
+| `test` | Required when `writes = true` and forbidden when `writes = false`: the unique name of a collected, non-skipped `test_*` function in `tests/integration/` that calls `check_once`. |
 
 | Failure | What to do |
 |---|---|
@@ -222,7 +222,7 @@ The guard renders every chart with its defaults and finds every workload whose N
 | An entry has no matching workload with public egress | Remove the stale `[[outside]]` entry, or correct its name. |
 | `writes = true` has no cluster test calling `check_once` | Add a cluster test under `tests/integration/` that calls `check_once`, and name it in `test`. |
 
-The guard sees new network access to public addresses, not new calls added to a workload that already has an `[[outside]]` entry; code review must catch those.
+The static guard inspects only built-in Kubernetes workload objects rendered with chart defaults. It does not see off-by-default workloads (such as `litellm` while disabled), operator-created pods from custom resources (such as the Zalando `postgresql` cluster), Helm `lookup`-populated egress rules, or new outside-action calls added to a workload that already has an `[[outside]]` entry; code review must catch those.
 
 ## Enforcement and positive controls
 

@@ -715,9 +715,9 @@ Everything that a chart deploys by default, and every image under `images/`, mus
 4. If kind cannot run it, or an image has no workload yet, add an entry with a reason and an owner to `tests/integration/coverage-exemptions.toml`. See [Exemptions](tests/README.md#exemptions).
 
 ### Adding an outside action
-Every workload whose NetworkPolicies allow egress to public addresses (or that has no egress NetworkPolicy) must be listed in `tests/integration/persistence.toml` as an `[[outside]]` entry. The [outside-actions guard](tests/README.md#outside-actions) (`tests/unit/test_outside_actions.py`) fails otherwise.
+Every workload deployed by default whose NetworkPolicies allow egress to public addresses (or that has no egress NetworkPolicy) must be listed in `tests/integration/persistence.toml` as an `[[outside]]` entry. The [outside-actions guard](tests/README.md#outside-actions) (`tests/unit/test_outside_actions.py`) fails otherwise.
 1. If the workload only reads from public addresses or carries transport traffic (such as the Tailscale ingress or a model gateway with no stored external effect), add an `[[outside]]` entry with `writes = false`, a `reason`, and an `owner`.
-2. If the workload performs outside actions (sending a message, making a payment, opening or updating a ticket, or any other stored effect outside the cluster), set `writes = true`, add a cluster test under `tests/integration/` that exercises `check_once` from `tests/integration/outside_actions.py`, and name that test function in `test`.
+2. If the workload performs outside actions (sending a message, making a payment, opening or updating a ticket, or any other stored effect outside the cluster), set `writes = true`, add a dedicated cluster test under `tests/integration/` that calls `check_once` from `tests/integration/outside_actions.py`, and name that test function in `test`.
 3. If a change removes public egress from a workload, remove its stale `[[outside]]` entry in the same pull request.
 
 ### Declaring a breaking change
