@@ -18,7 +18,7 @@ import time
 import tomllib
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
-from typing import Any, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import pytest
 import yaml
@@ -68,45 +68,130 @@ def kube_linter_binary() -> str:
     return _tool_binary("kube-linter")
 
 
+def _isolated_git_env(repo: Path) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        {
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CEILING_DIRECTORIES": str(repo.parent),
+        }
+    )
+    return env
+
+
 def _scan_git(
     directory: Path, executable: str, *, staged: bool = False
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
-    args = [
-        executable,
-        "git",
-        "--redact",
-        "--config",
-        str(ROOT / ".betterleaks.toml"),
-        "--report-format",
-        "json",
-        "--report-path",
-        "report.json",
-    ]
+    git_env = _isolated_git_env(directory)
+    report = directory / "report.json"
+    report.unlink(missing_ok=True)
     if staged:
-        args.extend(["--pre-commit", "--staged"])
+        diff = subprocess.run(
+            [
+                "git",
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ],
+            cwd=directory,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        args = [
+            executable,
+            "stdin",
+            "--git-diff",
+            "--redact",
+            "--config",
+            str(ROOT / ".betterleaks.toml"),
+            "--output",
+            str(report),
+        ]
+        stdin_text: str | None = diff.stdout
     else:
-        args.extend(["--log-opts=HEAD"])
+        args = [
+            executable,
+            "git",
+            ".",
+            "--revision=HEAD",
+            "--redact",
+            "--config",
+            str(ROOT / ".betterleaks.toml"),
+            "--output",
+            str(report),
+        ]
+        stdin_text = None
     result = subprocess.run(
         args,
         cwd=directory,
+        env=git_env,
+        input=stdin_text,
         capture_output=True,
         text=True,
         check=False,
     )
-    report = directory / "report.json"
     assert report.is_file(), result.stderr
-    return result, json.loads(report.read_text())
+    payload = json.loads(report.read_text())
+    assert payload["schema_version"] == "1"
+    assert payload["scan"]["state"] == "complete"
+    return result, payload["findings"]
 
 
 def _init_temp_git_repo(repo: Path) -> None:
-    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "init"],
+        cwd=repo,
+        env=_isolated_git_env(repo),
+        check=True,
+        capture_output=True,
+    )
 
 
-def _stage_file(repo: Path, rel_path: str, content: str) -> None:
+def _stage_file(repo: Path, rel_path: str, content: str | bytes) -> None:
     path = repo / rel_path
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-    subprocess.run(["git", "add", rel_path], cwd=repo, check=True)
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+    subprocess.run(
+        ["git", "add", rel_path],
+        cwd=repo,
+        env=_isolated_git_env(repo),
+        check=True,
+        capture_output=True,
+    )
+
+
+def _commit_temp_git_repo(repo: Path, message: str) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-m",
+            message,
+        ],
+        cwd=repo,
+        env=_isolated_git_env(repo),
+        check=True,
+        capture_output=True,
+    )
 
 
 @pytest.mark.parametrize(
@@ -127,33 +212,11 @@ def test_betterleaks_inherited_rules_detect_first_party_and_baseline_lookalikes(
     result, findings = _scan_git(tmp_path, betterleaks_binary, staged=True)
     assert result.returncode == 1, result.stdout + result.stderr
     assert any(
-        finding["RuleID"] == "github-pat" and finding["File"].endswith(filename)
+        finding["rule_id"] == "github-pat"
+        and finding["location"]["path"].endswith(filename)
         for finding in findings
     )
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "commit",
-            "-m",
-            "leak",
-        ],
-        cwd=tmp_path,
-        check=True,
-        capture_output=True,
-        env={
-            **os.environ,
-            "GIT_CONFIG_GLOBAL": "/dev/null",
-            "GIT_CONFIG_SYSTEM": "/dev/null",
-        },
-    )
+    _commit_temp_git_repo(tmp_path, "leak")
     committed_result, committed_findings = _scan_git(
         tmp_path, betterleaks_binary, staged=False
     )
@@ -161,7 +224,8 @@ def test_betterleaks_inherited_rules_detect_first_party_and_baseline_lookalikes(
         committed_result.stdout + committed_result.stderr
     )
     assert any(
-        finding["RuleID"] == "github-pat" and finding["File"].endswith(filename)
+        finding["rule_id"] == "github-pat"
+        and finding["location"]["path"].endswith(filename)
         for finding in committed_findings
     )
 
@@ -181,7 +245,9 @@ def test_betterleaks_git_mode_ignores_untracked_and_gitignored_files(
     _stage_file(tmp_path, "first-party.txt", "token = " + _synthetic_token() + "\n")
     result, findings = _scan_git(tmp_path, betterleaks_binary, staged=True)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert any(finding["File"].endswith("first-party.txt") for finding in findings)
+    assert any(
+        finding["location"]["path"].endswith("first-party.txt") for finding in findings
+    )
 
 
 def test_betterleaks_inline_allow_marker_suppresses_only_the_marked_line(
@@ -196,7 +262,340 @@ def test_betterleaks_inline_allow_marker_suppresses_only_the_marked_line(
     _stage_file(tmp_path, "unmarked.txt", line + "\n")
     result, findings = _scan_git(tmp_path, betterleaks_binary, staged=True)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert {finding["File"] for finding in findings} == {"unmarked.txt"}
+    assert {finding["location"]["path"] for finding in findings} == {"unmarked.txt"}
+
+
+def test_betterleaks_config_check_passes(betterleaks_binary: str) -> None:
+    result = subprocess.run(
+        [
+            betterleaks_binary,
+            "config",
+            "check",
+            "--config",
+            str(ROOT / ".betterleaks.toml"),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _write_betterleaks_shim(
+    directory: Path, betterleaks_binary: str
+) -> tuple[Path, Path]:
+    """Create a fake `mise` shim that validates the `exec -- betterleaks` prefix and records its exit code."""
+    status_file = directory / "betterleaks.rc"
+    shim = directory / "run-betterleaks"
+    shim.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = exec ] && [ "$2" = -- ] && [ "$3" = betterleaks ] || exit 90\n'
+        "shift 3\n"
+        f'"{betterleaks_binary}" "$@"\n'
+        "rc=$?\n"
+        f'printf "%s" "$rc" > "{status_file}"\n'
+        'exit "$rc"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    return shim, status_file
+
+
+def _run_make_secret_scan(
+    repo: Path, shim: Path, status_file: Path, target: str
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    status_file.unlink(missing_ok=True)
+    proc = subprocess.run(
+        ["make", "-f", str(ROOT / "Makefile"), f"MISE={shim}", target],
+        cwd=repo,
+        env=_isolated_git_env(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    rc_text = status_file.read_text(encoding="utf-8") if status_file.is_file() else ""
+    return proc, rc_text
+
+
+@pytest.mark.parametrize(
+    "target", ["scan-secrets", "scan-secrets-staged", "scan-secrets-staged-binary"]
+)
+@pytest.mark.parametrize("mode", ["missing", "broken"])
+def test_makefile_secret_scan_fails_closed_when_binary_is_missing_or_broken(
+    tmp_path: Path, target: str, mode: str
+) -> None:
+    _init_temp_git_repo(tmp_path)
+    shutil.copy2(ROOT / ".betterleaks.toml", tmp_path / ".betterleaks.toml")
+    exit_code = 127 if mode == "missing" else 126
+    called_marker = tmp_path / "mise-called"
+    fake_mise = tmp_path / "fake-mise"
+    if target == "scan-secrets-staged-binary":
+        _stage_file(
+            tmp_path, "clean.tar.gz", _tar({"note.txt": b"clean\n"}, mode="w:gz")
+        )
+        # Let `stdin --git-diff` pass so the failure specifically exercises the `fs` binary scan path.
+        fake_mise.write_text(
+            "#!/bin/sh\n"
+            'if [ "$4" = "stdin" ]; then cat >/dev/null; exit 0; fi\n'
+            f'printf "%s" "$4" > "{called_marker}"\n'
+            f"exit {exit_code}\n",
+            encoding="utf-8",
+        )
+        make_target = "scan-secrets-staged"
+    else:
+        fake_mise.write_text(
+            f'#!/bin/sh\nprintf "%s" "$4" > "{called_marker}"\nexit {exit_code}\n',
+            encoding="utf-8",
+        )
+        make_target = target
+    fake_mise.chmod(0o755)
+    result = subprocess.run(
+        ["make", "-f", str(ROOT / "Makefile"), f"MISE={fake_mise}", make_target],
+        cwd=tmp_path,
+        env=_isolated_git_env(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert called_marker.is_file(), result.stdout + result.stderr
+    if target == "scan-secrets-staged-binary":
+        assert called_marker.read_text(encoding="utf-8") == "fs"
+    assert f"Error {exit_code}" in result.stdout + result.stderr
+
+
+def test_temp_git_helpers_do_not_inherit_caller_git_index_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, betterleaks_binary: str
+) -> None:
+    caller_index = tmp_path / "caller-index"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setenv("GIT_INDEX_FILE", str(caller_index))
+    _init_temp_git_repo(repo)
+    _stage_file(repo, "clean.txt", "hello\n")
+    result, findings = _scan_git(repo, betterleaks_binary, staged=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert findings == []
+    _commit_temp_git_repo(repo, "clean")
+    assert not caller_index.exists()
+
+
+def test_betterleaks_prefilter_suppresses_only_listed_commit_shas(
+    tmp_path: Path, betterleaks_binary: str
+) -> None:
+    _init_temp_git_repo(tmp_path)
+    _stage_file(tmp_path, "first.txt", "token = " + _synthetic_token() + "\n")
+    _commit_temp_git_repo(tmp_path, "first")
+    first_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=tmp_path,
+        env=_isolated_git_env(tmp_path),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    _stage_file(tmp_path, "second.txt", "token = " + _synthetic_token() + "\n")
+    _commit_temp_git_repo(tmp_path, "second")
+
+    config_text = (ROOT / ".betterleaks.toml").read_text(encoding="utf-8")
+    patched_config = tmp_path / ".betterleaks.toml"
+    patched_config.write_text(
+        config_text.replace(
+            '"8990d700b7310bd9fd5666b846ee2ca2eeafee88"', f'"{first_sha}"', 1
+        ),
+        encoding="utf-8",
+    )
+
+    def _scan_rev(revision: str) -> tuple[int, list[dict[str, Any]]]:
+        report = tmp_path / "prefilter-report.json"
+        report.unlink(missing_ok=True)
+        proc = subprocess.run(
+            [
+                betterleaks_binary,
+                "git",
+                ".",
+                f"--revision={revision}",
+                "--redact",
+                "--config",
+                str(patched_config),
+                "--output",
+                str(report),
+            ],
+            cwd=tmp_path,
+            env=_isolated_git_env(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert report.is_file(), proc.stdout + proc.stderr
+        return proc.returncode, json.loads(report.read_text(encoding="utf-8"))[
+            "findings"
+        ]
+
+    first_rc, first_findings = _scan_rev(first_sha)
+    assert first_rc == 0
+    assert first_findings == []
+
+    head_rc, head_findings = _scan_rev("HEAD")
+    assert head_rc == 1
+    assert [f["location"]["path"] for f in head_findings] == ["second.txt"]
+
+
+def test_makefile_secret_scan_targets_pass_clean_and_catch_canary(
+    tmp_path: Path, betterleaks_binary: str
+) -> None:
+    _init_temp_git_repo(tmp_path)
+    shutil.copy2(ROOT / ".betterleaks.toml", tmp_path / ".betterleaks.toml")
+    _stage_file(tmp_path, "clean.txt", "hello world\n")
+    _commit_temp_git_repo(tmp_path, "clean")
+    shim, status_file = _write_betterleaks_shim(tmp_path, betterleaks_binary)
+
+    for target in ("scan-secrets", "scan-secrets-staged"):
+        clean, rc = _run_make_secret_scan(tmp_path, shim, status_file, target)
+        assert clean.returncode == 0, clean.stdout + clean.stderr
+        assert rc == "0"
+
+    _stage_file(tmp_path, "canary.txt", "token = " + _synthetic_token() + "\n")
+    staged, rc = _run_make_secret_scan(
+        tmp_path, shim, status_file, "scan-secrets-staged"
+    )
+    assert staged.returncode == 2, staged.stdout + staged.stderr
+    assert rc == "1"
+    assert re.search(r"leaks found: 1(?:\D|$)", staged.stdout + staged.stderr)
+
+    # Committing the canary must make both `scan-secrets` and CI's `lint-residual` fail.
+    _commit_temp_git_repo(tmp_path, "canary")
+    for target in ("scan-secrets", "lint-residual"):
+        committed, rc = _run_make_secret_scan(tmp_path, shim, status_file, target)
+        assert committed.returncode == 2, committed.stdout + committed.stderr
+        assert rc == "1", target
+        assert re.search(
+            r"leaks found: 1(?:\D|$)", committed.stdout + committed.stderr
+        ), target
+
+
+def test_makefile_scan_secrets_staged_scans_binary_archives_and_edge_cases(
+    tmp_path: Path, betterleaks_binary: str
+) -> None:
+    _init_temp_git_repo(tmp_path)
+    shutil.copy2(ROOT / ".betterleaks.toml", tmp_path / ".betterleaks.toml")
+    git_env = _isolated_git_env(tmp_path)
+    canary_tar = _tar(
+        {"inside.txt": ("token = " + _synthetic_token() + "\n").encode()}, mode="w:gz"
+    )
+    clean_tar = _tar({"note.txt": b"clean\n"}, mode="w:gz")
+
+    # Seed a tracked symlink and a clean archive so we can test typechange (T) and rename.
+    (tmp_path / "sym").symlink_to("clean.txt")
+    _stage_file(tmp_path, "clean.txt", "hello\n")
+    _stage_file(tmp_path, "old.tar.gz", clean_tar)
+    subprocess.run(
+        ["git", "add", "sym"],
+        cwd=tmp_path,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    _commit_temp_git_repo(tmp_path, "seed")
+    shim, status_file = _write_betterleaks_shim(tmp_path, betterleaks_binary)
+
+    # Clean staged archive in a nested path with spaces passes.
+    _stage_file(tmp_path, "sub dir/clean archive.tar.gz", clean_tar)
+    proc, rc = _run_make_secret_scan(tmp_path, shim, status_file, "scan-secrets-staged")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert rc == "0"
+
+    # Nested path with spaces holding a canary fails with exit 1.
+    _stage_file(tmp_path, "sub dir/canary archive.tar.gz", canary_tar)
+    proc, rc = _run_make_secret_scan(tmp_path, shim, status_file, "scan-secrets-staged")
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert rc == "1"
+    assert re.search(r"leaks found: 1(?:\D|$)", proc.stdout + proc.stderr)
+    subprocess.run(
+        ["git", "reset", "HEAD", "--", "sub dir"],
+        cwd=tmp_path,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    shutil.rmtree(tmp_path / "sub dir")
+
+    # Typechange (T): replacing a tracked symlink with a binary archive holding a canary fails.
+    (tmp_path / "sym").unlink()
+    _stage_file(tmp_path, "sym", canary_tar)
+    proc, rc = _run_make_secret_scan(tmp_path, shim, status_file, "scan-secrets-staged")
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert rc == "1"
+    assert re.search(r"leaks found: 1(?:\D|$)", proc.stdout + proc.stderr)
+    subprocess.run(
+        ["git", "checkout", "HEAD", "--", "sym"],
+        cwd=tmp_path,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+
+    # Renamed + modified binary archive holding a canary fails.
+    subprocess.run(
+        ["git", "mv", "old.tar.gz", "renamed.tar.gz"],
+        cwd=tmp_path,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    _stage_file(tmp_path, "renamed.tar.gz", canary_tar)
+    proc, rc = _run_make_secret_scan(tmp_path, shim, status_file, "scan-secrets-staged")
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert rc == "1"
+    assert re.search(r"leaks found: 1(?:\D|$)", proc.stdout + proc.stderr)
+    subprocess.run(
+        ["git", "reset", "--hard", "HEAD"],
+        cwd=tmp_path,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+
+    # Leading-tab filename shadowed by a committed clean archive is not stripped by IFS.
+    _stage_file(tmp_path, "\told.tar.gz", canary_tar)
+    proc, rc = _run_make_secret_scan(tmp_path, shim, status_file, "scan-secrets-staged")
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert rc == "1"
+    assert re.search(r"leaks found: 1(?:\D|$)", proc.stdout + proc.stderr)
+
+
+def test_makefile_scan_secrets_on_shallow_clone(
+    tmp_path: Path, betterleaks_binary: str
+) -> None:
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _init_temp_git_repo(origin)
+    for idx in range(3):
+        _stage_file(origin, f"f{idx}.txt", f"clean {idx}\n")
+        _commit_temp_git_repo(origin, f"clean {idx}")
+
+    shallow = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "--depth", "2", f"file://{origin}", str(shallow)],
+        cwd=tmp_path,
+        env=_isolated_git_env(tmp_path),
+        check=True,
+        capture_output=True,
+    )
+    shutil.copy2(ROOT / ".betterleaks.toml", shallow / ".betterleaks.toml")
+    shim, status_file = _write_betterleaks_shim(tmp_path, betterleaks_binary)
+
+    clean, rc = _run_make_secret_scan(shallow, shim, status_file, "scan-secrets")
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    assert rc == "0"
+
+    _stage_file(shallow, "tip-canary.txt", "token = " + _synthetic_token() + "\n")
+    _commit_temp_git_repo(shallow, "tip canary")
+    leaked, rc = _run_make_secret_scan(shallow, shim, status_file, "scan-secrets")
+    assert leaked.returncode == 2, leaked.stdout + leaked.stderr
+    assert rc == "1"
+    assert re.search(r"leaks found: 1(?:\D|$)", leaked.stdout + leaked.stderr)
 
 
 def _bare_version(version: str) -> str:
@@ -374,20 +773,32 @@ def test_scanner_policy_preserves_complementary_enforcement() -> None:
     assert not (ROOT / ".gitleaks.toml").exists()
     assert not (ROOT / ".secrets.baseline").exists()
     betterleaks = tomllib.loads((ROOT / ".betterleaks.toml").read_text())
+    assert "betterleaksMinVersion" not in betterleaks
+    assert "allowlists" not in betterleaks
+    assert "filter" not in betterleaks
+    min_version = tuple(int(part) for part in betterleaks["minVersion"].split("."))
+    assert min_version >= (2, 0, 2)
     assert betterleaks["extend"]["useDefault"] is True
     assert not betterleaks["extend"].get("disabledRules")
-    assert len(betterleaks["allowlists"]) == 1
-    allowlist = betterleaks["allowlists"][0]
-    assert set(allowlist) - {"description"} == {"commits"}
-    assert "paths" not in allowlist
-    assert "regexes" not in allowlist
-    assert sorted(allowlist["commits"]) == sorted(
+    prefilter_match = re.fullmatch(
+        r'\s*"git\.sha"\s+in\s+attributes\s+&&\s+attributes\["git\.sha"\]\s+in\s+(\[.*?\])\s*',
+        betterleaks["prefilter"],
+        re.DOTALL,
+    )
+    assert prefilter_match is not None, betterleaks["prefilter"]
+    commits = tomllib.loads(f"commits = {prefilter_match.group(1)}")["commits"]
+    assert all(isinstance(c, str) and re.fullmatch(r"[0-9a-f]{40}", c) for c in commits)
+    assert sorted(commits) == sorted(
         {
             "8990d700b7310bd9fd5666b846ee2ca2eeafee88",
             "587339a494b92ad2bcb4240a88013c533144c8a5",
             "611d282f947d493ea8f908c27367a9046dabcd2b",
             "589c09e5db866f1b40806ce78c6efc2068063325",
             "482b5eaa0479370fa5729ea8eafdd071a5cde7c4",
+            "0a7921b688c74d943c8b0c4ae0f89f49fdbc8fb0",
+            "b0b93e47eb1f903a8cbb3c7adc619c34de4c326f",
+            "4e123f0c03d86dbee8a1e9aa3d563c1c37994eed",
+            "44c90d6ba327d5ee751a1b4523cbaadd39b7f250",
         }
     )
 
@@ -2922,7 +3333,13 @@ def _run_scan(
         proc = subprocess.CompletedProcess(argv, script.returncode, out, err)
     else:
         proc = subprocess.run(
-            argv, cwd=repo, env=child_env, capture_output=True, text=True, check=False
+            argv,
+            cwd=repo,
+            env=child_env,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
         )
     commands: list[str] = []
     for line in log.read_text(encoding="utf-8").splitlines() if log.exists() else []:
@@ -3330,9 +3747,15 @@ def test_an_image_scan_needs_an_image_with_one_platform(
         ("WARN\tUsing severities from other vendors for some vulnerabilities.", True),
         ("WARN\t[secret] The size of the scanned file is too large. Use x", True),
         ("WARN\tUnsupported os\tfamily=none", False),
+        ("WARN\tUnsupported os\tUsing severities from other vendors", False),
         ("WARN\tVersion matching error\terr=x", False),
+        ("ERROR\tUsing severities from other vendors", False),
         ("ERROR\t[secret] Failed to read content during streaming\terr=x", False),
         ("DEBUG\tWalk error\tfile_path=x", False),
+        (
+            "DEBUG\tWalk error\tfile_path=\tWARN\tUsing severities from other vendors",
+            False,
+        ),
     ],
 )
 def test_scan_image_refuses_a_scan_that_logs_trouble(
@@ -3346,6 +3769,64 @@ def test_scan_image_refuses_a_scan_that_logs_trouble(
     # Trouble is shown even where Trivy itself logs it only for debugging.
     assert (line in run.proc.stderr) is not (accepted and line.startswith("DEBUG"))
     assert run.reports == []
+
+
+def test_scan_image_handles_nul_bytes_in_trivy_log(tmp_path: Path) -> None:
+    log = "T\\tDEBUG\\tstarted\\nT\\tWARN\\tUnsupported os\\tblob\\0000tail\\nT\\tDEBUG\\tblob\\0000tail\\n"
+    run = _run_scan(tmp_path, env={"FAKE_TRIVY_LOG": log})
+    assert run.proc.returncode != 0
+    assert "Unsupported os" in run.proc.stderr
+
+
+def test_scan_image_prints_fatal_error_when_log_has_nul_bytes(tmp_path: Path) -> None:
+    log = "T\\tDEBUG\\tblob\\0000tail\\n2026-12-26T00:00:00Z\\tFATAL\\tFatal error\\n"
+    run = _run_scan(tmp_path, env={"FAKE_SCAN_EXIT": "1", "FAKE_TRIVY_LOG": log})
+    assert run.proc.returncode != 0
+    assert "Fatal error" in run.proc.stderr
+
+
+def test_scan_image_handles_invalid_utf8_in_trivy_log(tmp_path: Path) -> None:
+    log = "T\\tDEBUG\\tstarted\\n\\0377T\\tWARN\\tUnsupported os\\n"
+    run = _run_scan(
+        tmp_path,
+        env={"FAKE_TRIVY_LOG": log, "LC_ALL": "en_US.UTF-8"},
+    )
+    assert run.proc.returncode != 0
+    assert "Unsupported os" in run.proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("flag", "log"),
+    [
+        ("-aE", "T\tDEBUG\tstarted\n"),
+        (
+            "-avE",
+            "T\tDEBUG\tstarted\nT\tWARN\tUsing severities from other vendors for some vulnerabilities.\n",
+        ),
+    ],
+)
+def test_scan_image_fails_when_grep_errors(tmp_path: Path, flag: str, log: str) -> None:
+    real_grep = _tool_binary("grep")
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "grep").write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        f"  *{flag}*) exit 2 ;;\n"
+        f'  *) exec "{real_grep}" "$@" ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    (shim / "grep").chmod(0o755)
+    run = _run_scan(
+        tmp_path,
+        env={
+            "FAKE_TRIVY_LOG": log,
+            "PATH": f"{shim}{os.pathsep}{os.environ['PATH']}",
+        },
+    )
+    assert run.proc.returncode != 0
+    assert "grep exit 2" in run.proc.stderr
 
 
 def test_scan_image_refuses_a_log_it_cannot_read(tmp_path: Path) -> None:
@@ -3363,9 +3844,9 @@ def test_scan_image_fails_when_trivy_fails(tmp_path: Path) -> None:
     assert not [c for c in run.log if c.startswith("trivy convert")]
 
 
-def _tar(files: dict[str, bytes]) -> bytes:
+def _tar(files: dict[str, bytes], *, mode: Literal["w", "w:gz"] = "w") -> bytes:
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w") as archive:
+    with tarfile.open(fileobj=buffer, mode=mode) as archive:
         for name, data in files.items():
             entry = tarfile.TarInfo(name)
             entry.size = len(data)

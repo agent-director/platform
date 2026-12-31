@@ -11,16 +11,16 @@ from fastapi.testclient import TestClient
 
 from orchestrator.failures import SDK_LOGGERS
 from temporal_access import CA_FILE, CERT_FILE, KEY_FILE
-from unified_api.main import app, create_app, get_admin_allowlist, get_cached_yaml
+from unified_api.main import app, clear_yaml_cache, create_app, get_admin_allowlist
 from unified_api.settings import Settings
 
 
 @pytest.fixture(autouse=True)
 def _reset_global_caches() -> Iterator[None]:
     """Reset the global cache states before and after each unit test."""
-    get_cached_yaml.cache_clear()
+    clear_yaml_cache()
     yield
-    get_cached_yaml.cache_clear()
+    clear_yaml_cache()
 
 
 @pytest.fixture(autouse=True)

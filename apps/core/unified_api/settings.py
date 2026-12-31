@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Mapping
+from ipaddress import IPv6Address
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -16,6 +17,21 @@ def has_forbidden_url_chars(value: str) -> bool:
     return any(
         char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in value
     )
+
+
+def _canonical_host(host: str) -> str:
+    """Return the spelling of an IPv6 address that browsers send; keep other hosts.
+
+    Raises ``ValueError`` for a malformed IPv6 address.
+    """
+    if ":" not in host:
+        return host
+    address = IPv6Address(host)
+    if address.ipv4_mapped is None or address.scope_id is not None:
+        return str(address)
+    # Python 3.13+ writes the IPv4 part with dots; browsers write it in hexadecimal.
+    high, low = divmod(int(address.ipv4_mapped), 0x10000)
+    return f"::ffff:{high:x}:{low:x}"
 
 
 def parse_origin_triple(value: str, *, allow_path: bool) -> OriginTriple | None:
@@ -44,6 +60,7 @@ def parse_origin_triple(value: str, *, allow_path: bool) -> OriginTriple | None:
     if not hostname:
         return None
     try:
+        host = _canonical_host(hostname.lower())
         port = parsed.port
     except ValueError:
         return None
@@ -57,7 +74,7 @@ def parse_origin_triple(value: str, *, allow_path: bool) -> OriginTriple | None:
         or "#" in value
     ):
         return None
-    return (scheme, hostname.lower(), _DEFAULT_PORTS[scheme] if port is None else port)
+    return (scheme, host, _DEFAULT_PORTS[scheme] if port is None else port)
 
 
 def _canonicalize_http_url(
@@ -87,8 +104,11 @@ def _canonicalize_http_url(
     if parsed.port == 0:
         raise ValueError(f"{env_name} port must be greater than zero")
     try:
-        return str(httpx.URL(value).copy_with(path=""))
-    except httpx.InvalidURL as exc:
+        url = httpx.URL(value).copy_with(path="")
+        if ":" in parsed.hostname:
+            url = url.copy_with(host=_canonical_host(url.host.lower()))
+        return str(url)
+    except (httpx.InvalidURL, ValueError) as exc:
         raise ValueError(invalid_message) from exc
 
 

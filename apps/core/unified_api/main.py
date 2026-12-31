@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hmac
+import os
 import re
 import socket
 import sys
@@ -10,7 +11,7 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
-from typing import Annotated, cast
+from typing import Annotated, cast, override
 
 import httpx
 import yaml
@@ -160,9 +161,22 @@ def parse_config_yaml(source: str) -> JsonValue:
 
 
 @ttl_cache(maxsize=10, ttl=300.0)
-def get_cached_yaml(path: str) -> JsonValue:
+def _load_cached_yaml(
+    path: str, dev: int, ino: int, mtime_ns: int, size: int
+) -> JsonValue:
     with open(path) as file:
         return parse_config_yaml(file.read())
+
+
+def get_cached_yaml(path: str) -> JsonValue:
+    stat = os.stat(path)
+    return _load_cached_yaml(
+        path, stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
+    )
+
+
+def clear_yaml_cache() -> None:
+    _load_cached_yaml.cache_clear()
 
 
 def get_admin_allowlist(
@@ -258,6 +272,17 @@ async def chat_proxy(
         if sending.cancel():
             await asyncio.wait({sending})
 
+    if response.status_code >= 400:
+        await response.aclose()
+        retry_after = response.headers.get("retry-after")
+        # The blank detail selects the fixed text of the code; LiteLLM's own error body
+        # must not reach the caller.
+        raise HTTPException(
+            status_code=response.status_code,
+            detail="",
+            headers={"Retry-After": retry_after} if retry_after else None,
+        )
+
     async def stream_generator() -> AsyncIterator[bytes]:
         try:
             async for chunk in response.aiter_raw():
@@ -312,8 +337,14 @@ def get_config(
 ) -> JsonValue:
     try:
         return get_cached_yaml(str(settings.litellm_config_path)) or {}
-    except (FileNotFoundError, yaml.YAMLError, ValueError, TypeError):
-        return {"model_list": []}
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=500, detail="LiteLLM configuration not found"
+        ) from exc
+    except (yaml.YAMLError, ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=500, detail="Malformed LiteLLM configuration"
+        ) from exc
 
 
 class PullHead(BaseModel):
@@ -462,7 +493,12 @@ def configured_cors(application: ASGIApp, settings: Settings | None) -> ASGIApp:
         allow_origins=list(origins),
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-        allow_headers=["Content-Type", "X-Platform-CSRF"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-LiteLLM-API-Key",
+            "X-Platform-CSRF",
+        ],
     )
 
 
@@ -481,13 +517,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             application.state.http_client = client
             yield
 
-    application = FastAPI(title="Unified API BFF", lifespan=lifespan)
+    class UnifiedApi(FastAPI):
+        @override
+        def build_middleware_stack(self) -> ASGIApp:
+            # add_middleware() would leave CORS inside the catch-all error handler and
+            # any middleware added later, so browsers could not read their errors.
+            return configured_cors(super().build_middleware_stack(), settings)
+
+    application = UnifiedApi(title="Unified API BFF", lifespan=lifespan)
     if settings is not None:
         application.dependency_overrides[get_settings] = lambda: settings
     register_error_handlers(application)
     application.add_middleware(BodySizeLimitMiddleware, max_bytes=MAX_BODY_SIZE)
     application.add_middleware(CsrfOriginMiddleware, settings=settings)
-    application.add_middleware(configured_cors, settings=settings)
     application.include_router(router)
     return application
 
