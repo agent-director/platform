@@ -16,6 +16,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import zipfile
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, NamedTuple, cast
@@ -5782,7 +5783,9 @@ def test_uv_and_pnpm_caches_are_shared_by_local_worktrees_and_stay_in_the_worksp
         xdg,
     )
     assert Path(found["UV_CACHE_DIR"]) == root / base / "uv"
-    assert found["UV_LINK_MODE"] == "clone"
+    assert found["UV_LINK_MODE"] == (
+        "clone" if sys.platform == "darwin" or ci == "true" else "copy"
+    )
     assert Path(found["pnpm_config_store_dir"]) == root / base / "pnpm/store"
     assert Path(found["pnpm_config_cache_dir"]) == root / base / "pnpm/cache"
     assert Path(found["pnpm_config_state_dir"]) == root / base / "pnpm/state"
@@ -5815,3 +5818,68 @@ def test_ci_workflows_cache_uv_and_pnpm_under_workspace_cache() -> None:
         assert set(shared) == jobs, f"{workflow}: unexpected cache jobs {set(shared)}"
         for paths in shared.values():
             assert {".cache/uv", ".cache/pnpm"} <= set(paths)
+
+
+def test_shared_uv_cache_isolates_venv_edits_across_worktrees(tmp_path: Path) -> None:
+    mise_dir = tmp_path / "mise"
+    mise_dir.mkdir()
+    _, found = _mise_env_for_cache_vars(mise_dir, ("UV_LINK_MODE",), None, None)
+
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    with zipfile.ZipFile(wheelhouse / "demo-0.1.0-py3-none-any.whl", "w") as wheel:
+        wheel.writestr("demo/__init__.py", "VALUE = 1\n")
+        wheel.writestr(
+            "demo-0.1.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: demo\nVersion: 0.1.0\n",
+        )
+        wheel.writestr(
+            "demo-0.1.0.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        wheel.writestr("demo-0.1.0.dist-info/RECORD", "")
+
+    env = {
+        k: v for k, v in os.environ.items() if not k.startswith(("UV_", "VIRTUAL_ENV"))
+    } | {
+        "UV_CACHE_DIR": str(tmp_path / "cache"),
+        "UV_LINK_MODE": found["UV_LINK_MODE"],
+        "UV_NO_CONFIG": "1",
+        "UV_PYTHON_DOWNLOADS": "never",
+    }
+
+    uv = _tool_binary("uv")
+    installed: list[Path] = []
+    for name in ("v1", "v2"):
+        venv = tmp_path / name
+        subprocess.run(
+            [uv, "venv", "--quiet", "--python", sys.executable, str(venv)],
+            env=env,
+            check=True,
+        )
+        python_bin = venv / "bin" / "python"
+        subprocess.run(
+            [
+                uv,
+                "pip",
+                "install",
+                "--quiet",
+                "--python",
+                str(python_bin),
+                "--no-deps",
+                "--no-index",
+                "--find-links",
+                str(wheelhouse),
+                "demo",
+            ],
+            env=env,
+            check=True,
+        )
+        (pkg_file,) = venv.glob("lib/python*/site-packages/demo/__init__.py")
+        installed.append(pkg_file)
+
+    first, second = installed
+    assert first.stat().st_nlink == 1
+    assert second.stat().st_nlink == 1
+    first.write_text("VALUE = 999\n", encoding="utf-8")
+    assert second.read_text(encoding="utf-8") == "VALUE = 1\n"

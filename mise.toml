@@ -39,8 +39,8 @@ UV_PYTHON_DOWNLOADS = "never"
 UV_PROJECT_ENVIRONMENT = "{{ config_root }}/.venv"
 # Local worktrees share this cache, which uv locks for concurrent use. CI saves and restores .cache.
 UV_CACHE_DIR = "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache{% elif env.XDG_CACHE_HOME %}{{ env.XDG_CACHE_HOME }}/agent-director-platform{% else %}{{ env.HOME }}/.cache/agent-director-platform{% endif %}/uv"
-# Avoid hardlinks into the shared local cache; matches uv's macOS/Linux default and falls back from clone to copy.
-UV_LINK_MODE = "clone"
+# Avoid hardlinks into the shared local cache; uv's clone falls back to hardlinks on Linux without reflinks.
+UV_LINK_MODE = "{% if os() == 'macos' or env.CI | default(value='false') == 'true' %}clone{% else %}copy{% endif %}"
 PREK_HOME = "{{ config_root }}/.cache/prek"
 GOTOOLCHAIN = "local"
 # Without -modcacherw Go writes a read-only module cache, which rm and git worktree remove cannot delete.
