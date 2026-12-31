@@ -346,6 +346,13 @@ def _verify_folder_files(
                 if len(header) < len(AGE_HEADER_MAGIC):
                     need = len(AGE_HEADER_MAGIC) - len(header)
                     header.extend(chunk[:need])
+                    if (
+                        len(header) == len(AGE_HEADER_MAGIC)
+                        and bytes(header) != AGE_HEADER_MAGIC
+                    ):
+                        raise BackupVerificationError(
+                            f"{entry.name} does not start with an age v1 header"
+                        )
                 sha256.update(chunk)
                 md5.update(chunk)
         if bytes(header) != AGE_HEADER_MAGIC:
@@ -565,6 +572,25 @@ def _refused_client_step(exc: BaseException) -> ProbeStep:
     return step
 
 
+def _feature_refused_step(exc: BaseException) -> ProbeStep:
+    from botocore.exceptions import ClientError
+
+    step = _error_step(exc)
+    if isinstance(exc, ClientError) and step.http_status in {400, 501}:
+        return replace(step, status="refused")
+    return step
+
+
+def _response_http_status(resp: Any, *, default: int = 200) -> int:
+    if isinstance(resp, dict):
+        meta = resp.get("ResponseMetadata")
+        if isinstance(meta, dict):
+            code = meta.get("HTTPStatusCode")
+            if isinstance(code, int):
+                return code
+    return default
+
+
 def _denied_step(exc: BaseException) -> ProbeStep:
     step = _error_step(exc)
     return replace(step, status="denied") if _is_denied(step) else step
@@ -646,7 +672,7 @@ def _probe_checksums(
         if isinstance(raw_vid, str) and raw_vid and raw_vid != "null":
             v1_version_id = raw_vid
         etag_matches_md5 = backup.etag_matches_md5(resp.get("ETag"), v1_md5_hex)
-        valid_md5_put = ProbeStep(status="ok", http_status=200)
+        valid_md5_put = ProbeStep(status="ok", http_status=_response_http_status(resp))
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
@@ -654,14 +680,16 @@ def _probe_checksums(
 
     try:
         with ctx.client(credentials, "bad_md5_put") as client:
-            client.put_object(
+            resp = client.put_object(
                 Bucket=ctx.bucket,
                 Key=f"{prefix}bad-md5.bin",
                 Body=v1_payload,
                 ContentLength=len(v1_payload),
                 ContentMD5=wrong_md5_b64,
             )
-        bad_md5_put = ProbeStep(status="accepted", http_status=200)
+        bad_md5_put = ProbeStep(
+            status="accepted", http_status=_response_http_status(resp)
+        )
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe classifies refusal
@@ -678,11 +706,13 @@ def _probe_checksums(
                 ChecksumSHA256=v1_sha_b64,
             )
         status = "echoed" if resp.get("ChecksumSHA256") == v1_sha_b64 else "ignored"
-        checksum_sha256_put = ProbeStep(status=status, http_status=200)
+        checksum_sha256_put = ProbeStep(
+            status=status, http_status=_response_http_status(resp)
+        )
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
-        checksum_sha256_put = _error_step(exc, default_status="refused")
+        checksum_sha256_put = _feature_refused_step(exc)
 
     return (
         v1_version_id,
@@ -715,11 +745,11 @@ def _probe_if_none_match(
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
-        return _error_step(exc, default_status="refused")
+        return _feature_refused_step(exc)
 
     try:
         with ctx.client(credentials, "if_none_match_second") as client:
-            client.put_object(
+            resp = client.put_object(
                 Bucket=ctx.bucket,
                 Key=key,
                 Body=v2_payload,
@@ -727,11 +757,11 @@ def _probe_if_none_match(
                 ContentMD5=v2_md5_b64,
                 IfNoneMatch="*",
             )
-        return ProbeStep(status="overwrote", http_status=200)
+        return ProbeStep(status="overwrote", http_status=_response_http_status(resp))
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
-        step = _error_step(exc, default_status="refused")
+        step = _feature_refused_step(exc)
         if step.http_status == 412 or step.error_code == "PreconditionFailed":
             return ProbeStep(
                 status="honoured",
@@ -751,10 +781,12 @@ def _probe_write_key_restrictions(
 ) -> tuple[ProbeStep, ProbeStep, ProbeStep]:
     try:
         with ctx.client(credentials, "write_key_list") as client:
-            client.list_objects_v2(
+            resp = client.list_objects_v2(
                 Bucket=ctx.bucket, Prefix=prefix, MaxKeys=_PROBE_MAX_KEYS
             )
-        write_key_list = ProbeStep(status="allowed", http_status=200)
+        write_key_list = ProbeStep(
+            status="allowed", http_status=_response_http_status(resp)
+        )
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe classifies denial
@@ -764,7 +796,9 @@ def _probe_write_key_restrictions(
         with ctx.client(credentials, "write_key_get") as client:
             resp = client.get_object(Bucket=ctx.bucket, Key=v1_key)
             _read_bounded_body(resp.get("Body"), max_body_bytes)
-        write_key_get = ProbeStep(status="allowed", http_status=200)
+        write_key_get = ProbeStep(
+            status="allowed", http_status=_response_http_status(resp)
+        )
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe classifies denial
@@ -773,10 +807,12 @@ def _probe_write_key_restrictions(
     if v1_version_id is not None:
         try:
             with ctx.client(credentials, "write_key_delete_version") as client:
-                client.delete_object(
+                resp = client.delete_object(
                     Bucket=ctx.bucket, Key=v1_key, VersionId=v1_version_id
                 )
-            write_key_delete_version = ProbeStep(status="allowed", http_status=200)
+            write_key_delete_version = ProbeStep(
+                status="allowed", http_status=_response_http_status(resp, default=204)
+            )
         except BackupTimeoutError:
             raise
         except Exception as exc:  # noqa: BLE001 -- probe classifies denial
@@ -796,14 +832,14 @@ def _probe_overwrite_and_delete(
     _, _, v2_md5_b64 = _digest_bytes(v2_payload)
     try:
         with ctx.client(credentials, "overwrite_put") as client:
-            client.put_object(
+            resp = client.put_object(
                 Bucket=ctx.bucket,
                 Key=v1_key,
                 Body=v2_payload,
                 ContentLength=len(v2_payload),
                 ContentMD5=v2_md5_b64,
             )
-        overwrite_put = ProbeStep(status="ok", http_status=200)
+        overwrite_put = ProbeStep(status="ok", http_status=_response_http_status(resp))
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
@@ -811,8 +847,10 @@ def _probe_overwrite_and_delete(
 
     try:
         with ctx.client(credentials, "delete_by_name") as client:
-            client.delete_object(Bucket=ctx.bucket, Key=v1_key)
-        delete_by_name = ProbeStep(status="hidden", http_status=200)
+            resp = client.delete_object(Bucket=ctx.bucket, Key=v1_key)
+        delete_by_name = ProbeStep(
+            status="hidden", http_status=_response_http_status(resp, default=204)
+        )
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe classifies refusal
@@ -835,11 +873,14 @@ def _probe_read_key_v1(
                 Bucket=ctx.bucket, Prefix=prefix, MaxKeys=_PROBE_MAX_KEYS
             )
         versions = listed.get("Versions", [])
-        saw_v1 = any(
+        saw_v1 = v1_version_id is not None and any(
             item.get("Key") == v1_key and item.get("VersionId") == v1_version_id
             for item in versions
         )
-        list_step = ProbeStep(status="ok" if saw_v1 else "missing_v1", http_status=200)
+        list_step = ProbeStep(
+            status="ok" if saw_v1 else "missing_v1",
+            http_status=_response_http_status(listed),
+        )
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
@@ -856,7 +897,10 @@ def _probe_read_key_v1(
             )
             data = _read_bounded_body(got.get("Body"), len(v1_payload) + 1)
         exact = data == v1_payload
-        get_step = ProbeStep(status="ok" if exact else "mismatch", http_status=200)
+        get_step = ProbeStep(
+            status="ok" if exact else "mismatch",
+            http_status=_response_http_status(got),
+        )
         return list_step, get_step, saw_v1 and exact
     except BackupTimeoutError:
         raise
@@ -955,6 +999,8 @@ def probe_target(
         valid_md5_put.status == "ok"
         and versioning_enabled
         and bad_md5_put.status == "refused"
+        and checksum_sha256_put.status != "error"
+        and if_none_match.status != "error"
         and _is_denied(write_key_list)
         and _is_denied(write_key_get)
         and _is_denied(write_key_delete_version)

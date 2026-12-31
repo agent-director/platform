@@ -567,7 +567,11 @@ class S3ObjectWriter:
         except BaseException:
             handle.close()
             raise
-        worker.join(timeout_s)
+        try:
+            worker.join(timeout_s)
+        except BaseException:
+            abandoned.set()
+            raise
         if worker.is_alive():
             abandoned.set()
             raise BackupTimeoutError(
@@ -635,7 +639,7 @@ class S3ObjectWriter:
             meta = exc.response.get("ResponseMetadata")
             status = meta.get("HTTPStatusCode") if isinstance(meta, Mapping) else None
             if self._if_none_match and (code == "PreconditionFailed" or status == 412):
-                _logger.info("upload of %s skipped: object already exists (412)", key)
+                _logger.info("upload of %s returned 412 PreconditionFailed", key)
                 return PutOutcome.ALREADY_EXISTS
             raise BackupUploadError(f"upload of {key} was refused: {code}") from None
         except (BotoCoreError, OSError) as exc:

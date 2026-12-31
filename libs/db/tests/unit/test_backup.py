@@ -730,6 +730,36 @@ def test_s3_object_writer_closes_internally_built_clients(
     assert closed == 2
 
 
+@pytest.mark.parametrize("bad_connect", [0.0, -1.0, float("nan"), float("inf")])
+def test_connect_timeout_s_rejects_non_positive_or_non_finite(
+    environ: dict[str, str], bad_connect: float
+) -> None:
+    cfg = backup_config(environ)
+    with pytest.raises(BackupConfigError, match="connect_timeout_s"):
+        backup.build_s3_client(cfg, connect_timeout_s=bad_connect)
+    with pytest.raises(BackupConfigError, match="connect_timeout_s"):
+        backup.S3ObjectWriter(cfg, connect_timeout_s=bad_connect)
+
+
+def test_connect_timeout_s_forwarded_and_clamped_by_timeout_s(
+    environ: dict[str, str],
+) -> None:
+    cfg = backup_config(environ)
+    writer = backup.S3ObjectWriter(cfg, connect_timeout_s=2.5)
+    client = writer._build_client(timeout_s=10.0)
+    try:
+        assert client._client_config.connect_timeout == 2.5
+        assert client._client_config.read_timeout == 10.0
+    finally:
+        client.close()
+    clamped = writer._build_client(timeout_s=1.0)
+    try:
+        assert clamped._client_config.connect_timeout == 1.0
+        assert clamped._client_config.read_timeout == 1.0
+    finally:
+        clamped.close()
+
+
 # --- client/server preflight -------------------------------------------------
 
 

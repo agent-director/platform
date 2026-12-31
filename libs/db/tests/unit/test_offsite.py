@@ -763,12 +763,14 @@ def test_upload_timeout_bounds_local_folder_hashing(
     def advancing_monotonic() -> float:
         nonlocal clock_calls
         clock_calls += 1
-        return 100.0 if clock_calls == 1 else 120.0
+        # Calls 1-4: Budget.__init__, reading manifest, folder verification,
+        # and file-entry start; call 5 expires inside the chunk-hashing loop.
+        return 100.0 if clock_calls <= 4 else 120.0
 
     monkeypatch.setattr(backup, "_monotonic", advancing_monotonic)
     with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
         profile = replace(offsite.B2_DEFAULT_PROFILE, timeout_s=5.0)
-        with pytest.raises(BackupTimeoutError):
+        with pytest.raises(BackupTimeoutError, match="verifying "):
             _run_upload(sealed, _config(server, profile=profile))
         assert server.requests == []
 
@@ -1164,3 +1166,39 @@ def test_probe_target_read_key_mismatch_and_bounded_close(
     assert report.read_key_saw_v1 is False
     assert report.passed is False
     assert closed_clients == 12
+
+
+@pytest.mark.parametrize("failing_suffix", ["sha256.bin", "if-none-match.bin"])
+def test_probe_target_500_on_feature_probe_marks_error_and_fails_passed(
+    tmp_path: Path, failing_suffix: str
+) -> None:
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        server.fail_key_suffix(failing_suffix, status=500, code="InternalError")
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(),
+            ca_bundle=server.ca_bundle,
+        )
+    assert report.passed is False
+    if failing_suffix == "sha256.bin":
+        assert report.checksum_sha256_put.status == "error"
+    else:
+        assert report.if_none_match.status == "error"
+
+
+def test_probe_target_unversioned_read_key_list_reports_missing_v1(
+    tmp_path: Path,
+) -> None:
+    behavior = FakeS3Behavior(versioned=False)
+    with FakeS3Server(tmp_path, behavior) as server:
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
+            ca_bundle=server.ca_bundle,
+        )
+    assert report.read_key_list_versions is not None
+    assert report.read_key_list_versions.status == "missing_v1"
+    assert report.passed is False
