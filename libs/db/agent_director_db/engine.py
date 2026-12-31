@@ -14,6 +14,17 @@ from sqlalchemy.engine import URL
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+__all__ = [
+    "AsyncEngine",
+    "at_head",
+    "create_async",
+    "create_sync",
+    "database_url",
+    "effective_sslmode",
+    "require_head",
+    "schema_versions",
+]
+
 _DRIVER = "postgresql+psycopg"
 
 
@@ -91,9 +102,12 @@ def database_url(environ: Mapping[str, str]) -> URL:
     )
 
 
-def create_async(environ: Mapping[str, str]) -> AsyncEngine:
+def create_async(environ: Mapping[str, str], *, pool_size: int = 5) -> AsyncEngine:
     return create_async_engine(
-        database_url(environ), pool_pre_ping=True, hide_parameters=True
+        database_url(environ),
+        pool_size=pool_size,
+        pool_pre_ping=True,
+        hide_parameters=True,
     )
 
 
@@ -120,3 +134,34 @@ def require_head(engine: Engine, expected_rev: str) -> bool:
             return False
         raise
     return [row[0] for row in rows] == [expected_rev]
+
+
+async def schema_versions(engine: AsyncEngine) -> list[str]:
+    """Return every ``version_num`` stored in ``alembic_version``.
+
+    A missing ``alembic_version`` table means the schema is not migrated, so it
+    returns an empty list; any other error, including a privilege failure or a
+    connection error, propagates to the caller.
+    """
+    try:
+        async with engine.connect() as connection:
+            rows = (
+                await connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                )
+            ).all()
+    except ProgrammingError as exc:
+        if isinstance(exc.orig, psycopg.errors.UndefinedTable):
+            return []
+        raise
+    return [row[0] for row in rows]
+
+
+async def at_head(engine: AsyncEngine, expected_rev: str) -> bool:
+    """Return whether ``alembic_version`` holds exactly ``expected_rev``.
+
+    Async counterpart to ``require_head``. A missing ``alembic_version`` table
+    means the schema is not migrated, so it reports False; any other error,
+    including a privilege failure or a connection error, propagates to the caller.
+    """
+    return await schema_versions(engine) == [expected_rev]
