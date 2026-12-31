@@ -230,17 +230,6 @@ class FakeS3Server:
                 if versions and not versions[-1].is_delete_marker
             ]
 
-    def versions(self, bucket: str, key: str) -> list[StoredObject]:
-        with self._lock:
-            return list(self._store.get(bucket, {}).get(key, ()))
-
-    def get_object_bytes(self, bucket: str, key: str) -> bytes | None:
-        with self._lock:
-            versions = self._store.get(bucket, {}).get(key, ())
-            if not versions or versions[-1].is_delete_marker:
-                return None
-            return versions[-1].body
-
     def add_failure(
         self,
         predicate: Callable[[FakeS3Request], bool],
@@ -277,25 +266,6 @@ class FakeS3Server:
             message=message,
             count=count,
         )
-
-    def fail_put_number(
-        self,
-        number: int,
-        *,
-        status: int = 500,
-        code: str = "InternalError",
-        message: str = "injected failure",
-    ) -> None:
-        """Fail the Nth (1-based) PUT request once."""
-        state = {"seen": 0}
-
-        def predicate(req: FakeS3Request) -> bool:
-            if req.method != "PUT":
-                return False
-            state["seen"] += 1
-            return state["seen"] == number
-
-        self.add_failure(predicate, status=status, code=code, message=message, count=1)
 
     def __enter__(self) -> Self:
         self._thread.start()
@@ -725,7 +695,7 @@ class FakeS3Server:
                     self.send_header(name, value)
                 self.send_header("Content-Length", str(len(resp_body)))
                 self.end_headers()
-                if resp_body:
+                if resp_body and self.command != "HEAD":
                     self.wfile.write(resp_body)
 
             def do_PUT(self) -> None:

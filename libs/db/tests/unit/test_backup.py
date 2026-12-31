@@ -675,6 +675,61 @@ def test_upload_with_retries_returns_attempt_number_and_retries_errors(
     assert calls == 2
 
 
+def test_expected_stat_mismatch_fails_immediately_without_retries(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    sleeps: list[float] = []
+    monkeypatch.setattr(backup, "_sleep", sleeps.append)
+    built = 0
+
+    def fail_if_called(*_args: object, **_kwargs: object) -> object:
+        nonlocal built
+        built += 1
+        raise AssertionError("S3 client must not be constructed on local stat mismatch")
+
+    monkeypatch.setattr(backup, "build_s3_client", fail_if_called)
+    writer = backup.S3ObjectWriter(backup_config(environ))
+    with pytest.raises(BackupUploadError, match="file changed after verification"):
+        backup.upload_with_retries(
+            writer,
+            path,
+            "k.dump.age",
+            sha_hex,
+            md5_b64,
+            backup.Budget(30.0),
+            attempts=3,
+            backoff_s=1.0,
+            expected_stat=(0, 0, 999_999),
+        )
+    assert built == 0
+    assert sleeps == []
+
+
+def test_s3_object_writer_closes_internally_built_clients(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha_hex, md5_b64, sha_b64 = _plain_and_digests(tmp_path)
+    closed = 0
+
+    class FakeClient:
+        def put_object(self, **_kwargs: object) -> dict[str, str]:
+            return {"ChecksumSHA256": sha_b64}
+
+        def close(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    def fake_build(*_args: object, **_kwargs: object) -> FakeClient:
+        return FakeClient()
+
+    monkeypatch.setattr(backup, "build_s3_client", fake_build)
+    writer = backup.S3ObjectWriter(backup_config(environ))
+    writer.put(path, "k1.dump.age", sha_hex, md5_b64)
+    writer.put_within(path, "k2.dump.age", sha_hex, md5_b64, timeout_s=5.0, stall_s=5.0)
+    assert closed == 2
+
+
 # --- client/server preflight -------------------------------------------------
 
 

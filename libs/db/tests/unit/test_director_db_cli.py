@@ -124,6 +124,8 @@ def test_heads_and_help_open_no_database_connection() -> None:
         ["backup", "dump", "--help"],
         ["backup", "seal", "--help"],
         ["backup", "check", "--help"],
+        ["backup", "upload", "--help"],
+        ["backup", "probe-target", "--help"],
         ["vikunja", "--help"],
         ["vikunja", "prepare", "--help"],
         ["vikunja", "provision", "--help"],
@@ -353,6 +355,8 @@ def test_heads_and_help_never_create_an_engine(
         ["backup", "dump", "--help"],
         ["backup", "seal", "--help"],
         ["backup", "check", "--help"],
+        ["backup", "upload", "--help"],
+        ["backup", "probe-target", "--help"],
         ["vikunja", "--help"],
         ["vikunja", "prepare", "--help"],
         ["vikunja", "provision", "--help"],
@@ -719,7 +723,9 @@ def test_backup_upload_and_probe_invalid_arguments_exit_2(args: list[str]) -> No
 
 
 def test_backup_upload_daily_requires_monthly_bucket_and_credentials(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     creds = tmp_path / "creds"
     creds.mkdir(mode=0o700)
@@ -730,19 +736,153 @@ def test_backup_upload_daily_requires_monthly_bucket_and_credentials(
     monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
     monkeypatch.setenv("DB_BACKUP_BUCKET", "daily-bucket")
     monkeypatch.delenv("DB_BACKUP_MONTHLY_BUCKET", raising=False)
-    code = cli.main(
-        [
-            "backup",
-            "upload",
-            "--from",
-            str(src),
-            "--tier",
-            "daily",
-            "--credentials",
-            str(creds),
-        ]
+    base = [
+        "backup",
+        "upload",
+        "--from",
+        str(src),
+        "--tier",
+        "daily",
+        "--credentials",
+        str(creds),
+    ]
+    assert cli.main(base) == 1
+    assert "monthly bucket" in capsys.readouterr().err
+
+    assert cli.main([*base, "--monthly-bucket", "monthly-bucket"]) == 1
+    assert "monthly credentials" in capsys.readouterr().err
+
+
+def test_backup_upload_cli_and_env_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_director_db import offsite
+    from agent_director_db.backup_types import UploadProof
+
+    creds = tmp_path / "creds"
+    creds.mkdir(mode=0o700)
+    (creds / "accessKey").write_text("ak\n", encoding="utf-8")
+    (creds / "secretKey").write_text("sk\n", encoding="utf-8")
+    mcreds = tmp_path / "mcreds"
+    mcreds.mkdir(mode=0o700)
+    (mcreds / "accessKey").write_text("mak\n", encoding="utf-8")
+    (mcreds / "secretKey").write_text("msk\n", encoding="utf-8")
+    ca_file = tmp_path / "ca.pem"
+    ca_file.write_text("dummy\n", encoding="utf-8")
+    src = tmp_path / "src"
+    src.mkdir(mode=0o700)
+
+    captured: list[offsite.OffsiteConfig] = []
+
+    def capture(_folder: object, config: offsite.OffsiteConfig) -> offsite.UploadReport:
+        captured.append(config)
+        return offsite.UploadReport(
+            tier=config.tier.value,
+            prefix="home/1/20261230T000000Z-abcdef12/",
+            uploads=(),
+        )
+
+    monkeypatch.setattr(offsite, "upload_set", capture)
+    monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
+    monkeypatch.setenv("DB_BACKUP_BUCKET", "daily-bucket")
+    monkeypatch.setenv("DB_BACKUP_MONTHLY_BUCKET", "monthly-bucket")
+    monkeypatch.setenv("AWS_CA_BUNDLE", str(ca_file))
+    monkeypatch.setenv("DB_BACKUP_OFFSITE_PROOF", "sha256-echo")
+    monkeypatch.setenv("DB_BACKUP_OFFSITE_IF_NONE_MATCH", "yes")
+    monkeypatch.setenv("DB_BACKUP_OFFSITE_STORAGE_CLASS", "STANDARD_IA")
+
+    # Env vars apply when CLI flags are omitted.
+    assert (
+        cli.main(
+            [
+                "backup",
+                "upload",
+                "--from",
+                str(src),
+                "--tier",
+                "daily",
+                "--credentials",
+                str(creds),
+                "--monthly-credentials",
+                str(mcreds),
+            ]
+        )
+        == 0
     )
-    assert code == 1
+    cfg = captured[-1]
+    assert cfg.bucket == "daily-bucket"
+    assert cfg.monthly_bucket == "monthly-bucket"
+    assert cfg.ca_bundle == ca_file
+    assert cfg.profile.proof is UploadProof.SHA256_ECHO
+    assert cfg.profile.if_none_match is True
+    assert cfg.profile.storage_class == "STANDARD_IA"
+
+    # CLI flags override env vars, and recent ignores DB_BACKUP_MONTHLY_BUCKET.
+    assert (
+        cli.main(
+            [
+                "backup",
+                "upload",
+                "--from",
+                str(src),
+                "--tier",
+                "recent",
+                "--credentials",
+                str(creds),
+                "--proof",
+                "content-md5-only",
+                "--no-if-none-match",
+                "--storage-class",
+                "GLACIER",
+            ]
+        )
+        == 0
+    )
+    cfg2 = captured[-1]
+    assert cfg2.monthly_bucket is None
+    assert cfg2.profile.proof is UploadProof.CONTENT_MD5_ONLY
+    assert cfg2.profile.if_none_match is False
+    assert cfg2.profile.storage_class == "GLACIER"
+
+    # Invalid env values exit 1 with clear error messages.
+    monkeypatch.setenv("DB_BACKUP_OFFSITE_PROOF", "bogus")
+    assert (
+        cli.main(
+            [
+                "backup",
+                "upload",
+                "--from",
+                str(src),
+                "--tier",
+                "recent",
+                "--credentials",
+                str(creds),
+            ]
+        )
+        == 1
+    )
+    assert "DB_BACKUP_OFFSITE_PROOF" in capsys.readouterr().err
+
+    monkeypatch.delenv("DB_BACKUP_OFFSITE_PROOF")
+    monkeypatch.setenv("DB_BACKUP_OFFSITE_IF_NONE_MATCH", "maybe")
+    assert (
+        cli.main(
+            [
+                "backup",
+                "upload",
+                "--from",
+                str(src),
+                "--tier",
+                "recent",
+                "--credentials",
+                str(creds),
+            ]
+        )
+        == 1
+    )
+    assert "DB_BACKUP_OFFSITE_IF_NONE_MATCH" in capsys.readouterr().err
 
 
 def test_backup_upload_happy_path_and_error_mappings(

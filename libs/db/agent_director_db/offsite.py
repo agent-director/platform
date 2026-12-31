@@ -1,21 +1,21 @@
 """Off-site upload of sealed backup sets and S3 target probing.
 
 All Backblaze B2 S3 assumptions live in ``OffsiteProfile`` / ``B2_DEFAULT_PROFILE``.
-Unmeasured defaults are marked ``not measured yet`` until Task 0 Steps 1-2 run via
+Unmeasured defaults are marked ``not measured yet`` until measured via
 ``director-db backup probe-target``.
 
 Imported lazily by the CLI because it needs the ``ops`` extra.
 """
 
 import base64
-import errno
+import contextlib
 import hashlib
 import logging
 import math
 import os
 import secrets
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -64,7 +64,7 @@ class OffsiteProfile:
     - B2 and S3 multipart uploads are limited to 10,000 parts (kept as a
       documentation note rather than a runtime knob until multipart upload exists).
     - Fields marked ``not measured yet`` use conservative defaults pending
-      Task 0 Steps 1-2 via ``director-db backup probe-target``.
+      measurement via ``director-db backup probe-target``.
     """
 
     # not measured yet: conservative default matching B2 MD5 ETag behavior
@@ -277,25 +277,6 @@ def load_credentials(directory: Path) -> S3Credentials:
     )
 
 
-def _open_own_directory(path: Path) -> int:
-    """Open an owned directory without following symlinks (works on read-only mounts)."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as exc:
-        if exc.errno in (errno.ENOTDIR, errno.ELOOP):
-            raise BackupSetError(f"{path} is not a directory") from None
-        raise BackupSetError(f"cannot use {path}: {exc.strerror}") from None
-    try:
-        if os.fstat(fd).st_uid != os.geteuid():
-            raise BackupSetError(
-                f"{path} belongs to another user; use a folder of your own"
-            )
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
 def _open_regular_in_dir(dir_fd: int, name: str, folder_path: Path) -> int:
     """Open ``name`` inside ``dir_fd`` without following symlinks or blocking on FIFOs."""
     try:
@@ -450,7 +431,7 @@ def upload_set(
     """
     profile = config.profile
     budget = backup.Budget(profile.timeout_s)
-    folder.hold(opener=_open_own_directory)
+    folder.hold(opener=backup_set.open_own_directory)
     budget.remaining("reading upload manifest")
     manifest = _read_manifest(folder)
     verified_files = _verify_folder_files(
@@ -531,7 +512,7 @@ def upload_set(
                 role=target.role,
                 bucket=target.bucket,
                 prefix=target.prefix,
-                keys=() if skipped_existing else tuple(uploaded_keys),
+                keys=tuple(uploaded_keys),
                 skipped_existing=skipped_existing,
             )
         )
@@ -589,16 +570,6 @@ def _denied_step(exc: BaseException) -> ProbeStep:
     return replace(step, status="denied") if _is_denied(step) else step
 
 
-def _etag_matches(etag: Any, md5_hex: str) -> bool:
-    if not isinstance(etag, str):
-        return False
-    unquoted = (
-        etag[1:-1] if len(etag) >= 2 and etag[0] == '"' and etag[-1] == '"' else etag
-    )
-    normalized = unquoted.lower()
-    return bool(normalized) and "-" not in normalized and normalized == md5_hex
-
-
 def _digest_bytes(payload: bytes) -> tuple[str, str, str]:
     sha256_b64 = base64.b64encode(hashlib.sha256(payload).digest()).decode("ascii")
     # MD5 is the S3 Content-MD5 wire format, not a security control.
@@ -608,31 +579,289 @@ def _digest_bytes(payload: bytes) -> tuple[str, str, str]:
     return sha256_b64, md5_hex, md5_b64
 
 
-def _build_probe_client(
-    endpoint: str,
-    bucket: str,
+def _read_bounded_body(body: Any, max_bytes: int) -> bytes:
+    if body is None:
+        return b""
+    with contextlib.closing(body):
+        return bytes(body.read(max_bytes))
+
+
+@dataclass(frozen=True)
+class _ProbeContext:
+    endpoint: str
+    bucket: str
+    region: str
+    ca_bundle: Path | None
+    budget: backup.Budget
+    connect_timeout_s: float
+    client_factory: Callable[[backup.S3ConnectionConfig, float], Any] | None
+
+    @contextlib.contextmanager
+    def client(self, credentials: S3Credentials, step: str) -> Generator[Any]:
+        remaining = self.budget.remaining(step)
+        conn = backup.S3ConnectionConfig(
+            endpoint=self.endpoint,
+            bucket=self.bucket,
+            access_key_id=credentials.access_key_id,
+            secret_access_key=credentials.secret_access_key,
+            region=self.region,
+            ca_bundle=self.ca_bundle,
+        )
+        if self.client_factory is not None:
+            yield self.client_factory(conn, remaining)
+            return
+        client = backup.build_s3_client(
+            conn, timeout_s=remaining, connect_timeout_s=self.connect_timeout_s
+        )
+        try:
+            yield client
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
+
+
+def _probe_checksums(
+    ctx: _ProbeContext,
     credentials: S3Credentials,
-    region: str,
-    ca_bundle: Path | None,
-    budget: backup.Budget,
-    connect_timeout_s: float,
-    step: str,
-    client_factory: Callable[[backup.S3ConnectionConfig, float], Any] | None,
-) -> Any:
-    remaining = budget.remaining(step)
-    conn = backup.S3ConnectionConfig(
-        endpoint=endpoint,
-        bucket=bucket,
-        access_key_id=credentials.access_key_id,
-        secret_access_key=credentials.secret_access_key,
-        region=region,
-        ca_bundle=ca_bundle,
+    prefix: str,
+    v1_payload: bytes,
+) -> tuple[str | None, bool, ProbeStep, ProbeStep, ProbeStep]:
+    v1_sha_b64, v1_md5_hex, v1_md5_b64 = _digest_bytes(v1_payload)
+    wrong_md5_b64 = base64.b64encode(b"\x00" * 16).decode("ascii")
+    v1_key = f"{prefix}step1.bin"
+
+    v1_version_id: str | None = None
+    etag_matches_md5 = False
+    try:
+        with ctx.client(credentials, "valid_md5_put") as client:
+            resp = client.put_object(
+                Bucket=ctx.bucket,
+                Key=v1_key,
+                Body=v1_payload,
+                ContentLength=len(v1_payload),
+                ContentMD5=v1_md5_b64,
+            )
+        raw_vid = resp.get("VersionId")
+        if isinstance(raw_vid, str) and raw_vid and raw_vid != "null":
+            v1_version_id = raw_vid
+        etag_matches_md5 = backup.etag_matches_md5(resp.get("ETag"), v1_md5_hex)
+        valid_md5_put = ProbeStep(status="ok", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
+        valid_md5_put = _error_step(exc)
+
+    try:
+        with ctx.client(credentials, "bad_md5_put") as client:
+            client.put_object(
+                Bucket=ctx.bucket,
+                Key=f"{prefix}bad-md5.bin",
+                Body=v1_payload,
+                ContentLength=len(v1_payload),
+                ContentMD5=wrong_md5_b64,
+            )
+        bad_md5_put = ProbeStep(status="accepted", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies refusal
+        bad_md5_put = _refused_client_step(exc)
+
+    try:
+        with ctx.client(credentials, "checksum_sha256_put") as client:
+            resp = client.put_object(
+                Bucket=ctx.bucket,
+                Key=f"{prefix}sha256.bin",
+                Body=v1_payload,
+                ContentLength=len(v1_payload),
+                ContentMD5=v1_md5_b64,
+                ChecksumSHA256=v1_sha_b64,
+            )
+        status = "echoed" if resp.get("ChecksumSHA256") == v1_sha_b64 else "ignored"
+        checksum_sha256_put = ProbeStep(status=status, http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
+        checksum_sha256_put = _error_step(exc, default_status="refused")
+
+    return (
+        v1_version_id,
+        etag_matches_md5,
+        valid_md5_put,
+        bad_md5_put,
+        checksum_sha256_put,
     )
-    if client_factory is not None:
-        return client_factory(conn, remaining)
-    return backup.build_s3_client(
-        conn, timeout_s=remaining, connect_timeout_s=connect_timeout_s
-    )
+
+
+def _probe_if_none_match(
+    ctx: _ProbeContext,
+    credentials: S3Credentials,
+    key: str,
+    v1_payload: bytes,
+    v2_payload: bytes,
+) -> ProbeStep:
+    _, _, v1_md5_b64 = _digest_bytes(v1_payload)
+    _, _, v2_md5_b64 = _digest_bytes(v2_payload)
+    try:
+        with ctx.client(credentials, "if_none_match_first") as client:
+            client.put_object(
+                Bucket=ctx.bucket,
+                Key=key,
+                Body=v1_payload,
+                ContentLength=len(v1_payload),
+                ContentMD5=v1_md5_b64,
+                IfNoneMatch="*",
+            )
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
+        return _error_step(exc, default_status="refused")
+
+    try:
+        with ctx.client(credentials, "if_none_match_second") as client:
+            client.put_object(
+                Bucket=ctx.bucket,
+                Key=key,
+                Body=v2_payload,
+                ContentLength=len(v2_payload),
+                ContentMD5=v2_md5_b64,
+                IfNoneMatch="*",
+            )
+        return ProbeStep(status="overwrote", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
+        step = _error_step(exc, default_status="refused")
+        if step.http_status == 412 or step.error_code == "PreconditionFailed":
+            return ProbeStep(
+                status="honoured",
+                http_status=step.http_status,
+                error_code=step.error_code,
+            )
+        return step
+
+
+def _probe_write_key_restrictions(
+    ctx: _ProbeContext,
+    credentials: S3Credentials,
+    prefix: str,
+    v1_key: str,
+    v1_version_id: str | None,
+    max_body_bytes: int,
+) -> tuple[ProbeStep, ProbeStep, ProbeStep]:
+    try:
+        with ctx.client(credentials, "write_key_list") as client:
+            client.list_objects_v2(
+                Bucket=ctx.bucket, Prefix=prefix, MaxKeys=_PROBE_MAX_KEYS
+            )
+        write_key_list = ProbeStep(status="allowed", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies denial
+        write_key_list = _denied_step(exc)
+
+    try:
+        with ctx.client(credentials, "write_key_get") as client:
+            resp = client.get_object(Bucket=ctx.bucket, Key=v1_key)
+            _read_bounded_body(resp.get("Body"), max_body_bytes)
+        write_key_get = ProbeStep(status="allowed", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies denial
+        write_key_get = _denied_step(exc)
+
+    if v1_version_id is not None:
+        try:
+            with ctx.client(credentials, "write_key_delete_version") as client:
+                client.delete_object(
+                    Bucket=ctx.bucket, Key=v1_key, VersionId=v1_version_id
+                )
+            write_key_delete_version = ProbeStep(status="allowed", http_status=200)
+        except BackupTimeoutError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- probe classifies denial
+            write_key_delete_version = _denied_step(exc)
+    else:
+        write_key_delete_version = ProbeStep(status="skipped_no_version_id")
+
+    return write_key_list, write_key_get, write_key_delete_version
+
+
+def _probe_overwrite_and_delete(
+    ctx: _ProbeContext,
+    credentials: S3Credentials,
+    v1_key: str,
+    v2_payload: bytes,
+) -> tuple[ProbeStep, ProbeStep]:
+    _, _, v2_md5_b64 = _digest_bytes(v2_payload)
+    try:
+        with ctx.client(credentials, "overwrite_put") as client:
+            client.put_object(
+                Bucket=ctx.bucket,
+                Key=v1_key,
+                Body=v2_payload,
+                ContentLength=len(v2_payload),
+                ContentMD5=v2_md5_b64,
+            )
+        overwrite_put = ProbeStep(status="ok", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
+        overwrite_put = _error_step(exc)
+
+    try:
+        with ctx.client(credentials, "delete_by_name") as client:
+            client.delete_object(Bucket=ctx.bucket, Key=v1_key)
+        delete_by_name = ProbeStep(status="hidden", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies refusal
+        delete_by_name = _denied_step(exc)
+
+    return overwrite_put, delete_by_name
+
+
+def _probe_read_key_v1(
+    ctx: _ProbeContext,
+    read_credentials: S3Credentials,
+    prefix: str,
+    v1_key: str,
+    v1_version_id: str | None,
+    v1_payload: bytes,
+) -> tuple[ProbeStep, ProbeStep, bool]:
+    try:
+        with ctx.client(read_credentials, "read_key_list_versions") as client:
+            listed = client.list_object_versions(
+                Bucket=ctx.bucket, Prefix=prefix, MaxKeys=_PROBE_MAX_KEYS
+            )
+        versions = listed.get("Versions", [])
+        saw_v1 = any(
+            item.get("Key") == v1_key and item.get("VersionId") == v1_version_id
+            for item in versions
+        )
+        list_step = ProbeStep(status="ok" if saw_v1 else "missing_v1", http_status=200)
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
+        saw_v1 = False
+        list_step = _error_step(exc)
+
+    if v1_version_id is None:
+        return list_step, ProbeStep(status="skipped_no_version_id"), False
+
+    try:
+        with ctx.client(read_credentials, "read_key_get_v1") as client:
+            got = client.get_object(
+                Bucket=ctx.bucket, Key=v1_key, VersionId=v1_version_id
+            )
+            data = _read_bounded_body(got.get("Body"), len(v1_payload) + 1)
+        exact = data == v1_payload
+        get_step = ProbeStep(status="ok" if exact else "mismatch", http_status=200)
+        return list_step, get_step, saw_v1 and exact
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
+        return list_step, _error_step(exc), False
 
 
 def probe_target(
@@ -648,7 +877,7 @@ def probe_target(
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     client_factory: Callable[[backup.S3ConnectionConfig, float], Any] | None = None,
 ) -> ProbeReport:
-    """Measure an S3 target for Task 0 Steps 1-2 under a unique throwaway prefix.
+    """Measure an S3 target's checksum, conditional-put, and lock behaviour.
 
     Run ONLY against a throwaway bucket (e.g. 1-day Object Lock). All list calls
     are scoped to ``Prefix=probe-<UTC>-<8 hex>/`` with ``MaxKeys=10``, and the
@@ -666,249 +895,53 @@ def probe_target(
 
     stamp = clock().astimezone(UTC).strftime(backup.STAMP_FORMAT)
     prefix = f"probe-{stamp}-{secrets.token_hex(4)}/"
-    budget = backup.Budget(timeout_s)
+    ctx = _ProbeContext(
+        endpoint=endpoint,
+        bucket=bucket,
+        region=region,
+        ca_bundle=ca_bundle,
+        budget=backup.Budget(timeout_s),
+        connect_timeout_s=connect_timeout_s,
+        client_factory=client_factory,
+    )
 
     v1_payload = b"agent-director-probe-v1\n"
     v2_payload = b"agent-director-probe-v2\n"
-    v1_sha_b64, v1_md5_hex, v1_md5_b64 = _digest_bytes(v1_payload)
-    _, _, v2_md5_b64 = _digest_bytes(v2_payload)
-    wrong_md5_b64 = base64.b64encode(b"\x00" * 16).decode("ascii")
-
     v1_key = f"{prefix}step1.bin"
-    bad_md5_key = f"{prefix}bad-md5.bin"
-    sha_key = f"{prefix}sha256.bin"
-    inm_key = f"{prefix}if-none-match.bin"
 
-    def write_client(step: str) -> Any:
-        return _build_probe_client(
-            endpoint,
-            bucket,
-            credentials,
-            region,
-            ca_bundle,
-            budget,
-            connect_timeout_s,
-            step,
-            client_factory,
-        )
-
-    # 1(a) Valid Content-MD5 PutObject + versioning + ETag check.
-    v1_version_id: str | None = None
-    etag_matches_md5 = False
-    try:
-        resp = write_client("valid_md5_put").put_object(
-            Bucket=bucket,
-            Key=v1_key,
-            Body=v1_payload,
-            ContentLength=len(v1_payload),
-            ContentMD5=v1_md5_b64,
-        )
-        raw_vid = resp.get("VersionId")
-        if isinstance(raw_vid, str) and raw_vid and raw_vid != "null":
-            v1_version_id = raw_vid
-        etag_matches_md5 = _etag_matches(resp.get("ETag"), v1_md5_hex)
-        valid_md5_put = ProbeStep(status="ok", http_status=200)
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
-        valid_md5_put = _error_step(exc)
+    (
+        v1_version_id,
+        etag_matches_md5,
+        valid_md5_put,
+        bad_md5_put,
+        checksum_sha256_put,
+    ) = _probe_checksums(ctx, credentials, prefix, v1_payload)
     versioning_enabled = v1_version_id is not None
 
-    # 1(b) Wrong Content-MD5 must be refused.
-    try:
-        write_client("bad_md5_put").put_object(
-            Bucket=bucket,
-            Key=bad_md5_key,
-            Body=v1_payload,
-            ContentLength=len(v1_payload),
-            ContentMD5=wrong_md5_b64,
+    if_none_match = _probe_if_none_match(
+        ctx, credentials, f"{prefix}if-none-match.bin", v1_payload, v2_payload
+    )
+    write_key_list, write_key_get, write_key_delete_version = (
+        _probe_write_key_restrictions(
+            ctx,
+            credentials,
+            prefix,
+            v1_key,
+            v1_version_id,
+            len(v1_payload) + 1,
         )
-        bad_md5_put = ProbeStep(status="accepted", http_status=200)
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies refusal
-        bad_md5_put = _refused_client_step(exc)
+    )
+    overwrite_put, delete_by_name = _probe_overwrite_and_delete(
+        ctx, credentials, v1_key, v2_payload
+    )
 
-    # 1(c) Content-MD5 + ChecksumSHA256.
-    try:
-        resp = write_client("checksum_sha256_put").put_object(
-            Bucket=bucket,
-            Key=sha_key,
-            Body=v1_payload,
-            ContentLength=len(v1_payload),
-            ContentMD5=v1_md5_b64,
-            ChecksumSHA256=v1_sha_b64,
-        )
-        if resp.get("ChecksumSHA256") == v1_sha_b64:
-            checksum_sha256_put = ProbeStep(status="echoed", http_status=200)
-        else:
-            checksum_sha256_put = ProbeStep(status="ignored", http_status=200)
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
-        checksum_sha256_put = _error_step(exc, default_status="refused")
-
-    # 1(d) Two PutObjects with IfNoneMatch="*".
-    try:
-        write_client("if_none_match_first").put_object(
-            Bucket=bucket,
-            Key=inm_key,
-            Body=v1_payload,
-            ContentLength=len(v1_payload),
-            ContentMD5=v1_md5_b64,
-            IfNoneMatch="*",
-        )
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
-        if_none_match = _error_step(exc, default_status="refused")
-    else:
-        try:
-            write_client("if_none_match_second").put_object(
-                Bucket=bucket,
-                Key=inm_key,
-                Body=v2_payload,
-                ContentLength=len(v2_payload),
-                ContentMD5=v2_md5_b64,
-                IfNoneMatch="*",
-            )
-            if_none_match = ProbeStep(status="overwrote", http_status=200)
-        except BackupTimeoutError:
-            raise
-        except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
-            step = _error_step(exc, default_status="refused")
-            if step.http_status == 412 or step.error_code == "PreconditionFailed":
-                if_none_match = ProbeStep(
-                    status="honoured",
-                    http_status=step.http_status,
-                    error_code=step.error_code,
-                )
-            else:
-                if_none_match = step
-
-    # 1(e) Write-only key must be denied list/get/delete-version.
-    try:
-        write_client("write_key_list").list_objects_v2(
-            Bucket=bucket, Prefix=prefix, MaxKeys=_PROBE_MAX_KEYS
-        )
-        write_key_list = ProbeStep(status="allowed", http_status=200)
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies denial
-        write_key_list = _denied_step(exc)
-
-    try:
-        resp = write_client("write_key_get").get_object(Bucket=bucket, Key=v1_key)
-        body = resp.get("Body")
-        if body is not None:
-            body.read()
-        write_key_get = ProbeStep(status="allowed", http_status=200)
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies denial
-        write_key_get = _denied_step(exc)
-
-    if v1_version_id is not None:
-        try:
-            write_client("write_key_delete_version").delete_object(
-                Bucket=bucket, Key=v1_key, VersionId=v1_version_id
-            )
-            write_key_delete_version = ProbeStep(status="allowed", http_status=200)
-        except BackupTimeoutError:
-            raise
-        except Exception as exc:  # noqa: BLE001 -- probe classifies denial
-            write_key_delete_version = _denied_step(exc)
-    else:
-        write_key_delete_version = ProbeStep(status="skipped_no_version_id")
-
-    # Step 2: overwrite v1 with v2, delete by name (no VersionId).
-    try:
-        write_client("overwrite_put").put_object(
-            Bucket=bucket,
-            Key=v1_key,
-            Body=v2_payload,
-            ContentLength=len(v2_payload),
-            ContentMD5=v2_md5_b64,
-        )
-        overwrite_put = ProbeStep(status="ok", http_status=200)
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
-        overwrite_put = _error_step(exc)
-
-    try:
-        write_client("delete_by_name").delete_object(Bucket=bucket, Key=v1_key)
-        delete_by_name = ProbeStep(status="hidden", http_status=200)
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies refusal
-        delete_by_name = _denied_step(exc)
-
-    # Optional read-key verification that v1 survived intact.
     read_key_list_versions: ProbeStep | None = None
     read_key_get_v1: ProbeStep | None = None
     read_key_saw_v1: bool | None = None
     if read_credentials is not None:
-        read_client = _build_probe_client(
-            endpoint,
-            bucket,
-            read_credentials,
-            region,
-            ca_bundle,
-            budget,
-            connect_timeout_s,
-            "read_key_list_versions",
-            client_factory,
+        read_key_list_versions, read_key_get_v1, read_key_saw_v1 = _probe_read_key_v1(
+            ctx, read_credentials, prefix, v1_key, v1_version_id, v1_payload
         )
-        try:
-            listed = read_client.list_object_versions(
-                Bucket=bucket, Prefix=prefix, MaxKeys=_PROBE_MAX_KEYS
-            )
-            versions = listed.get("Versions", [])
-            saw_v1 = any(
-                item.get("Key") == v1_key and item.get("VersionId") == v1_version_id
-                for item in versions
-            )
-            read_key_list_versions = ProbeStep(
-                status="ok" if saw_v1 else "missing_v1", http_status=200
-            )
-        except BackupTimeoutError:
-            raise
-        except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
-            saw_v1 = False
-            read_key_list_versions = _error_step(exc)
-
-        if v1_version_id is not None:
-            read_get_client = _build_probe_client(
-                endpoint,
-                bucket,
-                read_credentials,
-                region,
-                ca_bundle,
-                budget,
-                connect_timeout_s,
-                "read_key_get_v1",
-                client_factory,
-            )
-            try:
-                got = read_get_client.get_object(
-                    Bucket=bucket, Key=v1_key, VersionId=v1_version_id
-                )
-                body = got.get("Body")
-                data = body.read() if body is not None else b""
-                exact = data == v1_payload
-                read_key_get_v1 = ProbeStep(
-                    status="ok" if exact else "mismatch", http_status=200
-                )
-                read_key_saw_v1 = saw_v1 and exact
-            except BackupTimeoutError:
-                raise
-            except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
-                read_key_get_v1 = _error_step(exc)
-                read_key_saw_v1 = False
-        else:
-            read_key_get_v1 = ProbeStep(status="skipped_no_version_id")
-            read_key_saw_v1 = False
 
     if checksum_sha256_put.status == "echoed":
         recommended_proof = UploadProof.SHA256_ECHO.value

@@ -545,14 +545,23 @@ def _cmd_backup_check(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _cmd_backup_upload(args: argparse.Namespace) -> int:
-    # Imported here so the other commands never load the ops extra.
-    from agent_director_db import backup_set, offsite
-
+def _resolve_s3_connection_args(
+    args: argparse.Namespace,
+) -> tuple[str, str, Path | None]:
     endpoint = args.endpoint or os.environ.get("DB_BACKUP_S3_ENDPOINT", "")
     if not endpoint:
         raise BackupNotConfigured("DB_BACKUP_S3_ENDPOINT")
     region = args.region or os.environ.get("AWS_REGION") or "us-east-1"
+    ca_bundle_raw = args.ca_bundle or os.environ.get("AWS_CA_BUNDLE") or None
+    ca_bundle = Path(ca_bundle_raw) if ca_bundle_raw else None
+    return endpoint, region, ca_bundle
+
+
+def _cmd_backup_upload(args: argparse.Namespace) -> int:
+    # Imported here so the other commands never load the ops extra.
+    from agent_director_db import backup_set, offsite
+
+    endpoint, region, ca_bundle = _resolve_s3_connection_args(args)
     bucket = args.bucket or os.environ.get("DB_BACKUP_BUCKET", "")
     if not bucket:
         raise BackupNotConfigured("DB_BACKUP_BUCKET")
@@ -564,8 +573,6 @@ def _cmd_backup_upload(args: argparse.Namespace) -> int:
         monthly_bucket = os.environ.get("DB_BACKUP_MONTHLY_BUCKET") or None
     else:
         monthly_bucket = None
-    ca_bundle_raw = args.ca_bundle or os.environ.get("AWS_CA_BUNDLE") or None
-    ca_bundle = Path(ca_bundle_raw) if ca_bundle_raw else None
 
     env_proof = os.environ.get("DB_BACKUP_OFFSITE_PROOF")
     if args.proof is not None:
@@ -641,12 +648,7 @@ def _cmd_backup_probe_target(args: argparse.Namespace) -> int:
     # Imported here so the other commands never load the ops extra.
     from agent_director_db import offsite
 
-    endpoint = args.endpoint or os.environ.get("DB_BACKUP_S3_ENDPOINT", "")
-    if not endpoint:
-        raise BackupNotConfigured("DB_BACKUP_S3_ENDPOINT")
-    region = args.region or os.environ.get("AWS_REGION") or "us-east-1"
-    ca_bundle_raw = args.ca_bundle or os.environ.get("AWS_CA_BUNDLE") or None
-    ca_bundle = Path(ca_bundle_raw) if ca_bundle_raw else None
+    endpoint, region, ca_bundle = _resolve_s3_connection_args(args)
     credentials = offsite.load_credentials(args.credentials)
     read_credentials = (
         offsite.load_credentials(args.read_credentials)
@@ -869,8 +871,8 @@ def _add_backup_parser(
         action="store_const",
         const=True,
         default=None,
-        help="send If-None-Match: * on PutObject (default: "
-        "$DB_BACKUP_OFFSITE_IF_NONE_MATCH or profile default)",
+        help="use a <YYYY-MM>/ monthly prefix and send If-None-Match: * on monthly "
+        "set.json.age (default: $DB_BACKUP_OFFSITE_IF_NONE_MATCH or profile default)",
     )
     inm_group.add_argument(
         "--no-if-none-match",
@@ -878,7 +880,7 @@ def _add_backup_parser(
         action="store_const",
         const=False,
         default=None,
-        help="do not send If-None-Match: * on PutObject",
+        help="keep unique per-run monthly prefixes and do not send If-None-Match: *",
     )
     upload.add_argument(
         "--storage-class",

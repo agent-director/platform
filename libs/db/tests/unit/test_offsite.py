@@ -241,6 +241,12 @@ def test_daily_copies_to_monthly_on_utc_days_1_to_3(tmp_path: Path, day: int) ->
         assert report.uploads[1].prefix == manifest.prefix
         assert len(server.keys(_DAILY_BUCKET)) == 3
         assert len(server.keys(_MONTHLY_BUCKET)) == 3
+        assert {
+            req.access_key for req in server.requests if req.bucket == _DAILY_BUCKET
+        } == {WRITE_ACCESS}
+        assert {
+            req.access_key for req in server.requests if req.bucket == _MONTHLY_BUCKET
+        } == {MONTHLY_ACCESS}
 
 
 @pytest.mark.parametrize("day", [4, 31])
@@ -313,8 +319,15 @@ def test_if_none_match_monthly_prefix_and_day2_skip(tmp_path: Path) -> None:
         r2 = _run_upload(sealed_d2, cfg)
         assert r2.uploads[1].prefix == "home/1234567890/2026-12/"
         assert r2.uploads[1].skipped_existing is True
-        assert r2.uploads[1].keys == ()
+        assert r2.uploads[1].keys == (
+            "home/1234567890/2026-12/platform.dump.age",
+            "home/1234567890/2026-12/vikunja.dump.age",
+        )
         monthly_puts = [req for req in server.requests if req.bucket == _MONTHLY_BUCKET]
+        assert {req.access_key for req in monthly_puts} == {MONTHLY_ACCESS}
+        assert {
+            req.access_key for req in server.requests if req.bucket == _DAILY_BUCKET
+        } == {WRITE_ACCESS}
         # Only set.json.age sends If-None-Match: * on monthly, and returns 412.
         assert [req.key for req in monthly_puts] == [
             "home/1234567890/2026-12/platform.dump.age",
@@ -664,6 +677,7 @@ def test_installation_name_starting_with_dash_uploads_cleanly(tmp_path: Path) ->
             _config(server, bucket=_RECENT_BUCKET, tier=offsite.Tier.RECENT),
         )
         assert report.prefix.startswith("-prod/")
+        assert len(report.uploads[0].keys) == 3
         assert all(key.startswith("-prod/") for key in report.uploads[0].keys)
 
 
@@ -673,7 +687,7 @@ def test_concurrent_upload_on_same_locked_folder_raises_lock_timeout(
     sealed, _ = _make_sealed_folder(tmp_path)
     with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
         with backup_set.Folder(sealed) as holder:
-            holder.hold(opener=offsite._open_own_directory)
+            holder.hold(opener=backup_set.open_own_directory)
             with pytest.raises(LockTimeout):
                 _run_upload(
                     sealed,
@@ -962,3 +976,191 @@ def test_probe_target_500_on_overwrite_or_delete_by_name_fails_passed(
         assert report.overwrite_put.status == "error"
     else:
         assert report.delete_by_name.status == "error"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("true", True),
+        ("TRUE", True),
+        (" 1 ", True),
+        ("yes", True),
+        ("false", False),
+        ("0", False),
+        ("No", False),
+    ],
+)
+def test_parse_bool_valid_and_invalid(raw: str, expected: bool) -> None:
+    assert offsite.parse_bool(raw, label="FLAG") is expected
+
+
+@pytest.mark.parametrize("bad", ["", "maybe", "2", "on", "off"])
+def test_parse_bool_rejects_ambiguous_values(bad: str) -> None:
+    with pytest.raises(BackupConfigError, match="FLAG"):
+        offsite.parse_bool(bad, label="FLAG")
+
+
+def test_offsite_config_monthly_validation_boundaries() -> None:
+    creds = _creds()
+    with pytest.raises(BackupConfigError, match="must differ"):
+        offsite.OffsiteConfig(
+            endpoint="https://s3.example.test",
+            bucket="same-bucket",
+            credentials=creds,
+            tier=offsite.Tier.DAILY,
+            monthly_bucket="same-bucket",
+            monthly_credentials=creds,
+        )
+    with pytest.raises(BackupConfigError, match="recent"):
+        offsite.OffsiteConfig(
+            endpoint="https://s3.example.test",
+            bucket="recent-bucket",
+            credentials=creds,
+            tier=offsite.Tier.RECENT,
+            monthly_bucket="monthly-bucket",
+        )
+    with pytest.raises(BackupConfigError, match="recent"):
+        offsite.OffsiteConfig(
+            endpoint="https://s3.example.test",
+            bucket="recent-bucket",
+            credentials=creds,
+            tier=offsite.Tier.RECENT,
+            monthly_credentials=creds,
+        )
+
+
+def test_load_credentials_rejects_oversize_non_utf8_non_printable_and_dir(
+    tmp_path: Path,
+) -> None:
+    bad_dir = tmp_path / "creds"
+    bad_dir.mkdir(mode=0o700)
+    (bad_dir / "secretKey").write_text("ok\n", encoding="utf-8")
+
+    # Oversize (> 1024 bytes)
+    (bad_dir / "accessKey").write_bytes(b"a" * 1025)
+    with pytest.raises(BackupConfigError, match="printable text"):
+        offsite.load_credentials(bad_dir)
+
+    # Invalid UTF-8
+    (bad_dir / "accessKey").write_bytes(b"\xff\xfe")
+    with pytest.raises(BackupConfigError, match="printable text"):
+        offsite.load_credentials(bad_dir)
+
+    # Embedded newline / non-printable
+    (bad_dir / "accessKey").write_text("line1\nline2\n", encoding="utf-8")
+    with pytest.raises(BackupConfigError, match="printable text"):
+        offsite.load_credentials(bad_dir)
+
+    # Non-regular file (directory)
+    (bad_dir / "accessKey").unlink()
+    (bad_dir / "accessKey").mkdir()
+    with pytest.raises(BackupConfigError, match="not a regular file"):
+        offsite.load_credentials(bad_dir)
+
+
+def test_upload_two_file_set_without_vikunja_and_termination_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sealed, manifest = _make_sealed_folder(tmp_path, include_vikunja=False)
+    messages: list[str] = []
+    monkeypatch.setattr(offsite, "write_termination_message", messages.append)
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        report = _run_upload(
+            sealed,
+            _config(server, bucket=_RECENT_BUCKET, tier=offsite.Tier.RECENT),
+        )
+    assert report.uploads[0].keys == (
+        f"{manifest.prefix}platform.dump.age",
+        f"{manifest.prefix}set.json.age",
+    )
+    assert len(messages) == 1
+    assert f"recent:s3://{_RECENT_BUCKET}/{manifest.prefix}(2)" in messages[0]
+
+
+def test_probe_target_unversioned_and_content_md5_only_and_list_scoping(
+    tmp_path: Path,
+) -> None:
+    behavior = FakeS3Behavior(
+        versioned=False,
+        etag_mode="omit",
+        checksum_sha256_mode="omit",
+        if_none_match_mode="reject",
+    )
+    with FakeS3Server(tmp_path, behavior) as server:
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
+            ca_bundle=server.ca_bundle,
+        )
+        list_reqs = [
+            req
+            for req in server.requests
+            if req.method == "GET"
+            and ("list-type" in req.query or "versions" in req.query)
+        ]
+    assert report.passed is False
+    assert report.versioning_enabled is False
+    assert report.write_key_delete_version.status == "skipped_no_version_id"
+    assert report.read_key_get_v1 is not None
+    assert report.read_key_get_v1.status == "skipped_no_version_id"
+    assert report.read_key_saw_v1 is False
+    assert report.recommended_proof == "content-md5-only"
+    assert report.if_none_match.status == "refused"
+    assert list_reqs
+    for req in list_reqs:
+        assert req.query.get("prefix") == [report.prefix]
+        assert req.query.get("max-keys") == ["10"]
+
+
+def test_probe_target_read_key_mismatch_and_bounded_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    closed_clients = 0
+    original_build = backup.build_s3_client
+
+    def tracking_build(
+        config: backup.S3Target,
+        *,
+        timeout_s: float | None = None,
+        connect_timeout_s: float = backup.DEFAULT_CONNECT_TIMEOUT_S,
+    ) -> object:
+        client = original_build(
+            config, timeout_s=timeout_s, connect_timeout_s=connect_timeout_s
+        )
+        orig_close = client.close
+
+        def tracked_close() -> None:
+            nonlocal closed_clients
+            closed_clients += 1
+            orig_close()
+
+        client.close = tracked_close
+        return client
+
+    monkeypatch.setattr(backup, "build_s3_client", tracking_build)
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        orig_get = server._handle_get
+
+        def corrupt_read_v1(
+            req: FakeS3Request,
+        ) -> tuple[int, dict[str, str], bytes]:
+            status, headers, body = orig_get(req)
+            if status == 200 and req.access_key == READ_ACCESS:
+                return status, headers, b"corrupted" * 100
+            return status, headers, body
+
+        monkeypatch.setattr(server, "_handle_get", corrupt_read_v1)
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
+            ca_bundle=server.ca_bundle,
+        )
+    assert report.read_key_get_v1 is not None
+    assert report.read_key_get_v1.status == "mismatch"
+    assert report.read_key_saw_v1 is False
+    assert report.passed is False
+    assert closed_clients == 12

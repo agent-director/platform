@@ -232,11 +232,6 @@ def validate_storage_class(value: str, *, label: str = "storage_class") -> str:
     return value
 
 
-_validate_endpoint = validate_endpoint
-_validate_ca_bundle = validate_ca_bundle
-_validate_bucket = validate_bucket
-
-
 def _validate_scratch(value: str) -> Path:
     path = Path(value)
     if not path.is_absolute():
@@ -330,6 +325,27 @@ class _AbandonableBody:
         return getattr(self._handle, name)
 
 
+class _LocalUploadError(BackupUploadError):
+    """Non-retryable local file validation failure before any S3 request."""
+
+
+def _close_client(client: Any) -> None:
+    close = getattr(client, "close", None)
+    if callable(close):
+        close()
+
+
+def etag_matches_md5(etag: Any, expected_hex: str) -> bool:
+    """Return True when ``etag`` is a single-part ETag matching ``expected_hex``."""
+    if not isinstance(etag, str):
+        return False
+    unquoted = (
+        etag[1:-1] if len(etag) >= 2 and etag[0] == '"' and etag[-1] == '"' else etag
+    )
+    normalized = unquoted.lower()
+    return bool(normalized) and "-" not in normalized and normalized == expected_hex
+
+
 def _verify_etag_md5(key: str, response: Mapping[str, Any], md5_b64: str) -> None:
     expected_hex = base64.b64decode(md5_b64, validate=True).hex().lower()
     etag = response.get("ETag")
@@ -337,15 +353,60 @@ def _verify_etag_md5(key: str, response: Mapping[str, Any], md5_b64: str) -> Non
         raise BackupUploadError(
             f"upload of {key} was not confirmed: the server did not return an ETag"
         )
-    unquoted = (
-        etag[1:-1] if len(etag) >= 2 and etag[0] == '"' and etag[-1] == '"' else etag
-    )
-    normalized = unquoted.lower()
-    if not normalized or "-" in normalized or normalized != expected_hex:
+    if not etag_matches_md5(etag, expected_hex):
         raise BackupUploadError(
             f"upload of {key} was not confirmed: the server ETag did not match "
             "the MD5 digest that was sent"
         )
+
+
+def _open_upload_handle(
+    path: Path,
+    key: str,
+    *,
+    dir_fd: int | None = None,
+    expected_stat: tuple[int, int, int] | None = None,
+    max_single_put_bytes: int | None = None,
+) -> tuple[BinaryIO, int]:
+    """Open and validate the local ciphertext file before starting an S3 request."""
+    target: Path | str = path.name if dir_fd is not None else path
+    try:
+        fd = os.open(
+            target,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=dir_fd,
+        )
+    except OSError as exc:
+        raise _LocalUploadError(
+            f"upload of {key} failed: {type(exc).__name__}"
+        ) from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise _LocalUploadError(f"upload of {key} failed: not a regular file")
+        actual_stat = (info.st_dev, info.st_ino, info.st_size)
+        if expected_stat is not None and actual_stat != expected_stat:
+            raise _LocalUploadError(
+                f"upload of {key} failed: file changed after verification"
+            )
+        size = info.st_size
+        limit = (
+            MAX_SINGLE_PUT_BYTES
+            if max_single_put_bytes is None
+            else max_single_put_bytes
+        )
+        if size > limit:
+            raise _LocalUploadError(
+                f"the dump is {size} bytes, above the "
+                f"{limit} byte single-request upload limit"
+            )
+        handle = os.fdopen(fd, "rb")
+        fd = -1
+        return handle, size
+    except BaseException:
+        if fd != -1:
+            os.close(fd)
+        raise
 
 
 class S3ObjectWriter:
@@ -405,17 +466,33 @@ class S3ObjectWriter:
         dir_fd: int | None = None,
         expected_stat: tuple[int, int, int] | None = None,
     ) -> None:
-        client = self._client or self._build_client()
-        outcome = self._put(
-            client,
+        handle, size = _open_upload_handle(
             path,
             key,
-            sha256_hex,
-            md5_b64,
-            threading.Event(),
             dir_fd=dir_fd,
             expected_stat=expected_stat,
+            max_single_put_bytes=self._max_single_put_bytes,
         )
+        owned_client: Any | None = None
+        try:
+            if self._client is None:
+                owned_client = self._build_client()
+                client = owned_client
+            else:
+                client = self._client
+            outcome = self._put_handle(
+                client,
+                handle,
+                size,
+                key,
+                sha256_hex,
+                md5_b64,
+                threading.Event(),
+            )
+        finally:
+            handle.close()
+            if owned_client is not None:
+                _close_client(owned_client)
         if outcome is PutOutcome.ALREADY_EXISTS:
             raise BackupUploadError(f"upload of {key} was refused: PreconditionFailed")
 
@@ -435,40 +512,61 @@ class S3ObjectWriter:
 
         ``stall_s`` bounds each socket operation, so an attempt that makes no
         progress fails after ``stall_s`` and leaves time for another one. The
-        attempt itself (including S3 client construction when no client was
-        injected) runs on a worker thread: when ``timeout_s`` passes the
-        caller raises ``BackupTimeoutError`` however slowly the server was
-        accepting bytes, and a worker that is still sending the body stops at
-        its next read of the file. A worker that has already sent the whole
-        body cannot be stopped, so the server may still store the object after
+        local file is opened and validated synchronously before starting the
+        worker thread so ``dir_fd`` is never accessed after the caller unwinds.
+        The S3 upload itself (including client construction when no client was
+        injected) runs on a worker thread: when ``timeout_s`` passes the caller
+        raises ``BackupTimeoutError`` however slowly the server was accepting
+        bytes, and a worker that is still sending the body stops at its next
+        read of the file. A worker that has already sent the whole body cannot
+        be stopped, so the server may still store the object after
         ``BackupTimeoutError``. The backup fails and no receipt is written, but
         an encrypted object that nothing refers to can remain in the bucket.
         """
+        handle, size = _open_upload_handle(
+            path,
+            key,
+            dir_fd=dir_fd,
+            expected_stat=expected_stat,
+            max_single_put_bytes=self._max_single_put_bytes,
+        )
         abandoned = threading.Event()
         failures: list[Exception] = []
         outcomes: list[PutOutcome] = []
 
         def attempt() -> None:
+            owned_client: Any | None = None
             try:
-                client = self._client or self._build_client(timeout_s=stall_s)
+                if self._client is None:
+                    owned_client = self._build_client(timeout_s=stall_s)
+                    client = owned_client
+                else:
+                    client = self._client
                 if abandoned.is_set():
                     raise _Abandoned
-                outcome = self._put(
+                outcome = self._put_handle(
                     client,
-                    path,
+                    handle,
+                    size,
                     key,
                     sha256_hex,
                     md5_b64,
                     abandoned,
-                    dir_fd=dir_fd,
-                    expected_stat=expected_stat,
                 )
                 outcomes.append(outcome)
             except Exception as exc:  # noqa: BLE001 -- handed to the caller, which raises it
                 failures.append(exc)
+            finally:
+                handle.close()
+                if owned_client is not None:
+                    _close_client(owned_client)
 
         worker = threading.Thread(target=attempt, name="backup-upload", daemon=True)
-        worker.start()
+        try:
+            worker.start()
+        except BaseException:
+            handle.close()
+            raise
         worker.join(timeout_s)
         if worker.is_alive():
             abandoned.set()
@@ -480,17 +578,33 @@ class S3ObjectWriter:
             raise failures[0]
         return outcomes[0] if outcomes else PutOutcome.UPLOADED
 
-    def _put(
+    def _verify_put_response(
+        self,
+        key: str,
+        response: Mapping[str, Any],
+        expected_sha256: str | None,
+        md5_b64: str,
+    ) -> None:
+        # botocore raises ClientError for every non-2xx response, so reaching
+        # this point means 2xx; verify according to the configured proof mode.
+        if self._proof is UploadProof.SHA256_ECHO:
+            if response.get("ChecksumSHA256") != expected_sha256:
+                raise BackupUploadError(
+                    f"upload of {key} was not confirmed: the server did not echo the "
+                    "SHA-256 checksum that was sent"
+                )
+        elif self._proof is UploadProof.ETAG_MD5:
+            _verify_etag_md5(key, response, md5_b64)
+
+    def _put_handle(
         self,
         client: Any,
-        path: Path,
+        handle: BinaryIO,
+        size: int,
         key: str,
         sha256_hex: str,
         md5_b64: str,
         abandoned: threading.Event,
-        *,
-        dir_fd: int | None = None,
-        expected_stat: tuple[int, int, int] | None = None,
     ) -> PutOutcome:
         from botocore.exceptions import BotoCoreError, ClientError
 
@@ -500,49 +614,12 @@ class S3ObjectWriter:
                 "ascii"
             )
 
-        target: Path | str = path.name if dir_fd is not None else path
-        try:
-            fd = os.open(
-                target,
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                dir_fd=dir_fd,
-            )
-        except OSError as exc:
-            raise BackupUploadError(
-                f"upload of {key} failed: {type(exc).__name__}"
-            ) from None
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                raise BackupUploadError(f"upload of {key} failed: not a regular file")
-            actual_stat = (info.st_dev, info.st_ino, info.st_size)
-            if expected_stat is not None and actual_stat != expected_stat:
-                raise BackupUploadError(
-                    f"upload of {key} failed: file changed after verification"
-                )
-            size = info.st_size
-            limit = (
-                MAX_SINGLE_PUT_BYTES
-                if self._max_single_put_bytes is None
-                else self._max_single_put_bytes
-            )
-            if size > limit:
-                raise BackupUploadError(
-                    f"the dump is {size} bytes, above the "
-                    f"{limit} byte single-request upload limit"
-                )
-            handle = os.fdopen(fd, "rb")
-            fd = -1
-        except BaseException:
-            if fd != -1:
-                os.close(fd)
-            raise
-
         request: dict[str, Any] = {
             "Bucket": self._bucket,
             "Key": key,
             "ContentLength": size,
             "ContentMD5": md5_b64,
+            "Body": _AbandonableBody(handle, abandoned),
         }
         if expected_sha256 is not None:
             request["ChecksumSHA256"] = expected_sha256
@@ -552,9 +629,7 @@ class S3ObjectWriter:
             request["StorageClass"] = self._storage_class
 
         try:
-            with handle:
-                request["Body"] = _AbandonableBody(handle, abandoned)
-                response = client.put_object(**request)
+            response = client.put_object(**request)
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code", "unknown")
             meta = exc.response.get("ResponseMetadata")
@@ -567,16 +642,7 @@ class S3ObjectWriter:
             raise BackupUploadError(
                 f"upload of {key} failed: {type(exc).__name__}"
             ) from None
-        # botocore raises ClientError for every non-2xx response, so reaching this
-        # point means 2xx; verify according to the configured proof mode.
-        if self._proof is UploadProof.SHA256_ECHO:
-            if response.get("ChecksumSHA256") != expected_sha256:
-                raise BackupUploadError(
-                    f"upload of {key} was not confirmed: the server did not echo the "
-                    "SHA-256 checksum that was sent"
-                )
-        elif self._proof is UploadProof.ETAG_MD5:
-            _verify_etag_md5(key, response, md5_b64)
+        self._verify_put_response(key, response, expected_sha256, md5_b64)
         return PutOutcome.UPLOADED
 
 
@@ -636,6 +702,8 @@ def upload_with_retries(
                 writer.put(cipher, key, sha256_hex, md5_b64, **extra)
                 outcome = PutOutcome.UPLOADED
             return outcome, attempt + 1
+        except _LocalUploadError:
+            raise
         except BackupUploadError as exc:
             failure = exc
             _logger.warning(
