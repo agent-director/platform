@@ -346,6 +346,9 @@ APPEND_ONLY_UPDATE_COLUMNS: Mapping[str, Mapping[str, str]] = {
         "external_ref": BASELINE_REVISION,
         "error_code": BASELINE_REVISION,
     },
+    "integration_revisions": {
+        "scanned_at": BASELINE_REVISION,
+    },
 }
 # Every table a revision made append-only or delete-guarded, with that revision.
 # The runner's check treats these as protected whichever triggers a table still
@@ -373,6 +376,10 @@ APPEND_ONLY_TABLES: Mapping[str, str] = dict.fromkeys(
         "spec_artifact_approvals",
         "spec_artifact_phases",
         "spec_artifacts",
+        "integration_activations",
+        "integration_revisions",
+        "integration_tool_approvals",
+        "integration_tools",
     ),
     BASELINE_REVISION,
 )

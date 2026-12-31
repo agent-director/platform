@@ -492,6 +492,15 @@ def test_derive_subject_key_fails_closed() -> None:
         derive_subject_key(SubjectKind.issue, target, {"issue_id": "bad\u202eid"})
 
 
+def test_suggested_grant_hint_does_not_allow_tainted_runs_by_default() -> None:
+    hint = SuggestedGrantHint(
+        action_class=ActionClass.ci_rerun,
+        tool_ref="github/rerun_check@1",
+        targets=(_sample_target(),),
+    )
+    assert hint.allow_when_tainted is False
+
+
 def test_suggested_grant_hint_enforces_grantable_and_taint_invariants() -> None:
     hint = SuggestedGrantHint(
         action_class=ActionClass.ci_rerun,
