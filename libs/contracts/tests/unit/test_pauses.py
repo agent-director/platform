@@ -671,6 +671,9 @@ def test_numeric_equivalents_have_the_same_hash() -> None:
     )
     zero_hashes = {hash_pause_answer(QuestionAnswer(value=v)) for v in (0, 0.0, -0.0)}
     assert len(zero_hashes) == 1
+
+
+def test_unicode_forms_of_a_text_have_the_same_hash() -> None:
     assert hash_pause_answer(QuestionAnswer(value="\u00e9")) == hash_pause_answer(
         QuestionAnswer(value="e\u0301")
     )
