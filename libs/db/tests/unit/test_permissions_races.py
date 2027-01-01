@@ -816,3 +816,29 @@ def test_nobody_acts_as_a_deactivated_person(
         PermissionVerdict.refuse,
         "represented_user_inactive",
     )
+
+
+def test_a_revocation_is_dated_after_earlier_uses(
+    store_world: StoreWorld,
+) -> None:
+    w = store_world
+    grant = _in_tx(w, lambda c: _create_default_grant(c, w))
+
+    def revoke(conn: Connection) -> object:
+        conn.execute(text("SELECT now()"))
+        _in_tx(w, lambda c: _authorize(c, w, "before"))
+        return revoke_grant(
+            conn, actor=_human_actor(w.owner_id), grant_id=grant.id, reason="stop"
+        )
+
+    _in_tx(w, revoke)
+
+    assert _in_tx(
+        w,
+        lambda c: c.execute(
+            text(
+                "SELECT g.revoked_at > u.used_at FROM permission_grants g"
+                " JOIN permission_grant_uses u ON u.grant_id = g.id"
+            )
+        ).scalar_one(),
+    )

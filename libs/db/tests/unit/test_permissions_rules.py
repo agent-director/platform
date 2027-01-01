@@ -21,10 +21,12 @@ from test_permissions_store import (  # noqa: F401 - ``store_world`` is a fixtur
     _ALLOW_POLICY,
     _ASK_POLICY,
     _DEFAULT_TARGET,
+    _DENY_POLICY,
     _OTHER_TARGET,
     _TOOL_FINGERPRINT,
     _TOOL_REF,
     StoreWorld,
+    _bad_actors,
     _create_default_grant,
     _envelope_key,
     _human_actor,
@@ -67,6 +69,7 @@ from contracts.permissions import (
     PolicyValidationResult,
     PolicyVerdict,
     SubjectKind,
+    SuggestedGrantHint,
 )
 
 # ruff: noqa: F811 - tests take the imported fixture ``store_world``
@@ -864,3 +867,231 @@ def test_another_run_with_the_same_key_cannot_use_the_grant_use(
     assert second.verdict == PermissionVerdict.refuse
     assert second.reason == "idempotency_key_conflict"
     assert second.grant_use_id is None
+
+
+def _ledger(w: StoreWorld, key: str) -> tuple[str, str | None, str | None] | None:
+    def read(conn: Connection) -> tuple[str, str | None, str | None] | None:
+        row = conn.execute(
+            text(
+                "SELECT status, error_code, permission_request_id FROM outside_actions"
+                " WHERE idempotency_key = :key"
+            ),
+            {"key": key},
+        ).first()
+        return None if row is None else (row[0], row[1], row[2])
+
+    return _in_tx(w, read)
+
+
+def _request_status(w: StoreWorld, request_id: str) -> str:
+    return _in_tx(
+        w,
+        lambda c: c.execute(
+            text("SELECT status FROM permission_requests WHERE id = :id"),
+            {"id": request_id},
+        ).scalar_one(),
+    )
+
+
+_FINAL_REFUSALS: list[tuple[dict[str, Any], str]] = [
+    ({"policy_engine": _DENY_POLICY}, "policy_denied"),
+    ({"tool_checker": lambda _conn, **_: False}, "tool_not_active"),
+]
+
+
+@pytest.mark.parametrize(("refusing", "error_code"), _FINAL_REFUSALS)
+def test_a_refusal_for_another_envelope_leaves_the_approval_usable(
+    store_world: StoreWorld, refusing: dict[str, Any], error_code: str
+) -> None:
+    w = store_world
+    _approved_request(w, "key")
+
+    other = _in_tx(
+        w, lambda c: _authorize(c, w, "key", target=_OTHER_TARGET, **refusing)
+    )
+    assert other.verdict == PermissionVerdict.refuse
+    assert _ledger(w, "key") is None, error_code
+
+    assert _in_tx(w, lambda c: _authorize(c, w, "key")).verdict == "allow"
+
+
+@pytest.mark.parametrize(
+    ("approved", "closed"), [(False, "cancelled"), (True, "expired")]
+)
+@pytest.mark.parametrize(("refusing", "error_code"), _FINAL_REFUSALS)
+def test_a_final_refusal_closes_the_request_of_the_action(
+    store_world: StoreWorld,
+    refusing: dict[str, Any],
+    error_code: str,
+    approved: bool,
+    closed: str,
+) -> None:
+    w = store_world
+    request_id = _approved_request(w, "key") if approved else _ask(w, "key")
+
+    refused = _in_tx(w, lambda c: _authorize(c, w, "key", **refusing))
+
+    assert refused.permission_request_id == request_id
+    assert _ledger(w, "key") == ("refused", error_code, request_id)
+    assert _request_status(w, request_id) == closed
+    with pytest.raises(PermissionConflictError, match="not pending"):
+        _in_tx(w, lambda c: _decide(c, w, request_id))
+
+
+def test_every_other_final_refusal_is_recorded(
+    store_world: StoreWorld, migrated_db: DbEnv
+) -> None:
+    w = store_world
+
+    def refused(key: str, error_code: str) -> None:
+        result = _in_tx(w, lambda c: _authorize(c, w, key))
+        assert result.outside_action_status == "refused", error_code
+        row = _ledger(w, key)
+        assert row is not None
+        assert row[:2] == ("refused", error_code)
+
+    for status in ("denied", "cancelled"):
+        request_id = _ask(w, status)
+        if status == "denied":
+            _in_tx(w, partial(_decide, w=w, request_id=request_id, outcome="denied"))
+        else:
+            _replica_sql(
+                migrated_db,
+                "UPDATE public.permission_requests SET status = %s WHERE id = %s",
+                [status, request_id],
+            )
+        refused(status, f"request_{status}")
+    _expire(migrated_db, "permission_requests", _ask(w, "expired"))
+    refused("expired", "request_expired")
+    _mark_imported(migrated_db, "permission_requests", _ask(w, "imported"))
+    refused("imported", "request_imported")
+
+    grant = _in_tx(w, lambda c: _create_default_grant(c, w))
+    _replica_sql(
+        migrated_db,
+        "UPDATE public.permission_grants SET targets = %s WHERE id = %s",
+        [Jsonb([{"bad": "shape"}]), grant.id],
+    )
+    refused("targets", "invalid_grant_targets")
+    area = [w.project_id, w.area_id]
+    _replica_sql(
+        migrated_db,
+        "DELETE FROM public.project_areas WHERE project_id = %s AND area_id = %s",
+        [*area],
+    )
+    refused("area", "area_not_allowed")
+    _revoke_credential(w, migrated_db)
+    refused("credential", "credential_revoked")
+
+
+def test_an_archived_project_acts_again_after_it_is_restored(
+    store_world: StoreWorld, migrated_db: DbEnv
+) -> None:
+    w = store_world
+    _in_tx(w, lambda c: _create_default_grant(c, w))
+    _owner_sql(
+        migrated_db,
+        "UPDATE public.projects SET state = 'archived', archived_at = now()"
+        " WHERE id = %s",
+        [w.project_id],
+    )
+    archived = _in_tx(w, lambda c: _authorize(c, w, "key"))
+    _owner_sql(
+        migrated_db,
+        "UPDATE public.projects SET state = 'active', archived_at = NULL WHERE id = %s",
+        [w.project_id],
+    )
+
+    assert (archived.verdict, archived.reason) == (
+        PermissionVerdict.refuse,
+        "project_archived",
+    )
+    assert _in_tx(w, lambda c: _authorize(c, w, "key")).verdict == "allow"
+
+
+def test_failures_are_logged_without_their_message(
+    store_world: StoreWorld, caplog: pytest.LogCaptureFixture
+) -> None:
+    w = store_world
+
+    def secret_error(*_args: object, **_kwargs: object) -> bool:
+        raise LookupError("secret-value")
+
+    with caplog.at_level("WARNING", logger="agent_director_db.permissions"):
+        _in_tx(w, lambda c: _authorize(c, w, "a", tool_checker=secret_error))
+        _in_tx(w, lambda c: _authorize(c, w, "b", require_unlocked=_bad_sql))
+
+    assert "tool_check_failed (LookupError, SQLSTATE None)" in caplog.text
+    assert "restore_lock_check_failed (DataError, SQLSTATE 22012)" in caplog.text
+    assert "secret-value" not in caplog.text
+
+
+def test_prose_cannot_be_allowed_for_a_tainted_run(store_world: StoreWorld) -> None:
+    w = store_world
+    with pytest.raises(PermissionValidationError):
+        _in_tx(
+            w,
+            lambda c: _create_default_grant(
+                c, w, action_class=ActionClass.tracker_write, allow_when_tainted=True
+            ),
+        )
+
+
+def test_decide_rejects_bad_input(store_world: StoreWorld) -> None:
+    w = store_world
+    request_id = _ask(w)
+    spec = GrantSpec(targets=(_DEFAULT_TARGET,), limits=None, expires_at=None)
+    with pytest.raises(PermissionValidationError):
+        _in_tx(w, lambda c: _decide(c, w, request_id, "maybe"))
+    with pytest.raises(PermissionValidationError):
+        _in_tx(
+            w,
+            lambda c: decide_permission_request(
+                c,
+                actor=_human_actor(w.owner_id),
+                request_id=request_id,
+                outcome="denied",
+                reason="r",
+                create_ongoing_grant=spec,
+            ),
+        )
+    with pytest.raises(PermissionNotFoundError):
+        _in_tx(w, lambda c: _decide(c, w, make_id("permreq")))
+
+
+def test_the_suggestion_of_an_agent_reaches_the_request(
+    store_world: StoreWorld,
+) -> None:
+    w = store_world
+    proposal, *_ = _make_pair(w, idempotency_key="key")
+    hint = SuggestedGrantHint(
+        action_class=ActionClass.ci_rerun,
+        tool_ref=_TOOL_REF,
+        targets=(_DEFAULT_TARGET,),
+        rationale="flaky job",
+    )
+    proposal = proposal.model_copy(update={"suggested_grant": hint})
+
+    asked = _in_tx(w, lambda c: _authorize(c, w, "key", proposal=proposal))
+
+    stored = _in_tx(
+        w,
+        lambda c: c.execute(
+            text("SELECT suggested_grant FROM permission_requests WHERE id = :id"),
+            {"id": asked.permission_request_id},
+        ).scalar_one(),
+    )
+    assert stored["rationale"] == "flaky job"
+
+
+def test_actors_that_are_not_verified_humans_cannot_revoke(
+    store_world: StoreWorld,
+) -> None:
+    w = store_world
+    grant = _in_tx(w, lambda c: _create_default_grant(c, w))
+    for actor in _bad_actors(w):
+        with pytest.raises(PermissionDeniedError):
+            _in_tx(
+                w,
+                partial(revoke_grant, actor=actor, grant_id=grant.id, reason="r"),
+            )
