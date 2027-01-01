@@ -1421,8 +1421,7 @@ def test_a_supervisor_that_does_not_start_leaves_the_id_free(
     with monkeypatch.context() as patch:
         # Nobody reads the command here, so writing it fails.
         patch.setattr(subprocess, "Popen", _DeadSupervisor)
-        with pytest.raises(BrokenPipeError):
-            _start(runs_dir, "dead-1", "pass")
+        assert _start(runs_dir, "dead-1", "pass") == EXIT_FAILED
         patch.setattr(subprocess, "Popen", no_process)
         with pytest.raises(BlockingIOError):
             _start(runs_dir, "dead-1", "pass")

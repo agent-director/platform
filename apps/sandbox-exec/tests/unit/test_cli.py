@@ -424,9 +424,17 @@ def test_cli_says_why_run_and_cancel_failed(
     runs = tmp_path / "runs"
     with monkeypatch.context() as patch:
         patch.setattr(sys, "executable", "/usr/bin/false")
-        assert main([*_run_args(runs, "why-1"), "true"]) == EXIT_FAILED
+        # More than a pipe holds, so that the write outlasts the supervisor.
+        command = ["true", "x" * 200_000]
+        assert main([*_run_args(runs, "why-1"), *command]) == EXIT_FAILED
     assert capfd.readouterr().err == "sandbox-exec: the supervisor did not start\n"
     (runs / "dead-1").mkdir()
     assert main(["cancel", f"--runs={runs}", "--id=dead-1"]) == EXIT_FAILED
     reason = "sandbox-exec: not confirmed, processes may be left\n"
     assert capfd.readouterr().err == reason
+
+
+def test_cli_reason_that_cannot_be_written_keeps_the_exit_code(tmp_path: Path) -> None:
+    (tmp_path / "dead-1").mkdir()
+    proc = _cli_in_shell("2>&-", "cancel", f"--runs={tmp_path}", "--id=dead-1")
+    assert proc.returncode == EXIT_FAILED

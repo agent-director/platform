@@ -25,7 +25,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
@@ -581,7 +581,9 @@ def _spawn_supervisor(final_dir: Path, lock_fd: int, spec_bytes: bytes) -> bool:
         )
         close(spec_r)
         close(ready_w)
-        _write_all(spec_w, spec_bytes)
+        # A supervisor that is already gone never reports that it is ready.
+        with suppress(BrokenPipeError):
+            _write_all(spec_w, spec_bytes)
         close(spec_w)
         return os.read(ready_r, 1) == b"1"
     finally:

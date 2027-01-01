@@ -9,7 +9,6 @@ import signal
 import sys
 import tomllib
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from pathlib import Path
 from typing import NoReturn
 
@@ -138,9 +137,12 @@ def _open_missing_streams() -> None:
 
 
 def _report(reason: str) -> None:
-    with suppress(OSError):
+    try:
         sys.stderr.write(f"sandbox-exec: {reason}\n")
         sys.stderr.flush()
+    except OSError:
+        # The text stays buffered, and a failed last flush would change the exit code.
+        _discard_output()
 
 
 def _discard_output() -> None:
