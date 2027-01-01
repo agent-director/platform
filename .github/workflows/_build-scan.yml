@@ -32,7 +32,7 @@ jobs:
       - name: Set up mise
         uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.10
+          version: 2026.12.12
 
       - name: Restore Trivy vulnerability database cache
         uses: actions/cache/restore@v6.1.0
