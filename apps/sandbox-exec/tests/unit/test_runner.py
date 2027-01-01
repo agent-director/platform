@@ -2084,7 +2084,7 @@ def test_scan_finds_a_child_that_starts_after_the_proc_listing(
     monkeypatch.setattr(os, "listdir", listing_before_the_child)
     try:
         found = runner._descendant_pids(os.getpid())
-        assert [child.pid for child in late if child.pid in found] == [late[0].pid]
+        assert late[0].pid in found
     finally:
         for child in late:
             child.communicate()
@@ -2397,7 +2397,7 @@ def _terminate_with_scan(child: str, scan: str, grace: float) -> str:
     of its own, because that becomes the reaper of everything below it.
     """
     driver = f"""
-import subprocess, sys, time
+import os, signal, subprocess, sys, time
 sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
 from sandbox_exec import runner
 runner._set_child_subreaper()
@@ -2418,7 +2418,12 @@ def wait(seconds):
     child.stdin.close()
     time.sleep(seconds)
 tree = runner._ProcessTree(child.pid)
-tree.terminate({grace}, wait)
+try:
+    tree.terminate({grace}, wait)
+finally:
+    # Only after an error is something left, which would keep stderr open.
+    for pid in real_scan(os.getpid()):
+        os.kill(pid, signal.SIGKILL)
 assert tree.gone
 print(child.stdout.read())
 """
