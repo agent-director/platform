@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import NoReturn
 
 from sandbox_exec.runner import (
-    DEFAULT_ENV_FILE,
     DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_RUNS_DIR,
     EXIT_FAILED,
@@ -141,7 +140,6 @@ def main(
         return EXIT_REFUSED
 
     subcommand: str = ns.subcommand
-    resolved_env_file = DEFAULT_ENV_FILE if env_file is None else env_file
 
     if subcommand in ("run", "exec"):
         if not cmd_argv:
@@ -150,7 +148,7 @@ def main(
         return EXIT_REFUSED
 
     try:
-        return _dispatch(ns, cmd_argv, resolved_env_file)
+        return _dispatch(ns, cmd_argv, env_file)
     except _RefusedError:
         return EXIT_REFUSED
     except OSError as exc:
@@ -163,7 +161,7 @@ def main(
 
 
 def _dispatch(
-    ns: argparse.Namespace, cmd_argv: list[str], resolved_env_file: Path
+    ns: argparse.Namespace, cmd_argv: list[str], env_file: Path | None
 ) -> int:
     subcommand: str = ns.subcommand
     if subcommand == "version":
@@ -187,7 +185,7 @@ def _dispatch(
             max_output=ns.max_output,
             files_bytes=ns.files_bytes,
             files_sha256=ns.files_sha256,
-            env_file=resolved_env_file,
+            env_file=env_file,
         )
 
     if subcommand == "follow":
@@ -200,7 +198,7 @@ def _dispatch(
 
     if subcommand == "status":
         code, result = status_run(ns.runs, ns.run_id)
-        if code == EXIT_OK and result is not None:
+        if result is not None:
             sys.stdout.write(json.dumps(result, sort_keys=True) + "\n")
         return code
 
@@ -213,9 +211,7 @@ def _dispatch(
 
     if subcommand == "exec":
         try:
-            merged = build_command_env(
-                _parse_env_pairs(ns.env), env_file=resolved_env_file
-            )
+            merged = build_command_env(_parse_env_pairs(ns.env), env_file=env_file)
             _exec_command(cmd_argv, cwd=ns.cwd, env=merged)
         except (OSError, TypeError, ValueError):
             return EXIT_REFUSED

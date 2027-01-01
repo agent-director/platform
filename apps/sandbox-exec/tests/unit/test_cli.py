@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tarfile
@@ -180,11 +181,14 @@ def test_cli_follow_stays_silent_when_its_reader_goes_away(tmp_path: Path) -> No
     assert proc.stderr == b""
 
 
-def test_cli_exec_restores_the_signals_that_python_ignores() -> None:
+def test_cli_exec_restores_the_signals_that_python_ignores(tmp_path: Path) -> None:
     # Without a reader left, only a default SIGPIPE ends the writer silently.
     proc = _cli("exec", "--", "sh", "-c", "yes | head -n 1")
     assert proc.stdout == b"y\n"
     assert proc.stderr == b""
+    # A file beyond the size limit ends the shell only through a default SIGXFSZ.
+    proc = _cli("exec", "--", "sh", "-c", "ulimit -f 0; echo x > f", cwd=tmp_path)
+    assert proc.returncode == -signal.SIGXFSZ
 
 
 def test_cli_accepts_an_id_that_starts_with_a_dash(tmp_path: Path) -> None:
@@ -192,6 +196,21 @@ def test_cli_accepts_an_id_that_starts_with_a_dash(tmp_path: Path) -> None:
     argv = ["run", runs, "--id=-a", "--group=-g", "--timeout=30", "--", "true"]
     assert main(argv) == EXIT_OK
     assert main(["follow", runs, "--id=-a"]) == EXIT_OK
+
+
+def test_cli_runs_in_the_given_folder_and_follows_from_the_given_offsets(
+    tmp_path: Path,
+) -> None:
+    runs = tmp_path / "runs"
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    args = _run_args(runs, "cwd-1", f"--cwd={workdir}")
+    script = "pwd -P > where; printf abcdef; printf uvwxyz >&2"
+    assert main([*args, "sh", "-c", script]) == EXIT_OK
+    offsets = ("--stdout-from=2", "--stderr-from=3")
+    proc = _cli("follow", f"--runs={runs}", "--id=cwd-1", *offsets)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (EXIT_OK, b"cdef", b"xyz")
+    assert (workdir / "where").read_text().strip() == os.path.realpath(workdir)
 
 
 def test_unknown_ids_return_exit_5(tmp_path: Path) -> None:
@@ -401,11 +420,9 @@ def test_cli_exec_cwd_and_missing_executable(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     assert Path(proc.stdout.strip()).resolve() == workdir.resolve()
 
-    assert (
-        main(["exec", "--cwd", str(tmp_path / "missing"), "--", sys.executable])
-        == EXIT_REFUSED
-    )
-    assert main(["exec", "--", "/nonexistent-binary-sandbox-exec"]) == EXIT_REFUSED
+    missing = str(tmp_path / "missing")
+    assert _cli("exec", "--cwd", missing, "--", "true").returncode == EXIT_REFUSED
+    assert _cli("exec", "--", missing).returncode == EXIT_REFUSED
 
 
 def test_cli_list_returns_only_active_runs(

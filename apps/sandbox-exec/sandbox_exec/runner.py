@@ -8,10 +8,12 @@ import errno
 import fcntl
 import hashlib
 import hmac
+import io
 import json
 import math
 import os
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -307,28 +309,21 @@ def build_command_env(
         if exc.errno not in _ABSENT_ERRNOS:
             raise
     else:
-        try:
-            with os.fdopen(fd, "rb") as fh:
-                raw = json.loads(fh.read().decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Invalid env file {target_env_file}") from exc
+        with os.fdopen(fd, "rb") as fh:
+            raw = json.loads(fh.read().decode("utf-8"))
         if not isinstance(raw, dict):
             raise TypeError(f"Invalid env file {target_env_file}: expected object")
         for key, value in raw.items():
-            if isinstance(key, str) and isinstance(value, str):
+            if isinstance(value, str):
                 merged[key] = value
     if env_overrides:
         merged.update(env_overrides)
     return merged
 
 
-def cleanup_abandoned_staging(
-    runs_dir: Path,
-    *,
-    max_age_seconds: float = ABANDONED_STAGING_MAX_AGE_SECONDS,
-) -> None:
-    """Remove .staging-* folders older than max_age_seconds that no `run` still holds."""
-    cutoff = time.time() - max_age_seconds
+def cleanup_abandoned_staging(runs_dir: Path) -> None:
+    """Remove old .staging-* folders that no `run` still holds."""
+    cutoff = time.time() - ABANDONED_STAGING_MAX_AGE_SECONDS
     with os.scandir(runs_dir) as entries:
         for entry in entries:
             if not entry.name.startswith(".staging-"):
@@ -366,7 +361,8 @@ def _resolve_tar_member_target(
     ):
         return (False, None)
     parts = PurePosixPath(raw_name).parts
-    if ".." in parts:
+    # The limit on depth also keeps resolve() from walking an endless path.
+    if ".." in parts or len(parts) > MAX_UPLOAD_ENTRIES:
         return (False, None)
     if not parts:
         return (True, None) if member.isdir() else (False, None)
@@ -425,6 +421,8 @@ def _validate_and_extract_tar(
     files_root = files_dir.resolve()
     total_members = 0
     total_bytes = 0
+    # Also holds the folders that are only named in the path of another member.
+    paths: set[Path] = set()
     try:
         with tarfile.open(tar_path, mode="r:") as tf:
             end_offset = tf.offset
@@ -441,6 +439,10 @@ def _validate_and_extract_tar(
                 if not ok:
                     return False
                 if target is not None:
+                    relative = target.relative_to(files_dir)
+                    paths.update((relative, *relative.parents[:-1]))
+                    if len(paths) > MAX_UPLOAD_ENTRIES:
+                        return False
                     if member.isdir():
                         target.mkdir(mode=0o700, parents=True, exist_ok=True)
                     elif not _extract_regular_member(tf, member, target):
@@ -744,32 +746,30 @@ class _ProcessTree:
             _signal_pid(pid, sig)
         return frozenset(targets)
 
-    def terminate(self, grace_seconds: float, on_tick: Callable[[], None]) -> None:
-        """SIGTERM, then SIGKILL until nothing is left. Returns only when all is gone."""
+    def terminate(
+        self, grace_seconds: float, wait: Callable[[float], None] = time.sleep
+    ) -> None:
+        """SIGTERM, then SIGKILL until nothing is left. Returns only when all is gone.
+
+        wait gets the longest time in seconds that it may take.
+        """
         self.reap()
         if self.gone:
             return
         # The second pass reaches what was forked during the first. Later processes may
         # be clean-up commands of a SIGTERM handler, which get the grace period too.
         self._signal_all(signal.SIGTERM, skip=self._signal_all(signal.SIGTERM))
-        deadline = time.monotonic() + max(0.0, grace_seconds)
+        deadline = time.monotonic() + grace_seconds
         while not self.gone and time.monotonic() < deadline:
-            on_tick()
-            time.sleep(_POLL_SECONDS)
+            wait(_POLL_SECONDS)
             self.reap()
         next_pass = 0.0
         while not self.gone:
             if time.monotonic() >= next_pass:
                 self._signal_all(signal.SIGKILL)
                 next_pass = time.monotonic() + _SCAN_INTERVAL_SECONDS
-            on_tick()
-            time.sleep(_POLL_SECONDS)
+            wait(_POLL_SECONDS)
             self.reap()
-
-
-def _read_spec_fd(spec_r: int) -> dict[str, Any]:
-    with os.fdopen(spec_r, "rb") as fh:
-        return dict(json.loads(fh.read()))
 
 
 class _Capture:
@@ -830,24 +830,27 @@ def _supervise_child(
 
     When it returns, no process of the command is left.
     """
-
-    def drain_all() -> None:
-        for capture in captures:
-            capture.drain()
-
     stopped: str | None = None
     deadline = time.monotonic() + timeout_s
     with selectors.DefaultSelector() as sel:
         for capture in captures:
             os.set_blocking(capture.pipe_fd, False)
             sel.register(capture.pipe_fd, selectors.EVENT_READ, capture)
+
+        def drain_ready(timeout: float) -> None:
+            """Wait for output for at most timeout seconds, and save it."""
+            for key, _ in sel.select(timeout):
+                key.data.drain()
+                if not key.data.open:
+                    sel.unregister(key.fd)
+
         while True:
             if is_cancelled():
                 stopped = "cancelled"
                 break
             tree.reap()
             if tree.child_rc is not None:
-                drain_all()
+                drain_ready(0.0)
                 if not any(capture.open for capture in captures):
                     break
             if time.monotonic() >= deadline:
@@ -855,13 +858,9 @@ def _supervise_child(
                 break
             if any(capture.write_error for capture in captures):
                 break
-            wait_for = min(0.05, max(0.0, deadline - time.monotonic()))
-            for key, _ in sel.select(timeout=wait_for):
-                key.data.drain()
-                if not key.data.open:
-                    sel.unregister(key.fd)
+            drain_ready(min(0.05, max(0.0, deadline - time.monotonic())))
 
-    tree.terminate(cancel_grace, drain_all)
+        tree.terminate(cancel_grace, drain_ready)
     for capture in captures:
         capture.finish()
         if capture.write_error is not None:
@@ -888,7 +887,8 @@ def supervise_main(argv: Sequence[str] | None = None) -> int:
     # If the caller ignored SIGCHLD, the kernel would drop the command's exit code.
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     _set_child_subreaper()
-    spec = _read_spec_fd(spec_r)
+    with os.fdopen(spec_r, "rb") as fh:
+        spec: dict[str, Any] = json.loads(fh.read())
     dir_fd = os.open(run_dir, _DIR_FLAGS)
     stdout_fd = _open_regular(dir_fd, "stdout", os.O_WRONLY)
     stderr_fd = _open_regular(dir_fd, "stderr", os.O_WRONLY)
@@ -945,7 +945,7 @@ def supervise_main(argv: Sequence[str] | None = None) -> int:
             is_cancelled=is_cancelled,
         )
     finally:
-        tree.terminate(spec["cancel_grace"], lambda: None)
+        tree.terminate(spec["cancel_grace"])
 
     child_rc = tree.child_rc
     assert child_rc is not None
@@ -1018,6 +1018,19 @@ def _copy_available(fd: int, sink: BinaryIO, max_chunks: int | None) -> bool:
     return True
 
 
+def _raise_if_reader_is_gone(sinks: Sequence[BinaryIO]) -> None:
+    """Raise BrokenPipeError for a closed pipe, which a silent command would hide."""
+    poller = select.poll()
+    for sink in sinks:
+        try:
+            # Linux reports a closed reader even when no event is asked for.
+            poller.register(sink.fileno(), 0)
+        except io.UnsupportedOperation:
+            continue
+    if any(event & (select.POLLERR | select.POLLHUP) for _, event in poller.poll(0)):
+        raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE))
+
+
 def follow_run(
     runs_dir: Path,
     run_id: str,
@@ -1054,6 +1067,7 @@ def follow_run(
             if finished:
                 return EXIT_OK
             if all(caught_up):
+                _raise_if_reader_is_gone([sink for _, sink in streams])
                 time.sleep(_POLL_SECONDS)
     finally:
         for fd, _ in streams:

@@ -15,7 +15,7 @@ Identifiers (`--id`, `--group`) must match `^[A-Za-z0-9_-]{1,64}$`. Write one th
 | `run --id ID --group G --timeout S [--cwd DIR] [--env NAME=VALUE]... [--max-output BYTES] [--files-bytes N --files-sha256 H] [--runs DIR] -- CMD...` | Starts `CMD` once in its own session and returns immediately. A repeat of `ID` starts nothing. With `--files-bytes` and `--files-sha256`, first reads a tar stream of that exact size and SHA-256 from stdin into `<runs>/<id>/files/`. | `0` started, `3` already exists, `4` refused, `6` upload incomplete, `8` failed. After `4`, `6` and `8`, `ID` is free again |
 | `follow --id ID [--stdout-from N] [--stderr-from N] [--runs DIR]` | Streams saved output from the given byte offsets and then live output until the command ends. Writes nothing else to stdout or stderr. | `0` ended, `4` refused, `5` unknown id, `8` failed |
 | `status --id ID [--runs DIR]` | Prints the `CommandResult` JSON on stdout once the command has ended or been lost. | `0` ended or lost, `4` refused, `5` unknown id, `7` still running, `8` failed |
-| `cancel (--id ID \| --group G) [--runs DIR]` | Asks the supervisor of each run to end it, and waits up to 30 seconds. | `0` gone, `4` refused, `5` unknown, `8` not confirmed: processes may be left |
+| `cancel (--id ID \| --group G) [--runs DIR]` | Asks the supervisor of each run to end it, and waits up to 30 seconds. A `run` that still reads its upload does not count as a run yet and can start afterwards, so end it first. | `0` gone, `4` refused, `5` unknown, `8` not confirmed: processes may be left |
 | `list [--runs DIR]` | Prints currently running commands as a JSON array of `{"id", "group", "started_at"}`. A run whose folder cannot be read is listed too, with an empty group and start. | `0`, `8` failed |
 | `exec [--cwd DIR] [--env NAME=VALUE]... -- CMD...` | Applies `/opt/agent-director/env.json` (when present) and `--env`, then replaces the process with `CMD`. | `CMD`'s exit code (`4` if refused) |
 | `version` | Prints helper version and protocol metadata as JSON. | `0` |
@@ -40,7 +40,7 @@ Other processes in the sandbox can see the arguments of `sandbox-exec`, so `--en
 
 - `--max-output` defaults to 64 MiB per stream (`stdout` and `stderr` independently). Output beyond the limit is discarded while the command continues running, and the result marks `stdout_truncated` / `stderr_truncated` / `truncated`. A `lost` run is always marked as truncated.
 - Close stdin after the tar stream: `run` waits for its end, to refuse a stream that is too long.
-- Tar uploads are uncompressed and capped at 64 MiB and 1,000 archive entries (files and directories). Absolute paths, `..` traversal, symlinks, hardlinks, FIFOs, device nodes and archives that are damaged or lack their end marker are refused.
+- Tar uploads are uncompressed and capped at 64 MiB and 1,000 files and directories, counting those that only a path names. Absolute paths, `..` traversal, symlinks, hardlinks, FIFOs, device nodes and archives that are damaged or lack their end marker are refused.
 - Staging directories that an interrupted `run` left behind are removed by later `run` invocations after an hour. Finished runs are never removed; they last as long as the volume.
 
 ## Files

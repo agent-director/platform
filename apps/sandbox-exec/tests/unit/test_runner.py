@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from sandbox_exec import runner
 from sandbox_exec.runner import (
     DEFAULT_CANCEL_GRACE_SECONDS,
     DEFAULT_CANCEL_WAIT_SECONDS,
@@ -34,6 +35,7 @@ from sandbox_exec.runner import (
     EXIT_STILL_RUNNING,
     EXIT_UNKNOWN,
     EXIT_UPLOAD_INCOMPLETE,
+    MAX_UPLOAD_ENTRIES,
     build_command_env,
     cancel_run,
     cleanup_abandoned_staging,
@@ -44,6 +46,10 @@ from sandbox_exec.runner import (
 )
 
 FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "command_results.json"
+_LINUX_TREES = pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="descendant tracking requires Linux /proc and PR_SET_CHILD_SUBREAPER",
+)
 
 
 def _make_tar(entries: list[tuple[str, bytes]]) -> bytes:
@@ -285,7 +291,7 @@ def test_abandoned_staging_cleanup(tmp_path: Path) -> None:
 
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        cleanup_abandoned_staging(runs_dir, max_age_seconds=3600)
+        cleanup_abandoned_staging(runs_dir)
     finally:
         os.close(lock_fd)
 
@@ -308,7 +314,6 @@ def test_abandoned_staging_cleanup(tmp_path: Path) -> None:
         "too_many_dirs",
         "duplicate_entry",
         "compressed_tar",
-        "too_large",
     ],
 )
 def test_malicious_or_oversized_tar_refused(tmp_path: Path, tar_builder: str) -> None:
@@ -369,14 +374,9 @@ def test_malicious_or_oversized_tar_refused(tmp_path: Path, tar_builder: str) ->
             info = tarfile.TarInfo(name="ok.txt")
             info.size = 2
             tf.addfile(info, io.BytesIO(b"hi"))
-        elif tar_builder == "too_large":
-            info = tarfile.TarInfo(name="big.bin")
-            info.size = 1024
-            tf.addfile(info, io.BytesIO(b"a" * 1024))
 
     tar_bytes = buf.getvalue()
     digest = hashlib.sha256(tar_bytes).hexdigest()
-    max_upload_bytes = 512 if tar_builder == "too_large" else 64 * 1024 * 1024
 
     code = run_command(
         runs_dir=runs_dir,
@@ -387,7 +387,6 @@ def test_malicious_or_oversized_tar_refused(tmp_path: Path, tar_builder: str) ->
         files_bytes=len(tar_bytes),
         files_sha256=digest,
         stdin_stream=io.BytesIO(tar_bytes),
-        max_upload_bytes=max_upload_bytes,
     )
     assert code == EXIT_REFUSED
     assert not (runs_dir / "bad-tar").exists()
@@ -569,7 +568,7 @@ def test_follow_resume_from_offset_delivers_every_byte_once(tmp_path: Path) -> N
         [
             sys.executable,
             "-m",
-            "sandbox_exec",
+            "sandbox_exec.cli",
             "follow",
             "--runs",
             str(runs_dir),
@@ -735,7 +734,7 @@ os.kill = guarded_kill
 os.killpg = forbidden_killpg
 
 tree = _ProcessTree(child.pid)
-tree.terminate(0.2, lambda: None)
+tree.terminate(0.2)
 assert tree.gone and tree.child_rc == -signal.SIGKILL
 print(json.dumps({{"child_pid": child.pid, "calls": calls}}))
 """
@@ -778,10 +777,7 @@ def test_cancel_finished_run_does_not_signal_stale_pid(
     assert cancel_run(runs_dir, group="grp-done") == EXIT_OK
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux",
-    reason="descendant tracking requires Linux /proc and PR_SET_CHILD_SUBREAPER",
-)
+@_LINUX_TREES
 def test_cancel_ends_grandchild_and_double_forked_session_leader(
     tmp_path: Path,
 ) -> None:
@@ -1398,12 +1394,14 @@ def test_no_free_file_descriptor_is_never_reported_as_an_ended_run(
 
 
 def test_cancel_drains_large_cleanup_output_during_grace_period(tmp_path: Path) -> None:
+    """At one pipe buffer per poll interval, this much output would outlast the grace."""
+    size = 64 * 1024 * 1024
     runs_dir = tmp_path / "runs"
     ready = tmp_path / "ready"
     script = (
         "import pathlib, signal, sys, time\n"
         "def on_term(_s, _f):\n"
-        "    sys.stdout.buffer.write(b'Z' * (256 * 1024))\n"
+        f"    for _ in range({size // 65536}): sys.stdout.buffer.write(b'Z' * 65536)\n"
         "    sys.stdout.buffer.flush()\n"
         "    sys.exit(0)\n"
         "signal.signal(signal.SIGTERM, on_term)\n"
@@ -1417,23 +1415,19 @@ def test_cancel_drains_large_cleanup_output_during_grace_period(tmp_path: Path) 
             group="grp-drain",
             timeout=30.0,
             command=[sys.executable, "-c", script],
-            cancel_grace=5.0,
+            cancel_grace=2.0,
         )
         == EXIT_OK
     )
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 15.0
     while not ready.exists() and time.monotonic() < deadline:
         time.sleep(0.02)
     assert ready.exists()
 
-    start = time.monotonic()
     assert cancel_run(runs_dir, run_id="drain-grace-1") == EXIT_OK
-    elapsed = time.monotonic() - start
-    # Should finish cleanly well before the 5.0s grace period expires.
-    assert elapsed < 3.0
     res = _wait_for_status(runs_dir, "drain-grace-1")
     assert res["status"] == "cancelled"
-    assert res["stdout_bytes"] == 256 * 1024
+    assert res["stdout_bytes"] == size
 
 
 def test_follow_rejects_oversized_and_negative_offsets_and_resumes_stderr(
@@ -1870,6 +1864,9 @@ def test_a_fifo_in_a_run_folder_blocks_no_call(
     runs_dir = tmp_path / "runs"
     assert _start(runs_dir, "fifo-1", "pass") == EXIT_OK
     _wait_for_status(runs_dir, "fifo-1")
+    # result.json comes before the supervisor releases its lock.
+    with open(runs_dir / "fifo-1" / "runner.lock", "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
     (runs_dir / "fifo-1" / "result.json").unlink()
     (runs_dir / "fifo-1" / name).unlink(missing_ok=True)
     os.mkfifo(runs_dir / "fifo-1" / name)
@@ -2012,6 +2009,7 @@ def _broken_archives() -> dict[str, bytes]:
         "damaged second header": bytes(bad_header),
         "cut second header": two_files[: 1024 + 300],
         "cut before the end marker": two_files[:2048],
+        "half an end marker": two_files[: 2048 + 512],
         "data after the end marker": two_files + b"x" * 512,
         "chained pax headers": pax_block * 3000,
         "declares more than it holds": _sparse_tar(100 * 1024 * 1024),
@@ -2125,10 +2123,7 @@ def test_ended_orphans_do_not_pile_up_while_the_command_runs(tmp_path: Path) -> 
     assert cancel_run(runs_dir, run_id="orphans-1") == EXIT_OK
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux",
-    reason="descendant tracking requires Linux /proc and PR_SET_CHILD_SUBREAPER",
-)
+@_LINUX_TREES
 def test_cancel_outlasts_a_command_that_keeps_forking(tmp_path: Path) -> None:
     """Each process replaces itself, in a new session, so no list of PIDs stays right."""
     runs_dir = tmp_path / "runs"
@@ -2150,3 +2145,300 @@ def test_cancel_outlasts_a_command_that_keeps_forking(tmp_path: Path) -> None:
     size = log.stat().st_size
     time.sleep(0.3)
     assert log.stat().st_size == size
+
+
+def _dead_run(runs_dir: Path, run_id: str) -> Path:
+    """A run folder whose supervisor is gone without a result."""
+    run_dir = runs_dir / run_id
+    run_dir.mkdir(parents=True)
+    for name in ("stdout", "stderr", "runner.lock", "cancel.armed"):
+        (run_dir / name).touch()
+    return run_dir
+
+
+def test_follow_ends_when_the_supervisor_has_died(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    (_dead_run(runs_dir, "dead-2") / "stdout").write_bytes(b"saved")
+    proc = subprocess.run(
+        [
+            *(sys.executable, "-m", "sandbox_exec.cli", "follow"),
+            *(f"--runs={runs_dir}", "--id=dead-2"),
+        ],
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    assert (proc.returncode, proc.stdout) == (EXIT_OK, b"saved")
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="only Linux reports a closed reader without a write",
+)
+def test_follow_of_a_silent_command_ends_when_its_reader_goes_away(
+    tmp_path: Path,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    assert _start(runs_dir, "silent-1", "import time; time.sleep(60)") == EXIT_OK
+    try:
+        with subprocess.Popen(
+            [
+                *(sys.executable, "-m", "sandbox_exec.cli", "follow"),
+                *(f"--runs={runs_dir}", "--id=silent-1"),
+            ],
+            stdout=subprocess.PIPE,
+        ) as follower:
+            assert follower.stdout is not None
+            with pytest.raises(subprocess.TimeoutExpired):
+                follower.wait(timeout=0.5)
+            follower.stdout.close()
+            try:
+                assert follower.wait(timeout=10) == EXIT_FAILED
+            finally:
+                follower.kill()
+    finally:
+        cancel_run(runs_dir, run_id="silent-1")
+
+
+def test_sigterm_to_the_supervisor_cancels_the_run(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    pid_file = tmp_path / "supervisor"
+    script = (
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(f'{{os.getppid()}}\\n')\n"
+        "time.sleep(60)\n"
+    )
+    assert _start(runs_dir, "term-1", script) == EXIT_OK
+    try:
+        os.kill(int(_wait_for_text(pid_file)), signal.SIGTERM)
+        assert _wait_for_status(runs_dir, "term-1")["status"] == "cancelled"
+    finally:
+        cancel_run(runs_dir, run_id="term-1")
+
+
+def test_the_exit_code_survives_a_caller_that_ignores_sigchld(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    before = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        assert _start(runs_dir, "chld-1", "raise SystemExit(3)") == EXIT_OK
+    finally:
+        signal.signal(signal.SIGCHLD, before)
+    assert _wait_for_status(runs_dir, "chld-1")["exit_code"] == 3
+
+
+def test_the_supervisor_and_the_command_lead_sessions_of_their_own(
+    tmp_path: Path,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    script = "import os\nfor pid in (os.getpid(), os.getppid()): print(os.getsid(pid) == pid)"
+    assert _start(runs_dir, "session-1", script) == EXIT_OK
+    _wait_for_status(runs_dir, "session-1")
+    assert (runs_dir / "session-1/stdout").read_text().split() == ["True", "True"]
+
+
+def test_a_linked_file_in_a_run_folder_is_not_read(tmp_path: Path) -> None:
+    run_dir = _dead_run(tmp_path / "runs", "linked-1")
+    other = tmp_path / "other"
+    other.write_text('{"status": "exited"}')
+    (run_dir / "result.json").symlink_to(other)
+    code, payload = status_run(tmp_path / "runs", "linked-1")
+    assert code == EXIT_OK and payload is not None
+    assert payload["status"] == "lost"
+    (run_dir / "result.json").unlink()
+
+    (run_dir / "stdout").unlink()
+    (run_dir / "stdout").symlink_to(other)
+    out = io.BytesIO()
+    with pytest.raises(OSError):
+        follow_run(
+            tmp_path / "runs", "linked-1", stdout_out=out, stderr_out=io.BytesIO()
+        )
+    assert out.getvalue() == b""
+
+
+def test_a_run_that_ends_during_the_status_call_is_not_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = _dead_run(tmp_path / "runs", "ending-1")
+    real_read = runner._read_json_in_dir
+    real_alive = runner._is_runner_alive
+
+    def finish() -> None:
+        (run_dir / "result.json").write_text('{"status": "exited"}')
+
+    def alive(dir_fd: int) -> bool:
+        finish()
+        return real_alive(dir_fd)
+
+    def read(dir_fd: int, name: str) -> dict[str, Any] | None:
+        data = real_read(dir_fd, name)
+        finish()
+        return data
+
+    monkeypatch.setattr(runner, "_is_runner_alive", alive)
+    monkeypatch.setattr(runner, "_read_json_in_dir", read)
+    assert status_run(tmp_path / "runs", "ending-1") == (EXIT_OK, {"status": "exited"})
+
+
+def test_two_callers_can_cancel_the_same_run(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    ready = tmp_path / "ready"
+    script = (
+        "import pathlib, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"pathlib.Path({str(ready)!r}).write_text('ready\\n')\n"
+        "time.sleep(60)\n"
+    )
+    assert _start(runs_dir, "twice-1", script, cancel_grace=1.0) == EXIT_OK
+    _wait_for_text(ready)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(cancel_run, runs_dir, run_id="twice-1")
+        while not (runs_dir / "twice-1/cancel.flag").exists():
+            assert not first.done()
+            time.sleep(0.01)
+        assert cancel_run(runs_dir, run_id="twice-1") == EXIT_OK
+        assert first.result() == EXIT_OK
+
+
+class _Unread(io.BytesIO):
+    def read(self, size: int | None = -1, /) -> bytes:  # pyrefly: ignore [missing-override-decorator]
+        raise AssertionError("the upload must not be read")
+
+
+def test_an_upload_that_is_declared_too_large_is_refused_unread(tmp_path: Path) -> None:
+    upload = {"files_sha256": "0" * 64, "stdin_stream": _Unread()}
+    options = {**upload, "files_bytes": 11, "max_upload_bytes": 10}
+    assert _start(tmp_path / "runs", "big-1", "pass", **options) == EXIT_REFUSED
+
+
+@pytest.mark.parametrize(
+    ("entries", "max_bytes", "accepted"),
+    [
+        ([("a", b"x" * 600), ("b", b"x" * 400)], 1000, True),
+        ([("a", b"x" * 600), ("b", b"x" * 401)], 1000, False),
+        ([(f"f{i}", b"") for i in range(MAX_UPLOAD_ENTRIES)], 0, True),
+        ([(f"d/f{i}", b"") for i in range(MAX_UPLOAD_ENTRIES - 1)], 0, True),
+        ([(f"d/f{i}", b"") for i in range(MAX_UPLOAD_ENTRIES)], 0, False),
+        ([("d/" * MAX_UPLOAD_ENTRIES + "f", b"")], 0, False),
+    ],
+    ids=["size", "size+1", "files", "files in folder", "files in folder+1", "deep"],
+)
+def test_upload_limits_are_exact(
+    tmp_path: Path, entries: list[tuple[str, bytes]], max_bytes: int, accepted: bool
+) -> None:
+    tar_path = tmp_path / "upload.tar"
+    tar_path.write_bytes(_make_tar(entries))
+    files_dir = tmp_path / "files"
+    files_dir.mkdir()
+    result = runner._validate_and_extract_tar(tar_path, files_dir, max_bytes=max_bytes)
+    assert result is accepted
+
+
+def test_output_and_id_of_exactly_the_limit_are_complete(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    run_id = "a" * 64
+    script = "import os; os.write(1, b'x' * 10)"
+    assert _start(runs_dir, run_id, script, max_output=10) == EXIT_OK
+    result = _wait_for_status(runs_dir, run_id)
+    assert (result["stdout_bytes"], result["truncated"]) == (10, False)
+
+
+@_LINUX_TREES
+def test_a_process_name_with_a_parenthesis_hides_no_descendant(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    ready = tmp_path / "ready"
+    child = (
+        "import os, pathlib, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pathlib.Path('/proc/self/comm').write_text('a) b')\n"
+        f"pathlib.Path({str(ready)!r}).write_text('ready\\n')\n"
+        "time.sleep(60)\n"
+    )
+    script = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True)\n"
+        "time.sleep(60)\n"
+    )
+    assert _start(runs_dir, "paren-1", script) == EXIT_OK
+    _wait_for_text(ready)
+    assert cancel_run(runs_dir, run_id="paren-1", wait_seconds=15) == EXIT_OK
+
+
+@_LINUX_TREES
+def test_a_clean_up_command_of_a_sigterm_handler_can_finish(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    ready = tmp_path / "ready"
+    script = (
+        "import pathlib, signal, subprocess, sys, time\n"
+        "def on_term(_s, _f):\n"
+        "    subprocess.run(['sh', '-c', 'sleep 0.5; echo cleaned'])\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        f"pathlib.Path({str(ready)!r}).write_text('ready\\n')\n"
+        "time.sleep(60)\n"
+    )
+    assert _start(runs_dir, "clean-1", script, cancel_grace=10.0) == EXIT_OK
+    _wait_for_text(ready)
+    assert cancel_run(runs_dir, run_id="clean-1") == EXIT_OK
+    assert (runs_dir / "clean-1/stdout").read_text() == "cleaned\n"
+
+
+@_LINUX_TREES
+def test_a_process_left_behind_gets_the_grace_period(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    ready = tmp_path / "ready"
+    cleaned = tmp_path / "cleaned"
+    child = (
+        "import pathlib, signal, sys, time\n"
+        "def on_term(_s, _f):\n"
+        "    time.sleep(0.3)\n"
+        f"    pathlib.Path({str(cleaned)!r}).touch()\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        f"pathlib.Path({str(ready)!r}).touch()\n"
+        "time.sleep(60)\n"
+    )
+    script = (
+        "import pathlib, subprocess, sys, time\n"
+        "null = subprocess.DEVNULL\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], stdout=null, stderr=null)\n"
+        f"while not pathlib.Path({str(ready)!r}).exists(): time.sleep(0.02)\n"
+    )
+    assert _start(runs_dir, "left-1", script, cancel_grace=10.0) == EXIT_OK
+    assert _wait_for_status(runs_dir, "left-1", timeout=30)["status"] == "exited"
+    assert cleaned.exists()
+
+
+@_LINUX_TREES
+def test_sigkill_is_repeated_for_a_process_that_a_scan_missed() -> None:
+    """In a process of its own, because it becomes the reaper of everything below it."""
+    driver = f"""
+import signal, subprocess, sys
+sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+from sandbox_exec import runner
+runner._set_child_subreaper()
+grandchild = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(flush=True); time.sleep(60)"
+child = subprocess.Popen(
+    [sys.executable, "-c", f"import subprocess, sys; subprocess.run([sys.executable, '-c', {{grandchild!r}}])"],
+    stdout=subprocess.PIPE,
+)
+child.stdout.readline()
+real_scan = runner._descendant_pids
+scans = []
+def scan(pid):
+    scans.append(pid)
+    # Two scans for SIGTERM, and the first one for SIGKILL.
+    return [] if len(scans) <= 3 else real_scan(pid)
+runner._descendant_pids = scan
+tree = runner._ProcessTree(child.pid)
+tree.terminate(0.0)
+print(tree.gone, len(scans) > 3)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", driver],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.stdout.split() == ["True", "True"], proc.stderr
