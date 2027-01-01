@@ -1543,12 +1543,17 @@ def _row_to_stored_event(row: Mapping[Any, Any]) -> StoredRunEvent:
     )
 
 
+def is_autocommit(connection: Connection) -> bool:
+    """Whether each statement commits on its own, which also drops its row locks."""
+    driver = cast("Any", connection.connection.driver_connection)
+    return connection.get_execution_options().get(
+        "isolation_level"
+    ) == "AUTOCOMMIT" or bool(getattr(driver, "autocommit", False))
+
+
 def _require_transactional_connection(connection: Connection, operation: str) -> None:
     """Refuse AUTOCOMMIT connections on multi-statement or row-locked writes."""
-    driver = cast("Any", connection.connection.driver_connection)
-    if connection.get_execution_options().get("isolation_level") == "AUTOCOMMIT" or (
-        getattr(driver, "autocommit", False)
-    ):
+    if is_autocommit(connection):
         raise RuntimeError(
             f"{operation} requires a transactional connection, not AUTOCOMMIT"
         )
