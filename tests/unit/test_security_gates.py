@@ -5557,8 +5557,13 @@ def _mise_env_for_cache_vars(
     tmp_path: Path, names: tuple[str, ...], ci: str | None, xdg: str | None
 ) -> tuple[Path, dict[str, str]]:
     mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
+    tables = {"vars": mise["vars"], "env": {k: mise["env"][k] for k in names}}
     (tmp_path / "mise.toml").write_text(
-        "[env]\n" + "".join(f"{k} = {json.dumps(mise['env'][k])}\n" for k in names),
+        "".join(
+            f"[{table}]\n"
+            + "".join(f"{k} = {json.dumps(v)}\n" for k, v in entries.items())
+            for table, entries in tables.items()
+        ),
         encoding="utf-8",
     )
     env = {
@@ -5586,24 +5591,6 @@ def _mise_env_for_cache_vars(
     )
     root = tmp_path.resolve() if ci == "true" else tmp_path
     return root, json.loads(result.stdout)
-
-
-@pytest.mark.parametrize(
-    ("ci", "xdg", "base"),
-    [
-        (None, "xdg", "xdg/agent-director-platform"),
-        (None, None, ".cache/agent-director-platform"),
-        (None, "", ".cache/agent-director-platform"),
-        ("false", "xdg", "xdg/agent-director-platform"),
-        ("true", "xdg", ".cache"),
-    ],
-)
-def test_go_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci(
-    tmp_path: Path, ci: str | None, xdg: str | None, base: str
-) -> None:
-    root, found = _mise_env_for_cache_vars(tmp_path, ("GOMODCACHE", "GOCACHE"), ci, xdg)
-    assert Path(found["GOMODCACHE"]) == root / base / "go/mod"
-    assert Path(found["GOCACHE"]) == root / base / "go/build"
 
 
 def test_go_is_locked_for_every_platform() -> None:
@@ -5915,12 +5902,14 @@ def test_image_exceptions_changes_no_issue_without_a_full_report(
         ("true", "xdg", ".cache"),
     ],
 )
-def test_uv_and_pnpm_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci(
+def test_shared_caches_are_used_by_local_worktrees_and_stay_in_the_workspace_in_ci(
     tmp_path: Path, ci: str | None, xdg: str | None, base: str
 ) -> None:
     root, found = _mise_env_for_cache_vars(
         tmp_path,
         (
+            "GOMODCACHE",
+            "GOCACHE",
             "UV_CACHE_DIR",
             "UV_LINK_MODE",
             "pnpm_config_store_dir",
@@ -5931,6 +5920,8 @@ def test_uv_and_pnpm_caches_are_shared_by_local_worktrees_and_stay_in_the_worksp
         ci,
         xdg,
     )
+    assert Path(found["GOMODCACHE"]) == root / base / "go/mod"
+    assert Path(found["GOCACHE"]) == root / base / "go/build"
     assert Path(found["UV_CACHE_DIR"]) == root / base / "uv"
     assert found["UV_LINK_MODE"] == (
         "clone" if sys.platform == "darwin" or ci == "true" else "copy"
@@ -6032,3 +6023,53 @@ def test_shared_uv_cache_isolates_venv_edits_across_worktrees(tmp_path: Path) ->
     assert second.stat().st_nlink == 1
     first.write_text("VALUE = 999\n", encoding="utf-8")
     assert second.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_shared_pnpm_store_isolates_dependency_edits_across_worktrees(
+    tmp_path: Path,
+) -> None:
+    mise_dir = tmp_path / "mise"
+    mise_dir.mkdir()
+    method = "pnpm_config_package_import_method"
+    _, found = _mise_env_for_cache_vars(mise_dir, (method,), None, None)
+
+    with tarfile.open(tmp_path / "demo.tgz", "w:gz") as tarball:
+        for name, text in (
+            ("package.json", '{"name": "demo", "version": "0.1.0"}'),
+            ("index.js", "module.exports = 1\n"),
+        ):
+            info = tarfile.TarInfo(f"package/{name}")
+            info.size = len(text)
+            tarball.addfile(info, io.BytesIO(text.encode()))
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.lower().startswith(("pnpm_", "npm_config_", "xdg_"))
+    } | {
+        "HOME": str(tmp_path / "home"),
+        "pnpm_config_store_dir": str(tmp_path / "store"),
+        method: found[method],
+    }
+
+    pnpm = _tool_binary("pnpm")
+    installed: list[Path] = []
+    for name in ("p1", "p2"):
+        project = tmp_path / name
+        project.mkdir()
+        (project / "package.json").write_text(
+            '{"dependencies": {"demo": "file:../demo.tgz"}}', encoding="utf-8"
+        )
+        subprocess.run(
+            [pnpm, "install", "--offline", "--ignore-workspace"],
+            cwd=project,
+            env=env,
+            check=True,
+        )
+        installed.append(project / "node_modules/demo/index.js")
+
+    first, second = installed
+    assert first.stat().st_nlink == 1
+    assert second.stat().st_nlink == 1
+    first.write_text("module.exports = 999\n", encoding="utf-8")
+    assert second.read_text(encoding="utf-8") == "module.exports = 1\n"
