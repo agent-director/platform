@@ -28,7 +28,6 @@ from agent_director_db.backup_types import (
     BackupConfigError,
     BackupSetError,
     BackupTimeoutError,
-    BackupUploadError,
     BackupVerificationError,
     UploadProof,
 )
@@ -220,6 +219,7 @@ class ProbeReport:
     read_key_list_versions: ProbeStep | None
     read_key_get_v1: ProbeStep | None
     read_key_saw_v1: bool | None
+    read_key_get_retention: ProbeStep | None
     object_lock: str
     recommended_proof: str
     passed: bool
@@ -248,7 +248,8 @@ def _read_credential_file(directory: Path, name: str) -> str:
         value = data.decode("utf-8").removesuffix("\n")
     except UnicodeDecodeError:
         value = ""
-    if not value or not value.isprintable():
+    # botocore puts the access key into a header and names a character it cannot send.
+    if not value or not value.isascii() or not value.isprintable():
         raise BackupConfigError(f"{path} must hold one line of printable text")
     return value
 
@@ -435,7 +436,6 @@ def upload_set(
             conn,
             client=client,
             proof=profile.proof,
-            if_none_match=False,
             storage_class=profile.storage_class,
             max_single_put_bytes=profile.max_single_put_bytes,
             connect_timeout_s=profile.connect_timeout_s,
@@ -444,7 +444,7 @@ def upload_set(
         for item in verified_files:
             folder.require()
             key = f"{target.prefix}{item.entry.name}"
-            outcome, attempt_used = backup.upload_with_retries(
+            backup.upload_with_retries(
                 writer,
                 folder.path / item.entry.name,
                 key,
@@ -456,11 +456,6 @@ def upload_set(
                 dir_fd=folder.fd,
                 expected_stat=item.stat_key,
             )
-            if outcome is backup.PutOutcome.ALREADY_EXISTS:
-                raise BackupUploadError(
-                    f"upload of {key} returned 412 PreconditionFailed on attempt "
-                    f"{attempt_used}; refusing to treat an unverified 412 as success"
-                )
             uploaded_keys.append(key)
         uploads.append(
             TargetUpload(
@@ -806,26 +801,59 @@ def _probe_overwrite_and_delete(
     return overwrite_put, delete_by_name
 
 
-def _classify_object_lock(got: Any, *, now: datetime) -> str:
-    if not isinstance(got, dict):
+# What S3 servers answer for an object without retention, or a bucket without a lock.
+_NO_LOCK_CODES = frozenset(
+    {
+        "InvalidRequest",
+        "NoSuchObjectLockConfiguration",
+        "ObjectLockConfigurationNotFoundError",
+    }
+)
+
+
+def _classify_retention(retention: Any, *, now: datetime) -> str:
+    """``compliance``, ``governance``, ``expired``, or ``missing``."""
+    fields = retention if isinstance(retention, dict) else {}
+    mode = fields.get("Mode")
+    retain_until = fields.get("RetainUntilDate")
+    if mode not in ("COMPLIANCE", "GOVERNANCE") or not isinstance(
+        retain_until, datetime
+    ):
         return "missing"
-    mode = got.get("ObjectLockMode")
-    retain_until = got.get("ObjectLockRetainUntilDate")
-    if not isinstance(mode, str) or not isinstance(retain_until, datetime):
-        return "missing"
-    retain_utc = (
-        retain_until.replace(tzinfo=UTC)
-        if retain_until.tzinfo is None
-        else retain_until.astimezone(UTC)
+    if retain_until.tzinfo is None:
+        retain_until = retain_until.replace(tzinfo=UTC)
+    return str(mode).lower() if retain_until > now else "expired"
+
+
+def _probe_object_lock(
+    ctx: _ProbeContext,
+    read_credentials: S3Credentials,
+    v1_key: str,
+    v1_version_id: str | None,
+) -> tuple[ProbeStep, str]:
+    """Read the retention that the bucket's default lock gave the ``v1`` version.
+
+    Only an answer from the server counts as a measurement: a key that may not
+    read retention gives ``not_measured``, never ``missing``.
+    """
+    if v1_version_id is None:
+        return ProbeStep(status="skipped_no_version_id"), "not_measured"
+    try:
+        with ctx.client(read_credentials, "read_key_get_retention") as client:
+            resp = client.get_object_retention(
+                Bucket=ctx.bucket, Key=v1_key, VersionId=v1_version_id
+            )
+    except BackupTimeoutError:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- probe classifies the missing lock
+        step = _denied_step(exc)
+        if step.error_code in _NO_LOCK_CODES:
+            return replace(step, status="no_lock"), "missing"
+        return step, "not_measured"
+    return (
+        ProbeStep(status="ok", http_status=_response_http_status(resp)),
+        _classify_retention(resp.get("Retention"), now=datetime.now(UTC)),
     )
-    if retain_utc <= now:
-        return "missing"
-    normalized = mode.upper()
-    if normalized == "COMPLIANCE":
-        return "compliance"
-    if normalized == "GOVERNANCE":
-        return "governance"
-    return "missing"
 
 
 def _probe_read_key_v1(
@@ -835,7 +863,7 @@ def _probe_read_key_v1(
     v1_key: str,
     v1_version_id: str | None,
     v1_payload: bytes,
-) -> tuple[ProbeStep, ProbeStep, bool, str]:
+) -> tuple[ProbeStep, ProbeStep, bool]:
     try:
         with ctx.client(read_credentials, "read_key_list_versions") as client:
             listed = client.list_object_versions(
@@ -857,7 +885,7 @@ def _probe_read_key_v1(
         list_step = _error_step(exc)
 
     if v1_version_id is None:
-        return list_step, ProbeStep(status="skipped_no_version_id"), False, "missing"
+        return list_step, ProbeStep(status="skipped_no_version_id"), False
 
     try:
         with ctx.client(read_credentials, "read_key_get_v1") as client:
@@ -866,16 +894,15 @@ def _probe_read_key_v1(
             )
             data = _read_bounded_body(got.get("Body"), len(v1_payload) + 1)
         exact = data == v1_payload
-        object_lock = _classify_object_lock(got, now=datetime.now(UTC))
         get_step = ProbeStep(
             status="ok" if exact else "mismatch",
             http_status=_response_http_status(got),
         )
-        return list_step, get_step, saw_v1 and exact, object_lock
+        return list_step, get_step, saw_v1 and exact
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
-        return list_step, _error_step(exc), False, "not_measured"
+        return list_step, _error_step(exc), False
 
 
 def probe_target(
@@ -893,10 +920,15 @@ def probe_target(
 ) -> ProbeReport:
     """Measure an S3 target's checksum, conditional-put, and lock behaviour.
 
-    Run ONLY against a throwaway bucket (e.g. 1-day Object Lock). All list calls
-    are scoped to ``Prefix=probe-<UTC>-<8 hex>/`` with ``MaxKeys=10``, and the
-    returned report never contains credentials, raw responses, ``str(exc)``, or
-    object payload bytes.
+    Run ONLY against a throwaway bucket (e.g. 1-day Object Lock): the few small
+    objects it writes stay there. All list calls are scoped to
+    ``Prefix=probe-<UTC>-<8 hex>/`` with ``MaxKeys=10``, and the returned report
+    never contains credentials, raw responses, ``str(exc)``, or object payload
+    bytes.
+
+    Without ``read_credentials`` the lock cannot be read, so ``object_lock`` is
+    ``not_measured`` and ``passed`` is false. ``timeout_s`` is checked before each
+    request and limits each of its socket operations, not the request as a whole.
     """
     endpoint = backup.validate_endpoint(endpoint)
     bucket = backup.validate_bucket(bucket, label="bucket")
@@ -952,12 +984,14 @@ def probe_target(
     read_key_list_versions: ProbeStep | None = None
     read_key_get_v1: ProbeStep | None = None
     read_key_saw_v1: bool | None = None
+    read_key_get_retention: ProbeStep | None = None
     object_lock = "not_measured"
     if read_credentials is not None:
-        read_key_list_versions, read_key_get_v1, read_key_saw_v1, object_lock = (
-            _probe_read_key_v1(
-                ctx, read_credentials, prefix, v1_key, v1_version_id, v1_payload
-            )
+        read_key_list_versions, read_key_get_v1, read_key_saw_v1 = _probe_read_key_v1(
+            ctx, read_credentials, prefix, v1_key, v1_version_id, v1_payload
+        )
+        read_key_get_retention, object_lock = _probe_object_lock(
+            ctx, read_credentials, v1_key, v1_version_id
         )
 
     if checksum_sha256_put.status == "echoed":
@@ -998,6 +1032,7 @@ def probe_target(
         read_key_list_versions=read_key_list_versions,
         read_key_get_v1=read_key_get_v1,
         read_key_saw_v1=read_key_saw_v1,
+        read_key_get_retention=read_key_get_retention,
         object_lock=object_lock,
         recommended_proof=recommended_proof,
         passed=passed,

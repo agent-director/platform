@@ -103,6 +103,22 @@ def _make_sealed_folder(
     return folder, backup_set.parse_upload(raw_manifest)
 
 
+def _contents(tag: bytes) -> dict[str, bytes]:
+    return {
+        name: _age_bytes(name.encode() + tag)
+        for name in ("platform.dump.age", "vikunja.dump.age", "set.json.age")
+    }
+
+
+def _assert_stored_set(
+    server: FakeS3Server, bucket: str, manifest: backup_set.UploadManifest
+) -> None:
+    """The current objects under the prefix are exactly the files of ``manifest``."""
+    for entry in manifest.files:
+        body = server.current_body(bucket, f"{manifest.prefix}{entry.name}")
+        assert hashlib.sha256(body).hexdigest() == entry.sha256
+
+
 def _creds(
     access: str = WRITE_ACCESS, secret: str = WRITE_SECRET
 ) -> offsite.S3Credentials:
@@ -289,12 +305,14 @@ def test_monthly_days_1_and_2_keep_separate_prefixes_without_overwriting(
     sealed_d1, m1 = _make_sealed_folder(
         tmp_path,
         name="day1",
+        file_contents=_contents(b"day1"),
         taken_at="2026-12-01T04:00:00Z",
         stamp="20261201T040000Z-11111111",
     )
     sealed_d2, m2 = _make_sealed_folder(
         tmp_path,
         name="day2",
+        file_contents=_contents(b"day2"),
         taken_at="2026-12-02T04:00:00Z",
         stamp="20261202T040000Z-22222222",
     )
@@ -322,12 +340,9 @@ def test_monthly_days_1_and_2_keep_separate_prefixes_without_overwriting(
             req.access_key for req in server.requests if req.bucket == _DAILY_BUCKET
         } == {WRITE_ACCESS}
         assert all(req.headers.get("if-none-match") is None for req in monthly_puts)
-        # Both day 1 and day 2 complete sets exist intact under distinct prefixes.
-        monthly_keys = set(server.keys(_MONTHLY_BUCKET))
-        assert f"{m1.prefix}platform.dump.age" in monthly_keys
-        assert f"{m1.prefix}set.json.age" in monthly_keys
-        assert f"{m2.prefix}platform.dump.age" in monthly_keys
-        assert f"{m2.prefix}set.json.age" in monthly_keys
+        # The later day left the earlier set as it was.
+        _assert_stored_set(server, _MONTHLY_BUCKET, m1)
+        _assert_stored_set(server, _MONTHLY_BUCKET, m2)
 
 
 def test_interrupted_upload_retry_seals_daily_and_monthly_cleanly(
@@ -364,7 +379,35 @@ def test_interrupted_upload_retry_seals_daily_and_monthly_cleanly(
         assert report.uploads[1].prefix == manifest.prefix
         assert f"{manifest.prefix}set.json.age" in server.keys(_DAILY_BUCKET)
         assert f"{manifest.prefix}set.json.age" in server.keys(_MONTHLY_BUCKET)
-        assert report.uploads[1].prefix != "home/1234567890/2026-12/"
+        _assert_stored_set(server, _DAILY_BUCKET, manifest)
+        _assert_stored_set(server, _MONTHLY_BUCKET, manifest)
+
+
+def test_monthly_failure_after_a_sealed_daily_copy_fails_the_run(
+    tmp_path: Path,
+) -> None:
+    sealed, manifest = _make_sealed_folder(tmp_path)
+    with FakeS3Server(
+        tmp_path,
+        b2_etag_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
+    ) as server:
+        server.add_failure(
+            lambda req: (
+                req.bucket == _MONTHLY_BUCKET and req.key.endswith("vikunja.dump.age")
+            )
+        )
+        with pytest.raises(BackupUploadError, match="InternalError"):
+            _run_upload(
+                sealed,
+                _config(
+                    server,
+                    tier=offsite.Tier.DAILY,
+                    monthly_bucket=_MONTHLY_BUCKET,
+                    monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
+                ),
+            )
+        _assert_stored_set(server, _DAILY_BUCKET, manifest)
+        assert server.keys(_MONTHLY_BUCKET) == [f"{manifest.prefix}platform.dump.age"]
 
 
 # --- Backblaze B2 differences ----------------------------------------------
@@ -767,10 +810,11 @@ def test_probe_target_fails_when_object_lock_disabled_even_with_write_only_key(
     ("overrides", "expected_lock"),
     [
         ({"object_lock_mode": "GOVERNANCE"}, "governance"),
-        ({"object_lock_retain_seconds": -60}, "missing"),
+        ({"object_lock_retain_seconds": -60}, "expired"),
+        ({"retention_readable": False}, "not_measured"),
     ],
 )
-def test_probe_target_rejects_governance_or_expired_object_lock(
+def test_probe_target_rejects_weak_expired_or_hidden_object_lock(
     tmp_path: Path,
     overrides: dict[str, object],
     expected_lock: str,
@@ -808,63 +852,84 @@ def test_probe_target_fails_when_server_accepts_bad_content_md5(tmp_path: Path) 
             endpoint=server.endpoint,
             bucket="probe-throwaway",
             credentials=_creds(),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
             ca_bundle=server.ca_bundle,
         )
     assert report.bad_md5_put.status == "accepted"
     assert report.passed is False
 
 
-def test_probe_target_fails_when_write_key_can_list_get_or_delete_version(
-    tmp_path: Path,
+@pytest.mark.parametrize("allowed", ["list", "get", "delete-version"])
+def test_probe_target_fails_when_write_key_can_do_one_thing_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allowed: str
 ) -> None:
-    behavior = FakeS3Behavior(
-        versioned=True,
-        object_lock=False,
-        enforce_key_permissions=False,
-    )
-    with FakeS3Server(tmp_path, behavior) as server:
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        handlers = {
+            "list": "_handle_list_v2",
+            "get": "_handle_get",
+            "delete-version": "_handle_delete",
+        }
+        handler = getattr(server, handlers[allowed])
+
+        def permissive(req: FakeS3Request) -> tuple[int, dict[str, str], bytes]:
+            if allowed == "delete-version" and "versionId" in req.query:
+                # Reports success and keeps the version, so only this check can fail.
+                return 204, {}, b""
+            strict = server.behavior
+            server.behavior = replace(strict, enforce_key_permissions=False)
+            try:
+                return handler(req)
+            finally:
+                server.behavior = strict
+
+        monkeypatch.setattr(server, handlers[allowed], permissive)
         report = offsite.probe_target(
             endpoint=server.endpoint,
             bucket="probe-throwaway",
             credentials=_creds(),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
             ca_bundle=server.ca_bundle,
         )
-    assert report.write_key_list.status == "allowed"
-    assert report.write_key_get.status == "allowed"
-    assert report.write_key_delete_version.status == "allowed"
+    steps = {
+        "list": report.write_key_list.status,
+        "get": report.write_key_get.status,
+        "delete-version": report.write_key_delete_version.status,
+    }
+    assert steps.pop(allowed) == "allowed"
+    assert set(steps.values()) == {"denied"}
+    assert report.object_lock == "compliance"
     assert report.passed is False
 
 
+@pytest.mark.parametrize(
+    "step",
+    ["bad_md5_put", "write_key_list", "write_key_get", "write_key_delete_version"],
+)
 def test_probe_target_treats_500_as_error_not_refused_or_denied(
-    tmp_path: Path,
+    tmp_path: Path, step: str
 ) -> None:
+    def hits(req: FakeS3Request) -> bool:
+        if req.access_key != WRITE_ACCESS:
+            return False
+        return {
+            "bad_md5_put": req.method == "PUT" and req.key.endswith("bad-md5.bin"),
+            "write_key_list": req.method == "GET" and not req.key,
+            "write_key_get": req.method == "GET" and bool(req.key),
+            "write_key_delete_version": req.method == "DELETE"
+            and "versionId" in req.query,
+        }[step]
+
     with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
-        server.fail_key_suffix("bad-md5.bin", status=500, code="InternalError")
-        server.add_failure(
-            lambda req: req.method == "GET" and not req.key,
-            status=500,
-            code="InternalError",
-        )
-        server.add_failure(
-            lambda req: req.method == "GET" and bool(req.key),
-            status=500,
-            code="InternalError",
-        )
-        server.add_failure(
-            lambda req: req.method == "DELETE" and "versionId" in req.query,
-            status=500,
-            code="InternalError",
-        )
+        server.add_failure(hits, status=500, code="InternalError")
         report = offsite.probe_target(
             endpoint=server.endpoint,
             bucket="probe-throwaway",
             credentials=_creds(),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
             ca_bundle=server.ca_bundle,
         )
-    assert report.bad_md5_put.status == "error"
-    assert report.write_key_list.status == "error"
-    assert report.write_key_get.status == "error"
-    assert report.write_key_delete_version.status == "error"
+    assert getattr(report, step).status == "error"
+    assert report.object_lock == "compliance"
     assert report.passed is False
 
 
@@ -887,6 +952,7 @@ def test_probe_target_raises_backup_timeout_when_budget_expires(
             endpoint=server.endpoint,
             bucket="probe-throwaway",
             credentials=_creds(),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
             ca_bundle=server.ca_bundle,
         )
 
@@ -905,6 +971,7 @@ def test_probe_target_429_on_bad_md5_is_error_not_refused(tmp_path: Path) -> Non
             endpoint=server.endpoint,
             bucket="probe-throwaway",
             credentials=_creds(),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
             ca_bundle=server.ca_bundle,
         )
     assert report.bad_md5_put.status == "error"
@@ -958,6 +1025,7 @@ def test_probe_target_500_on_overwrite_or_delete_by_name_fails_passed(
             endpoint=server.endpoint,
             bucket="probe-throwaway",
             credentials=_creds(),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
             ca_bundle=server.ca_bundle,
         )
     assert report.passed is False
@@ -1012,6 +1080,12 @@ def test_load_credentials_rejects_oversize_non_utf8_non_printable_and_dir(
     (bad_dir / "accessKey").write_bytes(b"\xff\xfe")
     with pytest.raises(BackupConfigError, match="printable text"):
         offsite.load_credentials(bad_dir)
+
+    # A header cannot carry it, and the error would name the character.
+    (bad_dir / "accessKey").write_text("key\u2026\n", encoding="utf-8")
+    with pytest.raises(BackupConfigError, match="printable text") as excinfo:
+        offsite.load_credentials(bad_dir)
+    assert "2026" not in ascii(str(excinfo.value))
 
     # Embedded newline / non-printable
     (bad_dir / "accessKey").write_text("line1\nline2\n", encoding="utf-8")
@@ -1073,6 +1147,7 @@ def test_probe_target_unversioned_and_content_md5_only_and_list_scoping(
     assert report.read_key_get_v1 is not None
     assert report.read_key_get_v1.status == "skipped_no_version_id"
     assert report.read_key_saw_v1 is False
+    assert report.object_lock == "not_measured"
     assert report.recommended_proof == "content-md5-only"
     assert report.if_none_match.status == "refused"
     assert list_reqs
@@ -1130,7 +1205,7 @@ def test_probe_target_read_key_mismatch_and_bounded_close(
     assert report.read_key_get_v1.status == "mismatch"
     assert report.read_key_saw_v1 is False
     assert report.passed is False
-    assert closed_clients == 12
+    assert closed_clients == 13
 
 
 @pytest.mark.parametrize("failing_suffix", ["sha256.bin", "if-none-match.bin"])
@@ -1143,6 +1218,7 @@ def test_probe_target_500_on_feature_probe_marks_error_and_fails_passed(
             endpoint=server.endpoint,
             bucket="probe-throwaway",
             credentials=_creds(),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
             ca_bundle=server.ca_bundle,
         )
     assert report.passed is False

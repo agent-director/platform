@@ -28,7 +28,6 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 from urllib.parse import urlsplit
@@ -99,13 +98,6 @@ _RELATION_BYTES = (
 )
 
 _logger = logging.getLogger("agent_director_db.backup")
-
-
-class PutOutcome(StrEnum):
-    """Result of a single S3 PutObject call."""
-
-    UPLOADED = "uploaded"
-    ALREADY_EXISTS = "already_exists"
 
 
 class S3Target(Protocol):
@@ -429,7 +421,6 @@ class S3ObjectWriter:
         client: Any | None = None,
         *,
         proof: UploadProof = UploadProof.SHA256_ECHO,
-        if_none_match: bool = False,
         storage_class: str | None = None,
         max_single_put_bytes: int | None = None,
         connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S,
@@ -443,7 +434,6 @@ class S3ObjectWriter:
         self._bucket = config.bucket
         self._client = client
         self._proof = UploadProof(proof)
-        self._if_none_match = if_none_match
         self._storage_class = storage_class
         self._max_single_put_bytes = max_single_put_bytes
         self._connect_timeout_s = connect_timeout_s
@@ -480,7 +470,7 @@ class S3ObjectWriter:
                 client = owned_client
             else:
                 client = self._client
-            outcome = self._put_handle(
+            self._put_handle(
                 client,
                 handle,
                 size,
@@ -493,8 +483,6 @@ class S3ObjectWriter:
             handle.close()
             if owned_client is not None:
                 _close_client(owned_client)
-        if outcome is PutOutcome.ALREADY_EXISTS:
-            raise BackupUploadError(f"upload of {key} was refused: PreconditionFailed")
 
     def put_within(
         self,
@@ -507,7 +495,7 @@ class S3ObjectWriter:
         stall_s: float,
         dir_fd: int | None = None,
         expected_stat: tuple[int, int, int] | None = None,
-    ) -> PutOutcome:
+    ) -> None:
         """One attempt that the caller stops waiting for after ``timeout_s`` seconds.
 
         ``stall_s`` bounds each socket operation, so an attempt that makes no
@@ -531,8 +519,7 @@ class S3ObjectWriter:
             max_single_put_bytes=self._max_single_put_bytes,
         )
         abandoned = threading.Event()
-        failures: list[Exception] = []
-        outcomes: list[PutOutcome] = []
+        failures: list[BaseException] = []
 
         def attempt() -> None:
             owned_client: Any | None = None
@@ -544,7 +531,7 @@ class S3ObjectWriter:
                     client = self._client
                 if abandoned.is_set():
                     raise _Abandoned
-                outcome = self._put_handle(
+                self._put_handle(
                     client,
                     handle,
                     size,
@@ -553,8 +540,7 @@ class S3ObjectWriter:
                     md5_b64,
                     abandoned,
                 )
-                outcomes.append(outcome)
-            except Exception as exc:  # noqa: BLE001 -- handed to the caller, which raises it
+            except BaseException as exc:  # noqa: BLE001 -- handed to the caller, which raises it
                 failures.append(exc)
             finally:
                 handle.close()
@@ -580,7 +566,6 @@ class S3ObjectWriter:
             )
         if failures:
             raise failures[0]
-        return outcomes[0] if outcomes else PutOutcome.UPLOADED
 
     def _verify_put_response(
         self,
@@ -609,7 +594,7 @@ class S3ObjectWriter:
         sha256_hex: str,
         md5_b64: str,
         abandoned: threading.Event,
-    ) -> PutOutcome:
+    ) -> None:
         from botocore.exceptions import BotoCoreError, ClientError
 
         expected_sha256: str | None = None
@@ -627,8 +612,6 @@ class S3ObjectWriter:
         }
         if expected_sha256 is not None:
             request["ChecksumSHA256"] = expected_sha256
-        if self._if_none_match:
-            request["IfNoneMatch"] = "*"
         if self._storage_class is not None:
             request["StorageClass"] = self._storage_class
 
@@ -636,18 +619,12 @@ class S3ObjectWriter:
             response = client.put_object(**request)
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code", "unknown")
-            meta = exc.response.get("ResponseMetadata")
-            status = meta.get("HTTPStatusCode") if isinstance(meta, Mapping) else None
-            if self._if_none_match and (code == "PreconditionFailed" or status == 412):
-                _logger.info("upload of %s returned 412 PreconditionFailed", key)
-                return PutOutcome.ALREADY_EXISTS
             raise BackupUploadError(f"upload of {key} was refused: {code}") from None
         except (BotoCoreError, OSError) as exc:
             raise BackupUploadError(
                 f"upload of {key} failed: {type(exc).__name__}"
             ) from None
         self._verify_put_response(key, response, expected_sha256, md5_b64)
-        return PutOutcome.UPLOADED
 
 
 def upload_with_retries(
@@ -662,7 +639,7 @@ def upload_with_retries(
     backoff_s: float = UPLOAD_BACKOFF_S,
     dir_fd: int | None = None,
     expected_stat: tuple[int, int, int] | None = None,
-) -> tuple[PutOutcome, int]:
+) -> None:
     """At most ``attempts`` single attempts, all inside ``budget``.
 
     A writer that offers ``put_within`` gets, for each attempt, what is left
@@ -671,10 +648,6 @@ def upload_with_retries(
     therefore fails with time left for the next one, and an attempt that is
     still sending when the budget ends is abandoned. An attempt that has
     sent its whole body by then can still be stored (see ``put_within``).
-
-    Returns ``(outcome, attempt_number)`` with a 1-based ``attempt_number`` so
-    callers using ``IfNoneMatch="*"`` can tell a pre-existing 412 (attempt 1)
-    from a retry 412 (attempt >= 2).
     """
     if attempts < 1:
         raise BackupConfigError("upload attempts must be at least 1")
@@ -690,7 +663,7 @@ def upload_with_retries(
         left = budget.remaining("the upload")
         try:
             if put_within is not None:
-                result = put_within(
+                put_within(
                     cipher,
                     key,
                     sha256_hex,
@@ -699,13 +672,9 @@ def upload_with_retries(
                     stall_s=left / (attempts - attempt),
                     **extra,
                 )
-                outcome = (
-                    result if isinstance(result, PutOutcome) else PutOutcome.UPLOADED
-                )
             else:
                 writer.put(cipher, key, sha256_hex, md5_b64, **extra)
-                outcome = PutOutcome.UPLOADED
-            return outcome, attempt + 1
+            return
         except _LocalUploadError:
             raise
         except BackupUploadError as exc:

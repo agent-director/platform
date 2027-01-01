@@ -17,7 +17,7 @@ A backup counts only if it can be restored without the machine that made it, and
 ### Where copies are
 - Off-cluster copies go to **Backblaze B2**. A **Synology NAS fetches** the daily and monthly copies from there. The cluster holds no login for the NAS. Cloudflare R2 has no write-only access, and an archive tier that takes a day to read breaks the one-hour target.
 - Every backup is kept 2 days, one a day for 30 days, and one a month for 12 months. There are **three buckets**, one for each time, because the provider sets the default lock for each bucket and a write key can be limited to one. The provider deletes old copies, and nobody can delete one earlier: the lock is in compliance mode. Only closing the whole account removes everything, and the copy on the NAS is for that case.
-- What B2 does with a write key, a lock and an expired file is taken from its documentation. It is **measured before the upload is built**, above all that a stolen write key cannot remove or replace a locked version.
+- What B2 does with a write key, a lock and an expired file is taken from its documentation. It is **measured with `backup probe-target` before the copies are relied on**, above all that a stolen write key cannot remove or replace a locked version.
 - Pre-migration dumps stay in RustFS. They serve the rollback of one upgrade in a living cluster.
 
 ### What a backup is

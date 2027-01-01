@@ -48,6 +48,7 @@ class FakeS3Behavior:
     object_lock: bool = True
     object_lock_mode: Literal["COMPLIANCE", "GOVERNANCE"] = "COMPLIANCE"
     object_lock_retain_seconds: int = 86_400
+    retention_readable: bool = True
     verify_content_md5: bool = True
     accept_bad_md5: bool = False
     checksum_sha256_mode: Literal["echo", "omit", "reject"] = "echo"
@@ -224,6 +225,10 @@ class FakeS3Server:
                 if versions and not versions[-1].is_delete_marker
             ]
 
+    def current_body(self, bucket: str, key: str) -> bytes:
+        with self._lock:
+            return self._store[bucket][key][-1].body
+
     def add_failure(
         self,
         predicate: Callable[[FakeS3Request], bool],
@@ -342,6 +347,8 @@ class FakeS3Server:
                 return self._handle_list_versions(req)
             if query.get("list-type") == ["2"] or "list-type" not in query:
                 return self._handle_list_v2(req)
+        if method == "GET" and key and "retention" in query:
+            return self._handle_get_retention(req)
         if method == "GET" and key:
             return self._handle_get(req)
         if method == "DELETE" and key:
@@ -588,15 +595,36 @@ class FakeS3Server:
             headers["ETag"] = target.etag
         if self.behavior.versioned:
             headers["x-amz-version-id"] = target.version_id
-        if target.locked:
-            headers["x-amz-object-lock-mode"] = self.behavior.object_lock_mode
-            retain_until = dt.datetime.now(dt.UTC) + dt.timedelta(
-                seconds=self.behavior.object_lock_retain_seconds
-            )
-            headers["x-amz-object-lock-retain-until-date"] = retain_until.strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            )
         return 200, headers, target.body
+
+    def _handle_get_retention(
+        self, req: FakeS3Request
+    ) -> tuple[int, dict[str, str], bytes]:
+        xml = {"Content-Type": "application/xml"}
+        if self._is_write_only(req.access_key) or not self.behavior.retention_readable:
+            return 403, xml, _xml_error("AccessDenied", "no retention right", req.key)
+        version_id = req.query.get("versionId", [None])[0]
+        with self._lock:
+            locked = any(
+                obj.locked and obj.version_id == version_id
+                for obj in self._store.get(req.bucket, {}).get(req.key, ())
+            )
+        if not locked:
+            return (
+                404,
+                xml,
+                _xml_error("NoSuchObjectLockConfiguration", "no lock", req.key),
+            )
+        retain_until = dt.datetime.now(dt.UTC) + dt.timedelta(
+            seconds=self.behavior.object_lock_retain_seconds
+        )
+        body = (
+            '<Retention xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            f"<Mode>{self.behavior.object_lock_mode}</Mode>"
+            f"<RetainUntilDate>{retain_until:%Y-%m-%dT%H:%M:%SZ}</RetainUntilDate>"
+            "</Retention>"
+        ).encode()
+        return 200, xml, body
 
     def _handle_delete(self, req: FakeS3Request) -> tuple[int, dict[str, str], bytes]:
         version_id = req.query.get("versionId", [None])[0]

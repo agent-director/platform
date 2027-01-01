@@ -562,44 +562,20 @@ def test_put_content_md5_only_accepts_2xx_without_echo_or_etag(
         stubber.assert_no_pending_responses()
 
 
-def test_put_within_if_none_match_maps_412_to_already_exists(
+def test_put_within_never_reports_a_dead_worker_as_an_upload(
     environ: dict[str, str], tmp_path: Path
 ) -> None:
     path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
-    client = backup.build_s3_client(backup_config(environ))
-    writer = backup.S3ObjectWriter(
-        backup_config(environ),
-        client=client,
-        proof=backup_types.UploadProof.ETAG_MD5,
-        if_none_match=True,
-    )
-    with Stubber(client) as stubber:
-        stubber.add_client_error(
-            "put_object", "PreconditionFailed", http_status_code=412
-        )
-        outcome = writer.put_within(
+
+    class DyingClient:
+        def put_object(self, **_kwargs: object) -> dict[str, str]:
+            raise SystemExit(3)
+
+    writer = backup.S3ObjectWriter(backup_config(environ), client=DyingClient())
+    with pytest.raises(SystemExit):
+        writer.put_within(
             path, "k.dump.age", sha_hex, md5_b64, timeout_s=5.0, stall_s=5.0
         )
-        assert outcome is backup.PutOutcome.ALREADY_EXISTS
-
-
-def test_put_if_none_match_raises_on_412(
-    environ: dict[str, str], tmp_path: Path
-) -> None:
-    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
-    client = backup.build_s3_client(backup_config(environ))
-    writer = backup.S3ObjectWriter(
-        backup_config(environ),
-        client=client,
-        proof=backup_types.UploadProof.ETAG_MD5,
-        if_none_match=True,
-    )
-    with Stubber(client) as stubber:
-        stubber.add_client_error(
-            "put_object", "PreconditionFailed", http_status_code=412
-        )
-        with pytest.raises(BackupUploadError, match="PreconditionFailed"):
-            writer.put(path, "k.dump.age", sha_hex, md5_b64)
 
 
 def test_put_within_timeout_bounds_slow_client_construction(
@@ -629,7 +605,7 @@ def test_validate_storage_class_rejects_invalid_tokens(bad_class: str) -> None:
         backup.validate_storage_class(bad_class)
 
 
-def test_upload_with_retries_returns_attempt_number_and_retries_errors(
+def test_upload_with_retries_stops_at_the_first_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def _no_sleep(_seconds: float) -> None:
@@ -653,14 +629,13 @@ def test_upload_with_retries_returns_attempt_number_and_retries_errors(
             *,
             timeout_s: float,
             stall_s: float,
-        ) -> backup.PutOutcome:
+        ) -> None:
             nonlocal calls
             calls += 1
             if calls == 1:
                 raise BackupUploadError("transient 500")
-            return backup.PutOutcome.ALREADY_EXISTS
 
-    outcome, attempt = backup.upload_with_retries(
+    backup.upload_with_retries(
         FlakyWriter(),
         path,
         "k.age",
@@ -670,8 +645,6 @@ def test_upload_with_retries_returns_attempt_number_and_retries_errors(
         attempts=3,
         backoff_s=0.1,
     )
-    assert outcome is backup.PutOutcome.ALREADY_EXISTS
-    assert attempt == 2
     assert calls == 2
 
 

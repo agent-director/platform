@@ -976,6 +976,7 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
             read_key_list_versions=step,
             read_key_get_v1=step,
             read_key_saw_v1=True,
+            read_key_get_retention=step,
             object_lock="compliance",
             recommended_proof="etag-md5",
             passed=True,

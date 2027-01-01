@@ -558,6 +558,8 @@ Both commands need no database (`PG*` variables are neither read nor required) a
 - `--tier recent` uploads to `--bucket` (default `$DB_BACKUP_BUCKET`) only. Passing `--monthly-bucket` or `--monthly-credentials` is refused.
 - `--tier daily` uploads to `--bucket` (default `$DB_BACKUP_BUCKET`) and requires both `--monthly-bucket` (default `$DB_BACKUP_MONTHLY_BUCKET`, which must differ from `--bucket`) and `--monthly-credentials` on every run, even on UTC days 4 through 31. When `taken_at` in `upload.json` (in UTC) falls on day 1, 2, or 3, a second copy is also uploaded to the monthly bucket under the same unique `<UTC time>-<8 hex>/` prefix, so up to 3 separate monthly copies are kept per month (up to 3× monthly bucket storage over the 365-day lock window) and later days never overwrite earlier dumps.
 
+`upload` neither sets nor checks an Object Lock: it relies on the default lock of the bucket, and a write-only key cannot read it back. Nothing in an upload shows that a copy is locked.
+
 **Proof of success.** `--proof` (or `$DB_BACKUP_OFFSITE_PROOF`) controls how a `PutObject` 2xx response is verified:
 
 - `sha256-echo`: requires the server to echo a `ChecksumSHA256` matching the SHA-256 sent.
@@ -575,10 +577,10 @@ Both commands need no database (`PG*` variables are neither read nor required) a
 | `connect_timeout_s` | `10.0` | not measured yet (per-socket connect timeout) |
 | `upload_attempts` / `upload_backoff_s` | `3` / `1.0` | shared with `agent_director_db/backup.py` |
 | `storage_class` | `None` | optional override via `--storage-class` or `$DB_BACKUP_OFFSITE_STORAGE_CLASS` |
-| `lock_days_recent` / `lock_days_daily` / `lock_days_monthly` | `2` / `30` / `365` | bucket retention lock period defaults |
-| `required_write_capabilities` | `("writeFiles", "listAllBucketNames")` | documented upload key capabilities |
+| `lock_days_recent` / `lock_days_daily` / `lock_days_monthly` | `2` / `30` / `365` | the lock times the buckets should have; documentation only |
+| `required_write_capabilities` | `("writeFiles", "listAllBucketNames")` | the capabilities an upload key needs; documentation only |
 
-**Credentials and folder checks.** `--credentials`, `--monthly-credentials` and `--read-credentials` each name a directory holding two regular files: `accessKey` and `secretKey` (each one printable UTF-8 line, at most 1024 bytes). Symlinks are allowed inside credential directories so Kubernetes Secret mounts (via `..data`) work. Values are hidden from `repr` and never appear in logs, error messages or stdout.
+**Credentials and folder checks.** `--credentials`, `--monthly-credentials` and `--read-credentials` each name a directory holding two regular files: `accessKey` and `secretKey` (each one printable ASCII line, at most 1024 bytes). Symlinks are allowed inside credential directories so Kubernetes Secret mounts (via `..data`) work. Values are hidden from `repr` and never appear in logs, error messages or stdout.
 
 `--from` may be mounted read-only. `upload` opens it with `O_DIRECTORY | O_NOFOLLOW`, requires it to belong to the invoking user, and holds a non-blocking exclusive `flock` on it for the run. Before uploading anything, it reads `upload.json` (at most 64 KiB) and refuses unexpected or missing files, non-regular files or symlinks, empty files, files larger than `max_single_put_bytes`, files that do not start with the `age` v1 header (`age-encryption.org/v1\n`), and SHA-256 or MD5 mismatches against `upload.json`. On success, it logs and appends a summary line (`offsite upload tier=<tier> <role>:s3://<bucket>/<prefix>(<count>) ...`) to `/dev/termination-log`.
 
@@ -589,7 +591,17 @@ director-db backup probe-target --endpoint https://<s3-endpoint> --bucket <throw
   --credentials <write-key-dir> --read-credentials <read-key-dir>
 ```
 
-`--bucket` is required explicitly and never falls back to `$DB_BACKUP_BUCKET`. The probe writes under a unique `probe-<UTC>-<8 hex>/` prefix, scopes all list calls to that prefix with `MaxKeys=10`, and checks valid `Content-MD5` upload, versioning (`VersionId`), ETag-vs-MD5, wrong `Content-MD5` refusal, `ChecksumSHA256` echo, `If-None-Match: *` behaviour, write-key denial of list/get/delete-version, overwrite plus delete-by-name, and (with `--read-credentials`) whether the original `v1` version survived intact and carries compliance-mode Object Lock (`ObjectLockMode == "COMPLIANCE"` with a future `ObjectLockRetainUntilDate`). It prints a sanitized JSON `ProbeReport` to stdout (no credentials, raw responses, `str(exc)`, or payload bytes) including `object_lock` (`compliance`, `governance`, `missing`, or `not_measured`), `recommended_proof`, and `passed`. Passing (`passed: true`, exit `0`) requires `--read-credentials` and `object_lock == "compliance"`; without `--read-credentials`, `object_lock` is `"not_measured"` and `passed` is `false`.
+`--bucket` is required explicitly and never falls back to `$DB_BACKUP_BUCKET`. The probe writes under a unique `probe-<UTC>-<8 hex>/` prefix, scopes all list calls to that prefix with `MaxKeys=10`, and checks valid `Content-MD5` upload, versioning (`VersionId`), ETag-vs-MD5, wrong `Content-MD5` refusal, `ChecksumSHA256` echo, `If-None-Match: *` behaviour, write-key denial of list/get/delete-version, overwrite plus delete-by-name, and (with `--read-credentials`) whether the original `v1` version survived intact and which retention `GetObjectRetention` reports for it. The objects it writes stay in the bucket. It prints a sanitized JSON `ProbeReport` to stdout (no credentials, raw responses, `str(exc)`, or payload bytes) including `object_lock`, `recommended_proof`, and `passed`.
+
+| `object_lock` | Meaning |
+|---|---|
+| `compliance` | The version is locked in compliance mode until a time in the future. Only this value can pass |
+| `governance` | Locked, but a key with the right to bypass governance can delete the version |
+| `expired` | The server reports a retention time that is over |
+| `missing` | The server answers that the version has no retention |
+| `not_measured` | Nothing is known: no `--read-credentials`, a bucket without versioning, or a failed `GetObjectRetention`, for example because the read key may not see retention (on B2, `readFileRetentions`; not measured yet). `read_key_get_retention` shows the error |
+
+The probe proves the lock of this throwaway bucket, not of the buckets that hold backups. A refused delete of a version alone shows nothing about the lock, because a write-only key is refused either way; on a locked bucket it does not show either that the key lacks the right to delete. `--timeout` is checked before each request and limits each connect and each read, so a server that answers byte by byte can hold the probe longer.
 
 **Exit codes.** `0` on success (`probe-target` exits `0` only when `passed` is true), `1` on error (configuration, verification, upload failure, timeout budget expiry, or `probe-target` reporting `passed: false`), `2` on invalid arguments (argparse), `75` (`EX_TEMPFAIL`) when another command holds the `flock` lock on `--from`, and `129` (`SIGHUP`), `130` (`SIGINT`), `131` (`SIGQUIT`) or `143` (`SIGTERM`) when interrupted by a signal.
 

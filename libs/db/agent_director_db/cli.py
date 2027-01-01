@@ -881,7 +881,7 @@ def _add_backup_parser(
     probe = backup_commands.add_parser(
         "probe-target",
         help="measure an S3 target's checksum, ETag, If-None-Match, versioning, "
-        "and write-key permissions against a throwaway bucket",
+        "write-key permissions and Object Lock against a throwaway bucket",
     )
     probe.add_argument(
         "--credentials",
@@ -896,7 +896,7 @@ def _add_backup_parser(
         metavar="DIR",
         help="folder holding 'accessKey' and 'secretKey' for a read key to verify "
         "the original object version survived overwrite/delete and carries "
-        "compliance-mode Object Lock (required for passed=true)",
+        "compliance-mode Object Lock; without it the probe cannot pass",
     )
     probe.add_argument(
         "--endpoint",
@@ -926,7 +926,8 @@ def _add_backup_parser(
         type=_parse_positive_seconds,
         default=DEFAULT_UPLOAD_TIMEOUT_S,
         metavar="SECONDS",
-        help="one time budget shared by all probe requests "
+        help="time budget checked before each probe request; also limits each of its "
+        "socket operations, so a server that trickles can take longer "
         f"(default {DEFAULT_UPLOAD_TIMEOUT_S:g}); exits 1 on expiry",
     )
     probe.set_defaults(handler=_cmd_backup_probe_target, action="backup probe-target")
