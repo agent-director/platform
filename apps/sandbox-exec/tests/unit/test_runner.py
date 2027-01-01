@@ -2391,10 +2391,11 @@ def test_a_process_left_behind_gets_the_grace_period(tmp_path: Path) -> None:
 
 
 def _terminate_with_scan(child: str, scan: str, grace: float) -> str:
-    """Return what the tree of child prints after its first line while terminate() ends it.
+    """End child with terminate() and return what its tree printed after the first line.
 
-    scan is the body of a function that replaces the scan for PIDs. It runs in a process
-    of its own, because that becomes the reaper of everything below it.
+    scan is the body of a function that replaces the scan for PIDs. Lines that it reads
+    from child are not returned. All of this happens in a process of its own, because that
+    becomes the reaper of everything below it.
     """
     driver = f"""
 import os, signal, subprocess, sys, time
@@ -2473,9 +2474,16 @@ def test_the_second_sigterm_pass_spares_a_clean_up_command() -> None:
         "print('ready', flush=True)\n"
         "time.sleep(60)\n"
     )
+    # Waits for the clean-up command right after the first signals, before anything else
+    # in terminate() can look at /proc.
     scan = """
-if scans == 2:
-    child.stdout.readline()
+if scans == 1:
+    real_signal = runner._signal_pids
+    def signal_then_wait(pids, sig):
+        runner._signal_pids = real_signal
+        real_signal(pids, sig)
+        child.stdout.readline()
+    runner._signal_pids = signal_then_wait
 return real_scan(pid)
 """
     assert _terminate_with_scan(child, scan, grace=10.0) == "cleaned"
