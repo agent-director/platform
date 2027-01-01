@@ -2023,6 +2023,21 @@ def test_append_events_requires_matching_terminal_event(
         with eng.begin() as conn, pytest.raises(ValueError, match="terminal event"):
             append_events(conn, run_id, [cancel_ev], status="succeeded")
 
+        # A killed run is not a failed one, and a cancelled pause ends no run.
+        for wrong_status, wrong_type in (
+            ("failed", RunEventType.run_killed),
+            ("cancelled", RunEventType.run_pause_cancelled),
+        ):
+            wrong_ev = RunEventRecord(
+                seq=2,
+                event_type=wrong_type,
+                payload=RUN_EVENT_PAYLOADS[wrong_type].model_validate(
+                    _event_example(wrong_type, run_id)
+                ),
+            )
+            with eng.begin() as conn, pytest.raises(ValueError, match="terminal event"):
+                append_events(conn, run_id, [wrong_ev], status=wrong_status)
+
         # Trailing non-terminal event after a matching terminal event is refused.
         trailing_after_terminal = [
             RunEventRecord(

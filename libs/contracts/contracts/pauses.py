@@ -167,12 +167,10 @@ def _require_scalar(value: object) -> object:
 def _check_answer_value(value: bool | float | str) -> bool | float | str:
     if isinstance(value, str):
         return _check_text(value)
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("must be a finite number")
-        if value.is_integer() and abs(value) > MAX_JSON_INT:
-            raise ValueError("must be an integer that JavaScript holds exactly")
-    elif not isinstance(value, bool) and abs(value) > MAX_JSON_INT:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("must be a finite number")
+    # No float this large has a fraction, and a bool is 0 or 1.
+    if abs(value) > MAX_JSON_INT:
         raise ValueError("must be an integer that JavaScript holds exactly")
     return value
 
