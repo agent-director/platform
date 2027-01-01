@@ -146,6 +146,10 @@ FUTURE_COLUMNS: Final = {
     "permission_grant_uses": "used_at",
     "outside_actions": "started_at",
     "audit_events": "occurred_at",
+    "integration_revisions": "scanned_at",
+    "integration_tools": "created_at",
+    "integration_tool_approvals": "created_at",
+    "integration_activations": "created_at",
 }
 """The record columns the database refuses to hold a time in its own future for."""
 
@@ -487,6 +491,32 @@ def _stream(
         yield current, nested
 
 
+def _check_export_row(kind: RecordKind, row: Row, nested: Sequence[Row]) -> None:
+    """Refuse to export a record row that import's write-time validation would reject."""
+    try:
+        validate_row(kind.model, dict(row))
+    except RowValidationError as error:
+        raise ExportRefused(
+            f"{kind.name} holds a row that import would refuse ({error}); "
+            "use pg_dump to copy this database"
+        ) from None
+    for child in kind.children:
+        for item in nested:
+            child_values = {
+                child.parent_column: row["id"],
+                "owner_id": row["owner_id"],
+                "project_id": row["project_id"],
+                **item,
+            }
+            try:
+                validate_row(child.model, child_values)
+            except RowValidationError as error:
+                raise ExportRefused(
+                    f"{kind.name}.{child.field} holds a row that import would refuse ({error}); "
+                    "use pg_dump to copy this database"
+                ) from None
+
+
 def export_records(
     connection: Connection,
     snapshot: Snapshot,
@@ -517,7 +547,9 @@ def export_records(
     for kind in RECORD_KINDS:
         splitter = _Splitter(kind, sink, dumper, totals, files)
         for row, nested in _stream(connection, kind, selection):
-            splitter.add(render_record(kind, row, nested, snapshot))
+            rendered = render_record(kind, row, nested, snapshot)
+            _check_export_row(kind, row, nested)
+            splitter.add(rendered)
         splitter.finish()
     return files
 
@@ -638,6 +670,9 @@ class RecordImport:
         self.owners: set[str] = set()
         self._global_decisions: set[str] = set()
         self._pointed_decisions: set[str] = set()
+        self._integration_ids: set[str] = set()
+        self._revision_integrations: dict[str, str] = {}
+        self._tool_ids: set[str] = set()
         if manifest.project is not None:
             self._owner, self._slug = manifest.project.split("/")
             self._project_id = plan.resolver.lookup(
@@ -645,6 +680,11 @@ class RecordImport:
             )
             if self._project_id is None:
                 raise ImportRejected("manifest: the named project is not in the bundle")
+            self._integration_ids = {
+                row.values["integration_id"]
+                for row in plan.rows.get("project_integration_bindings", ())
+                if row.owner == self._owner and row.project == self._slug
+            }
 
     @property
     def counts(self) -> dict[str, int]:
@@ -685,6 +725,33 @@ class RecordImport:
         if self._project_id is not None:
             self._check_project(kind, dumped, label)
 
+    def _check_tool_registry(
+        self, kind: RecordKind, dumped: Mapping[str, Any], outside: ImportRejected
+    ) -> bool:
+        if kind.name == "integration_revisions":
+            if dumped["integration_id"] not in self._integration_ids:
+                raise outside
+            self._revision_integrations[dumped["id"]] = dumped["integration_id"]
+            return True
+        if kind.name == "integration_tools":
+            if dumped["integration_revision_id"] not in self._revision_integrations:
+                raise outside
+            self._tool_ids.add(dumped["id"])
+            return True
+        if kind.name == "integration_tool_approvals":
+            if dumped["integration_tool_id"] not in self._tool_ids:
+                raise outside
+            return True
+        if kind.name == "integration_activations":
+            if (
+                dumped["integration_id"] not in self._integration_ids
+                or self._revision_integrations.get(dumped["integration_revision_id"])
+                != dumped["integration_id"]
+            ):
+                raise outside
+            return True
+        return False
+
     def _check_project(
         self, kind: RecordKind, dumped: Mapping[str, Any], label: str
     ) -> None:
@@ -693,6 +760,8 @@ class RecordImport:
         # to the project, so the owner is compared for every kind.
         if dumped["owner"] != self._owner:
             raise outside
+        if self._check_tool_registry(kind, dumped, outside):
+            return
         if kind.name in ("audit_events", "outside_actions"):
             if dumped["project_id"] != self._project_id:
                 raise outside

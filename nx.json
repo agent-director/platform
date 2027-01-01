@@ -15,9 +15,7 @@
       "{workspaceRoot}/mise.toml",
       "{workspaceRoot}/mise.lock",
       "{workspaceRoot}/libs/contracts/**/*",
-      "!{workspaceRoot}/libs/contracts/**/*.md",
-      "{workspaceRoot}/libs/db/**/*",
-      "!{workspaceRoot}/libs/db/**/*.md"
+      "!{workspaceRoot}/libs/contracts/**/*.md"
     ],
     "nodeWorkspace": [
       "{workspaceRoot}/apps/ui/scripts/**/*",
@@ -72,7 +70,9 @@
         "default",
         "^default",
         "pythonWorkspace",
-        "{workspaceRoot}/conftest.py"
+        "{workspaceRoot}/conftest.py",
+        "{workspaceRoot}/libs/db/tests/pg_plugin.py",
+        "{workspaceRoot}/libs/db/postgres-test-image.txt"
       ]
     },
     "build": {

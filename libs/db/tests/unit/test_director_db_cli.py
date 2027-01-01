@@ -545,6 +545,25 @@ def test_backup_invalid_arguments_exit_2(args: list[str]) -> None:
     assert excinfo.value.code == 2
 
 
+@pytest.mark.parametrize("name", ["Bad Name", "", "Home", "a" * 41, "a/b", "home\n"])
+def test_backup_dump_with_a_bad_installation_name_keeps_the_work_folder(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    files = {"platform.dump": b"PGDMP", "vikunja.dump": b"PGDMP", "facts.json": b"{}"}
+    for file, content in files.items():
+        (tmp_path / file).write_bytes(content)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(
+            [
+                *("backup", "dump", "--work", str(tmp_path)),
+                *("--installation", name, "--no-vikunja"),
+            ]
+        )
+    assert excinfo.value.code == 2
+    assert "argument --installation: expected 1 to 40" in capsys.readouterr().err
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == files
+
+
 @pytest.mark.parametrize("option", ["--lock-timeout", "--dump-timeout"])
 @pytest.mark.parametrize("value", ["inf", "nan", "-1"])
 def test_backup_dump_always_has_a_time_limit(option: str, value: str) -> None:

@@ -258,3 +258,22 @@ namespace = "platform"
 fate = "outside"
 reason = "the value of a credential; its row is restored and still names this Secret"
 owner = "1.3"
+
+# --- Workloads with egress to public addresses ------------------------------------------
+# `tests/unit/test_outside_actions.py` fails for a rendered workload whose NetworkPolicies
+# allow egress to public addresses without an entry here, for a stale entry, and for
+# `writes = true` without a cluster test in `tests/integration/` that calls `check_once`.
+
+[[outside]]
+workload = "platform-caddy-tailscale"
+namespace = "platform"
+writes = false
+reason = "tailnet control and peer traffic only; it performs no outside actions"
+owner = "1.2"
+
+[[outside]]
+workload = "platform-unified-api"
+namespace = "platform"
+writes = false
+reason = "only the operator-triggered config PR route uses HTTPS today; no automated outside actions exist yet"
+owner = "1.3"

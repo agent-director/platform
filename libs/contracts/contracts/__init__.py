@@ -207,11 +207,10 @@ from contracts.remotes import (
     parse_remote,
 )
 from contracts.schemas import (
+    CommandResult,
+    CommandStatus,
     ConfigUpdateRequest,
     ConfigUpdateResponse,
-    HealthResponse,
-    HydrateRequest,
-    HydrateResponse,
 )
 from contracts.tools import (
     Change,
@@ -329,6 +328,8 @@ __all__ = [
     "CallerKind",
     "CapabilityCeiling",
     "Change",
+    "CommandResult",
+    "CommandStatus",
     "ConfigUpdateRequest",
     "ConfigUpdateResponse",
     "ContractError",
@@ -352,9 +353,6 @@ __all__ = [
     "GrantLimits",
     "Granularity",
     "GuardedModel",
-    "HealthResponse",
-    "HydrateRequest",
-    "HydrateResponse",
     "IdentityContext",
     "IdentitySurface",
     "ImageRepository",

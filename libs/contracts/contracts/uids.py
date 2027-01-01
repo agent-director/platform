@@ -82,6 +82,10 @@ FIRST_PARTY_PREFIXES: Mapping[str, str] = MappingProxyType(
         "permission_grant_use": "guse",
         "permission_request": "permreq",
         "outside_action": "outact",
+        "integration_revision": "integrev",
+        "integration_tool": "tool",
+        "integration_tool_approval": "toolok",
+        "integration_activation": "toolact",
     }
 )
 """Entity to prefix for every entity the platform stores."""
@@ -201,3 +205,15 @@ PermissionRequestId = Annotated[
     str, StringConstraints(pattern=_alias("permission_request"))
 ]
 OutsideActionId = Annotated[str, StringConstraints(pattern=_alias("outside_action"))]
+IntegrationRevisionId = Annotated[
+    str, StringConstraints(pattern=_alias("integration_revision"))
+]
+IntegrationToolId = Annotated[
+    str, StringConstraints(pattern=_alias("integration_tool"))
+]
+IntegrationToolApprovalId = Annotated[
+    str, StringConstraints(pattern=_alias("integration_tool_approval"))
+]
+IntegrationActivationId = Annotated[
+    str, StringConstraints(pattern=_alias("integration_activation"))
+]

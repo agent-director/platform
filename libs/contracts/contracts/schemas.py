@@ -1,48 +1,58 @@
 """Shared Pydantic v2 contract schemas across Agent Director services."""
 
-from typing import Literal
+from enum import StrEnum
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-
-
-class HealthResponse(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    status: Literal["ok"] = "ok"
-    service: str = "sandbox-exec"
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 
-class HydrateRequest(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
+class CommandStatus(StrEnum):
+    """Terminal status reported by the in-sandbox command helper."""
 
-    workspace_id: str = Field(
-        min_length=1,
-        max_length=128,
-        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
-    )
-    repo_url: str = Field(min_length=1)
-    ref: str = Field(default="main", min_length=1)
-
-    @field_validator("repo_url", "ref")
-    @classmethod
-    def _validate_git_argument(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("Value must not be blank or whitespace-only")
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-            raise ValueError("Value must not contain control characters")
-        if value.lstrip().startswith("-"):
-            raise ValueError("Value must not start with '-'")
-        if "\\" in value or ".." in value.split("/"):
-            raise ValueError("Value must not contain path traversal segments")
-        return value
+    EXITED = "exited"
+    SIGNALLED = "signalled"
+    TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
+    NOT_STARTED = "not_started"
+    LOST = "lost"
 
 
-class HydrateResponse(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
+class CommandResult(BaseModel):
+    """Result emitted by the in-sandbox command helper."""
 
-    workspace_id: str
-    hydrated: bool
-    checkout_path: str
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    group: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    status: CommandStatus
+    exit_code: int | None = Field(default=None, ge=0, le=255)
+    signal: int | None = Field(default=None, ge=1)
+    started_at: AwareDatetime
+    ended_at: AwareDatetime | None = None
+    stdout_bytes: int = Field(ge=0)
+    stderr_bytes: int = Field(ge=0)
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    truncated: bool = False
+
+    @model_validator(mode="after")
+    def _validate_consistency(self) -> Self:
+        if self.truncated != (self.stdout_truncated or self.stderr_truncated):
+            raise ValueError(
+                "truncated must equal stdout_truncated or stderr_truncated"
+            )
+        if self.status == CommandStatus.EXITED:
+            if self.exit_code is None or self.signal is not None:
+                raise ValueError("exited status requires exit_code and forbids signal")
+        elif self.status == CommandStatus.SIGNALLED:
+            if self.signal is None or self.exit_code is not None:
+                raise ValueError(
+                    "signalled status requires signal and forbids exit_code"
+                )
+        else:
+            if self.exit_code is not None or self.signal is not None:
+                raise ValueError(f"{self.status} status forbids exit_code and signal")
+        return self
 
 
 class ConfigUpdateRequest(BaseModel):

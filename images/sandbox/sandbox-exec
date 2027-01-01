@@ -1,0 +1,9 @@
+#!/opt/agent-director/bin/python3 -I
+"""Isolated launcher for the in-sandbox command helper."""
+
+import sys
+
+sys.path.insert(0, "/opt/agent-director/lib")
+from sandbox_exec.cli import main  # noqa: TID251
+
+raise SystemExit(main())

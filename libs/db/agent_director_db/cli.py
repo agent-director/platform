@@ -33,6 +33,7 @@ from agent_director_db.backup_types import (
     DEFAULT_DUMP_TIMEOUT_S,
     DEFAULT_UPLOAD_TIMEOUT_S,
     DEFAULT_VIKUNJA_DATABASE,
+    INSTALLATION_NAME,
     BackupConfigError,
     BackupHook,
     BackupNotConfigured,
@@ -423,6 +424,15 @@ def _parse_name(value: str) -> str:
     return value
 
 
+def _parse_installation(value: str) -> str:
+    # Here, because ``dump_set`` empties the work folder before it reads a setting.
+    if re.fullmatch(INSTALLATION_NAME, value) is None:
+        raise argparse.ArgumentTypeError(
+            "expected 1 to 40 lowercase letters, digits or '-'"
+        )
+    return value
+
+
 def _cmd_vikunja_prepare(args: argparse.Namespace) -> int:
     def build_backup() -> BackupHook:
         # Imported here so runs that need no backup never load the ops extra.
@@ -681,6 +691,7 @@ def _add_backup_parser(
     )
     dump.add_argument(
         "--installation",
+        type=_parse_installation,
         required=True,
         metavar="NAME",
         help="name of this installation: 1 to 40 lowercase letters, digits or '-'",
