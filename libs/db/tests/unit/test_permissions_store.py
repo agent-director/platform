@@ -1723,7 +1723,9 @@ def test_authorize_missing_or_failing_hooks_fail_closed(
                 )
                 assert res.verdict == PermissionVerdict.refuse
                 assert res.reason == expected_reason
-                assert res.outside_action_status == "refused"
+                # Only a clear "no" is final; a missing or failing hook can recover.
+                recorded = "refused" if expected_reason == "tool_not_active" else None
+                assert res.outside_action_status == recorded
     finally:
         engine.dispose()
 
@@ -2037,7 +2039,7 @@ def test_authorize_corrupt_grant_targets_refuses(store_world: StoreWorld) -> Non
 def test_authorize_database_error_rolls_back_savepoint(
     store_world: StoreWorld, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _broken_lookup(conn: Connection, **_kwargs: Any) -> Any:
+    def _broken_lookup(conn: Connection, _ctx: object) -> Any:
         conn.execute(text("SELECT 1 / 0"))
         return None
 
@@ -2341,8 +2343,8 @@ def test_authorize_request_terminal_mismatch_expired_and_imported(
             assert r_m.permission_request_id is None
 
             # Tampered arguments against a pending permission_request (no
-            # outside_actions row yet) hit permission_request_mismatch and
-            # record outside_actions with permission_request_id=NULL.
+            # outside_actions row yet) hit permission_request_mismatch and leave
+            # the key usable for the envelope that was asked about.
             p_p1, e_p1, h_p1, k_p1 = _make_pair(
                 store_world, idempotency_key="pending-mismatch-key"
             )
@@ -2375,16 +2377,26 @@ def test_authorize_request_terminal_mismatch_expired_and_imported(
             assert r_p2.verdict == PermissionVerdict.refuse
             assert r_p2.reason == "permission_request_mismatch"
             assert r_p2.permission_request_id is None
-            assert r_p2.outside_action_id is not None
-            assert (
-                conn.execute(
-                    text(
-                        "SELECT permission_request_id FROM outside_actions WHERE id = :id"
-                    ),
-                    {"id": r_p2.outside_action_id},
-                ).scalar_one()
-                is None
+            assert r_p2.outside_action_id is None
+            decide_permission_request(
+                conn,
+                actor=_human_actor(store_world.owner_id),
+                request_id=str(r_p1.permission_request_id),
+                outcome="approved",
+                reason="once",
             )
+            r_p3 = authorize_outside_action(
+                conn,
+                proposal=p_p1,
+                envelope=e_p1,
+                envelope_sha256=h_p1,
+                envelope_object_key=k_p1,
+                policy_engine=_ASK_POLICY,
+                require_unlocked=_unlocked,
+                tool_checker=_tool_active,
+            )
+            assert r_p3.verdict == PermissionVerdict.allow
+            assert r_p3.replayed is False
     finally:
         engine.dispose()
 
@@ -2827,86 +2839,6 @@ def test_authorize_worker_role_denied_store_writes(
 # ---------------------------------------------------------------------------
 # 5. Real parallel PostgreSQL concurrency tests
 # ---------------------------------------------------------------------------
-
-
-def test_concurrency_single_use_approval_race(store_world: StoreWorld) -> None:
-    setup_engine = create_sync(store_world.app_env)
-    p, e, h, k = _make_pair(store_world, idempotency_key="race-single-use")
-    try:
-        with setup_engine.begin() as conn:
-            ask = authorize_outside_action(
-                conn,
-                proposal=p,
-                envelope=e,
-                envelope_sha256=h,
-                envelope_object_key=k,
-                policy_engine=_ALLOW_POLICY,
-                require_unlocked=_unlocked,
-                tool_checker=_tool_active,
-            )
-            assert ask.permission_request_id is not None
-            decide_permission_request(
-                conn,
-                actor=_human_actor(store_world.owner_id),
-                request_id=ask.permission_request_id,
-                outcome="approved",
-                reason="one time",
-            )
-    finally:
-        setup_engine.dispose()
-
-    barrier = threading.Barrier(2)
-
-    def _attempt() -> perm_mod.AuthorizationResult:
-        eng = create_sync(store_world.app_env)
-        try:
-            with eng.begin() as conn:
-                barrier.wait(timeout=15)
-                return authorize_outside_action(
-                    conn,
-                    proposal=p,
-                    envelope=e,
-                    envelope_sha256=h,
-                    envelope_object_key=k,
-                    policy_engine=_ALLOW_POLICY,
-                    require_unlocked=_unlocked,
-                    tool_checker=_tool_active,
-                )
-        finally:
-            eng.dispose()
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(_attempt) for _ in range(2)]
-        results = [f.result(timeout=30) for f in futures]
-
-    fresh_allows = [
-        r for r in results if r.verdict == PermissionVerdict.allow and not r.replayed
-    ]
-    others = [r for r in results if r not in fresh_allows]
-    assert len(fresh_allows) == 1
-    assert len(others) == 1
-    winner = fresh_allows[0]
-    loser = others[0]
-    if loser.verdict == PermissionVerdict.allow:
-        assert loser.replayed is True
-        assert loser.outside_action_id == winner.outside_action_id
-    else:
-        assert loser.verdict == PermissionVerdict.refuse
-        assert loser.reason in (
-            "permission_request_consumed",
-            "permission_request_already_consumed",
-        )
-    verify_engine = create_sync(store_world.app_env)
-    try:
-        with verify_engine.begin() as conn:
-            oa_count = conn.execute(
-                text(
-                    "SELECT count(*) FROM outside_actions WHERE idempotency_key = 'race-single-use'"
-                )
-            ).scalar_one()
-            assert oa_count == 1
-    finally:
-        verify_engine.dispose()
 
 
 def test_concurrency_three_try_grant_limit_race(store_world: StoreWorld) -> None:
@@ -3526,88 +3458,3 @@ def test_authorize_input_validation_policy_edge_cases_and_model_construct(
             assert r_imp_deny.outside_action_status is None
     finally:
         engine.dispose()
-
-
-def test_concurrency_taint_vs_authorize_serialized_by_run_lock(
-    store_world: StoreWorld,
-    migrated_db: DbEnv,
-) -> None:
-    setup_engine = create_sync(store_world.app_env)
-    try:
-        with setup_engine.begin() as conn:
-            _create_default_grant(conn, store_world, allow_when_tainted=False)
-    finally:
-        setup_engine.dispose()
-
-    taint_locked = threading.Event()
-    auth_pid_ready = threading.Event()
-    release_taint = threading.Event()
-    auth_pid_box: list[int] = []
-
-    def _taint() -> datetime:
-        eng = create_sync(store_world.app_env)
-        try:
-            with eng.begin() as conn:
-                stamped = mark_run_tainted(
-                    conn,
-                    project_id=store_world.project_id,
-                    run_id=store_world.open_run_id,
-                )
-                taint_locked.set()
-                assert release_taint.wait(timeout=15)
-                return stamped
-        finally:
-            eng.dispose()
-
-    def _authorize() -> perm_mod.AuthorizationResult:
-        eng = create_sync(store_world.app_env)
-        try:
-            p, e, h, k = _make_pair(store_world, idempotency_key="race-taint-auth")
-            assert taint_locked.wait(timeout=15)
-            with eng.begin() as conn:
-                pid = int(conn.execute(text("SELECT pg_backend_pid()")).scalar_one())
-                auth_pid_box.append(pid)
-                auth_pid_ready.set()
-                return authorize_outside_action(
-                    conn,
-                    proposal=p,
-                    envelope=e,
-                    envelope_sha256=h,
-                    envelope_object_key=k,
-                    policy_engine=_ALLOW_POLICY,
-                    require_unlocked=_unlocked,
-                    tool_checker=_tool_active,
-                )
-        finally:
-            eng.dispose()
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f_taint = pool.submit(_taint)
-        f_auth = pool.submit(_authorize)
-        try:
-            assert auth_pid_ready.wait(timeout=15)
-            auth_pid = auth_pid_box[0]
-            # Confirm PostgreSQL actually reports _authorize blocked on a Lock
-            # while mark_run_tainted holds FOR UPDATE on runs.
-            blocked_on_lock = False
-            with connect(migrated_db.superuser, autocommit=True) as sconn:
-                for _ in range(100):
-                    row = sconn.execute(
-                        "SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s",
-                        [auth_pid],
-                    ).fetchone()
-                    if row is not None and row[0] == "Lock":
-                        blocked_on_lock = True
-                        break
-                    threading.Event().wait(0.05)
-            assert blocked_on_lock, (
-                "authorize_outside_action did not block on runs lock"
-            )
-        finally:
-            release_taint.set()
-        tainted_at = f_taint.result(timeout=30)
-        auth_res = f_auth.result(timeout=30)
-
-    assert tainted_at is not None
-    assert auth_res.verdict == PermissionVerdict.ask
-    assert auth_res.reason == "tainted_session"

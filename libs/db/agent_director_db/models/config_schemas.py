@@ -485,7 +485,7 @@ def _passes_guard(value: object) -> bool:
 
 def _is_text_list(value: object) -> bool:
     return isinstance(value, list) and all(
-        isinstance(item, str) and _is_storable_text(item) for item in value
+        isinstance(item, str) and is_storable_text(item) for item in value
     )
 
 
@@ -556,7 +556,7 @@ def json_depth_exceeds(value: object, limit: int = MAX_JSON_DEPTH) -> bool:
     return False
 
 
-def _is_storable_text(value: str) -> bool:
+def is_storable_text(value: str) -> bool:
     """Return whether PostgreSQL can store ``value``: no NUL and no lone surrogate."""
     try:
         value.encode("utf-8")
@@ -585,7 +585,7 @@ def _is_json_data(value: object) -> bool:
         elif isinstance(item, (list, tuple)):
             stack.extend(item)
         elif isinstance(item, str):
-            if not _is_storable_text(item):
+            if not is_storable_text(item):
                 return False
         elif isinstance(item, float):
             if not math.isfinite(item):
