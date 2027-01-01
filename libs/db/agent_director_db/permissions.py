@@ -1752,7 +1752,8 @@ def revoke_grant(
     stored ones cannot be read: that must not stop a revocation.
 
     Raises ``PermissionConflictError`` if the grant is imported or already revoked,
-    ``PermissionDeniedError`` and ``PermissionNotFoundError``.
+    ``PermissionDeniedError``, ``PermissionNotFoundError`` and
+    ``PermissionValidationError``.
     """
     _require_read_committed(conn, "revoke_grant")
     _require_id(grant_id, "permission_grant", "grant_id")
@@ -3214,7 +3215,8 @@ def record_outside_action_outcome(
 
     Never releases consumed ``permission_requests`` or ``permission_grant_uses`` slots.
     Raises ``PermissionConflictError`` if the action is imported or not ``dispatched``,
-    also when a repeated call reports the same outcome, and ``PermissionNotFoundError``.
+    also when a repeated call reports the same outcome, ``PermissionNotFoundError`` and
+    ``PermissionValidationError``.
     """
     _require_read_committed(conn, "record_outside_action_outcome")
     _require_id(project_id, "project", "project_id")

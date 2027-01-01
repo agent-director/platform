@@ -1745,7 +1745,7 @@ def test_authorize_missing_or_failing_hooks_fail_closed(
         engine.dispose()
 
 
-def test_authorize_policy_default_deny_and_ask_flow(
+def test_authorize_policy_unset_deny_and_ask_flow(
     store_world: StoreWorld,
 ) -> None:
     engine = create_sync(store_world.app_env)

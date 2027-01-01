@@ -946,17 +946,16 @@ def test_every_other_final_refusal_is_recorded(
         assert row is not None
         assert row[:2] == ("refused", error_code)
 
-    for status in ("denied", "cancelled"):
-        request_id = _ask(w, status)
-        if status == "denied":
-            _in_tx(w, partial(_decide, w=w, request_id=request_id, outcome="denied"))
-        else:
-            _replica_sql(
-                migrated_db,
-                "UPDATE public.permission_requests SET status = %s WHERE id = %s",
-                [status, request_id],
-            )
-        refused(status, f"request_{status}")
+    denied_id = _ask(w, "denied")
+    _in_tx(w, lambda c: _decide(c, w, denied_id, outcome="denied"))
+    refused("denied", "request_denied")
+    cancelled_id = _ask(w, "cancelled")
+    _replica_sql(
+        migrated_db,
+        "UPDATE public.permission_requests SET status = %s WHERE id = %s",
+        ["cancelled", cancelled_id],
+    )
+    refused("cancelled", "request_cancelled")
     _expire(migrated_db, "permission_requests", _ask(w, "expired"))
     refused("expired", "request_expired")
     _mark_imported(migrated_db, "permission_requests", _ask(w, "imported"))
