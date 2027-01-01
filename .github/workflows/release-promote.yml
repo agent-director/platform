@@ -59,7 +59,7 @@ jobs:
       - name: Set up mise
         uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.10
+          version: 2026.12.12
           cache: false
           working_directory: tool
 
@@ -201,7 +201,7 @@ jobs:
       - name: Set up mise for the workflow ref
         uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.10
+          version: 2026.12.12
           cache: false
           working_directory: tool
 
@@ -307,7 +307,7 @@ jobs:
       - name: Set up mise for the release commit
         uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.10
+          version: 2026.12.12
           cache: false
           working_directory: release
 
@@ -434,7 +434,7 @@ jobs:
       - name: Set up mise
         uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.10
+          version: 2026.12.12
           cache: false
           working_directory: tool
 
