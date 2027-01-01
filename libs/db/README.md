@@ -575,7 +575,7 @@ A file that the server accepts without this proof ends the run at once. It is no
 | `proof` | `etag-md5` | not measured yet |
 | `max_single_put_bytes` | `5 * 1024**3` (5 GiB) | S3 single-request `PutObject` limit |
 | `timeout_s` | `600.0` | not measured yet (one deadline shared by all files and targets in a run) |
-| `connect_timeout_s` | `60.0` | not measured yet (limits the connect and each write of the body, so a stall of the uplink up to this long does not restart a file) |
+| `connect_timeout_s` | `60.0` | not measured yet (limits the connect and each write of the body, so a shorter stall of the uplink does not restart a file; near the end of the time budget the limit is an equal share of the time left) |
 | `upload_attempts` / `upload_backoff_s` | `3` / `1.0` | shared with `agent_director_db/backup.py` |
 | `storage_class` | `None` | optional override via `--storage-class` or `$DB_BACKUP_OFFSITE_STORAGE_CLASS` |
 

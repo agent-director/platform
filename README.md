@@ -138,7 +138,7 @@ mise exec -- uv run --locked director db heads
 | `export`, `pack`, `import` | Move definitions, and with `--include-records` run records, between two databases at the same schema revision, as a signed YAML bundle |
 | `first-run-restore` | Import a signed records bundle only into an empty database. The optional `db-first-run-restore` initContainer runs it (see the chart README) |
 | `backup dump`, `backup seal` | Dump the platform and task tracker databases with a digest of every table, and encrypt them as one set. Nothing runs them on a schedule yet |
-| `backup check` | Restore the plain dumps into a scratch database, compare every table with its digest, and delete the plain files. It belongs between `dump` and `seal` |
+| `backup check` | Restore the plain dumps that `backup seal --keep-plain` left into a scratch database, compare every table with its digest, and delete the plain files |
 | `backup upload`, `backup probe-target` | Upload an encrypted set to off-site storage, and measure whether a throwaway bucket there protects what a write-only key uploads. Both need no database |
 | `vikunja prepare`, `vikunja provision` | Guard and back up the task tracker's own database before its migrations, and write its service accounts and token hashes. The `vikunja-prepare` and `vikunja-provision` initContainers of the `vikunja` Deployment run them (see the chart README) |
 

@@ -708,6 +708,48 @@ def test_a_signal_stops_an_upload_that_is_still_sending(
     assert stopped.wait(5.0)
 
 
+def test_a_signal_while_the_upload_thread_starts_abandons_the_upload(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    connecting = threading.Event()
+    interrupted = threading.Event()
+    workers: list[threading.Thread] = []
+    requests: list[str] = []
+    real_start = threading.Thread.start
+
+    class RecordingClient:
+        def put_object(self, *, Key: str, **_kwargs: object) -> dict[str, str]:
+            requests.append(Key)
+            return {}
+
+        def close(self) -> None:
+            pass
+
+    def connect(*_args: object, **_kwargs: object) -> RecordingClient:
+        connecting.set()
+        assert interrupted.wait(5.0)
+        return RecordingClient()
+
+    def interrupted_start(thread: threading.Thread) -> None:
+        real_start(thread)
+        workers.append(thread)
+        assert connecting.wait(5.0)
+        raise SystemExit(143)
+
+    monkeypatch.setattr(backup, "build_s3_client", connect)
+    monkeypatch.setattr(threading.Thread, "start", interrupted_start)
+    writer = backup.S3ObjectWriter(backup_config(environ))
+    with pytest.raises(SystemExit):
+        writer.put_within(
+            path, "k.dump.age", sha_hex, md5_b64, timeout_s=10.0, stall_s=10.0
+        )
+    interrupted.set()
+    workers[0].join(5.0)
+    assert not workers[0].is_alive()
+    assert requests == []
+
+
 def test_a_writer_that_cannot_check_its_file_is_refused(tmp_path: Path) -> None:
     writer = MemoryWriter()
     with pytest.raises(BackupConfigError, match="cannot check"):

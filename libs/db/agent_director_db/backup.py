@@ -491,10 +491,11 @@ class S3ObjectWriter:
         """One attempt that the caller stops waiting for after ``timeout_s`` seconds.
 
         An attempt that makes no progress fails early and leaves time for another
-        one: after the connect timeout when the server takes no more of the body,
-        and after ``stall_s`` when its answer does not come. The
-        local file is opened and validated synchronously before starting the
-        worker thread so ``dir_fd`` is never accessed after the caller unwinds.
+        one: after the connect timeout, or ``stall_s`` if that is shorter, when the
+        server takes no more of the body, and after ``stall_s`` when its answer
+        does not come. The local file is opened and validated synchronously
+        before starting the worker thread so ``dir_fd`` is never accessed after
+        the caller unwinds.
         The S3 upload itself (including client construction when no client was
         injected) runs on a worker thread: when ``timeout_s`` passes the caller
         raises ``BackupTimeoutError`` however slowly the server was accepting
