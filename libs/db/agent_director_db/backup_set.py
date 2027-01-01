@@ -455,7 +455,7 @@ def _write_private(path: Path, model: BaseModel, *, dir_fd: int | None = None) -
         handle.write(model.model_dump_json(indent=2).encode() + b"\n")
 
 
-def _credential(directory: Path, name: str) -> str:
+def read_credential(directory: Path, name: str) -> str:
     """One line from a mounted Secret's file. Errors name the file, never its content."""
     path = directory / name
     try:
@@ -704,8 +704,8 @@ def _vikunja_environment(
     return {
         **environ,
         "PGDATABASE": database,
-        "PGUSER": _credential(credentials, "username"),
-        "PGPASSWORD": _credential(credentials, "password"),
+        "PGUSER": read_credential(credentials, "username"),
+        "PGPASSWORD": read_credential(credentials, "password"),
     }
 
 

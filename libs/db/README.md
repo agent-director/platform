@@ -43,6 +43,7 @@
 | `agent_director_db/backup.py` | `BackupConfig`, `PgDumpBackup`, `S3ObjectWriter`, `run_backup_selftest`, and the dump steps that `backup_set` shares, such as `check_server`, `dump_database` and `verify_archive` (needs the `ops` extra) |
 | `agent_director_db/backup_crypto.py` | Recipient validation, streaming age encryption and single-pass digests (needs the `ops` extra) |
 | `agent_director_db/backup_set.py` | `dump_set` and `seal_set` behind `director-db backup`, and the strict models of `facts.json`, `set.json` and `upload.json` (needs the `ops` extra; see "Backup sets") |
+| `agent_director_db/offsite.py` | `upload_set`, `probe_target`, `OffsiteProfile`, `B2_DEFAULT_PROFILE`, `OffsiteConfig`, `S3Credentials`, and `load_credentials` behind `director-db backup upload` and `backup probe-target` (needs the `ops` extra; see "Off-site copies") |
 | `agent_director_db/restore_load.py` | `load` (the shared archive filter and `pg_restore` wrapper) and `check_set` behind `director-db backup check` (needs the `ops` extra; see "Restore check") |
 | `agent_director_db/digests.py` | `snapshot_digests`: the row count and content hash of every table in one exported snapshot; `compare` |
 | `agent_director_db/yamlio/` | The definitions export and import (needs the `ops` extra; see "Definitions export and import") |
@@ -65,7 +66,7 @@ Connections are described only by libpq variables: `PGHOST` (a hostname or an ab
 | `director-db heads` | Print the revision heads; opens no database connection |
 | `director-db revision -m MSG [--autogenerate]` | Developer only: create `NNNN_<slug>` on a database at head and rewrite `SCHEMA_HEAD` |
 | `director-db export`, `pack`, `import`, `first-run-restore` | Move a catalogue or records between databases (see "Definitions export and import" and "First-run records restore") |
-| `director-db backup dump`, `backup seal`, `backup check` | Dump both databases with a digest of every table, encrypt them as one set, and test-restore the plain dumps into the scratch database (see "Backup sets" and "Restore check") |
+| `director-db backup dump`, `backup seal`, `backup check`, `backup upload`, `backup probe-target` | Dump both databases with a digest of every table, encrypt them as one set, test-restore the plain dumps into the scratch database, upload a sealed set off-site, and measure a throwaway S3 target bucket (see "Backup sets", "Restore check" and "Off-site copies") |
 | `director-db vikunja prepare --expected-head ID --expected-count N [--lock-timeout SECONDS] [--dump-timeout SECONDS]` | Inspect `public.migration` in the Vikunja database, refuse unmanaged or ahead schemas, and take an encrypted backup before pending migrations (see "Vikunja database tooling") |
 | `director-db vikunja provision --token-dir DIR [--lock-timeout SECONDS]` | Validate token files, check `public.users` and `public.api_tokens`, and reconcile the Vikunja owner and bot accounts and their token hashes in one transaction (see "Vikunja database tooling") |
 
@@ -383,7 +384,7 @@ The sequence is fixed:
 7. Print the receipt line (stdout and termination message) and write `receipt.json` (`0600`: revisions, key, digests, time) directly in the scratch directory, outside the `backup-<id>` directories that the stale cleanup removes. The scratch `emptyDir` survives container restarts and ends with the pod.
 8. Remove the per-run directory, whatever happened.
 
-**Budget and size.** `--dump-timeout` (the chart's `dbMigrator.dumpBudgetSeconds`) is one budget for the whole backup: the version check, `pg_dump`, `pg_restore --list`, encryption and the upload, retries included. Each subprocess and the upload get only the time that is left; encryption cannot be interrupted, so the budget is checked when it finishes. An upload attempt that is still sending when the budget ends is abandoned, and an attempt that makes no progress fails after an equal share of the time left (a third for the first of three attempts), so a retry still has time. An attempt that has already sent its whole body cannot be stopped: the server can still store that object after the backup has failed, which leaves an encrypted object that no receipt names (the writer cannot delete it; the bucket lifecycle rule expires it). An expired budget exits 1 before any DDL. The chart caps `lockTimeoutSeconds + dumpBudgetSeconds` at 420 so DDL keeps headroom under the deploy wait. The plain dump and its ciphertext sit on the scratch volume together, so the scratch limit (`dbMigrator.scratchSizeLimit`, 2Gi by default) must exceed twice the dump, plus what encryption adds (a header of a few KiB and 16 bytes for each 64 KiB): a default install supports a dump of just under 1 GiB. The preflight above and a second check before encryption refuse a larger one with a clear error instead of an evicted pod. A dump is also limited to 5 GiB (a single `PutObject`), so a database whose dump is larger is not supported by this backup. Dumps hold personal data and audit metadata; a bucket lifecycle rule expires them after `dbMigrator.backupRetentionDays` (default 30) on a best-effort basis (see the chart README).
+**Budget and size.** `--dump-timeout` (the chart's `dbMigrator.dumpBudgetSeconds`) is one budget for the whole backup: the version check, `pg_dump`, `pg_restore --list`, encryption and the upload, retries included. Each subprocess and the upload get only the time that is left; encryption cannot be interrupted, so the budget is checked when it finishes. An upload attempt that is still sending when the budget ends is abandoned, and an attempt that makes no progress fails early, so a retry still has time: after 10 seconds when the server takes no more bytes, and after an equal share of the time left (a third for the first of three attempts) when its answer does not come. An attempt that has already sent its whole body cannot be stopped: the server can still store that object after the backup has failed, which leaves an encrypted object that no receipt names (the writer cannot delete it; the bucket lifecycle rule expires it). An expired budget exits 1 before any DDL. The chart caps `lockTimeoutSeconds + dumpBudgetSeconds` at 420 so DDL keeps headroom under the deploy wait. The plain dump and its ciphertext sit on the scratch volume together, so the scratch limit (`dbMigrator.scratchSizeLimit`, 2Gi by default) must exceed twice the dump, plus what encryption adds (a header of a few KiB and 16 bytes for each 64 KiB): a default install supports a dump of just under 1 GiB. The preflight above and a second check before encryption refuse a larger one with a clear error instead of an evicted pod. A dump is also limited to 5 GiB (a single `PutObject`), so a database whose dump is larger is not supported by this backup. Dumps hold personal data and audit metadata; a bucket lifecycle rule expires them after `dbMigrator.backupRetentionDays` (default 30) on a best-effort basis (see the chart README).
 
 **Receipt reuse.** A migration that keeps failing restarts the container, and each start would otherwise upload a new dump. With `DB_BACKUP_REUSE_POD_RECEIPT=1` (set by the chart on `db-migrate` and `vikunja-prepare` only) a restart in the same pod finds `receipt.json` for the same target revision, skips the dump and migrates against the dump that was already taken, which is also the right restore point after a partial apply. A new pod has an empty scratch volume and takes a new dump, so a stuck migration uploads one object per pod. A receipt whose key names another database is not reused, and `run_backup_selftest` always takes a new dump.
 
@@ -457,7 +458,7 @@ To see it: `SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE 
 
 ## Backup sets
 
-`director-db backup` backs up the platform and Vikunja databases together, as one *set*. The decisions behind it are in [ADR 013](../../docs/adr/013-backup-and-restore.md). A set is independent of the pre-migration backup above, which stays the restore point of one upgrade. Nothing runs these commands on a schedule, uploads their output or restores a set yet; "Restoring a set" below says what is known so far.
+`director-db backup` backs up the platform and Vikunja databases together, as one *set*. The decisions behind it are in [ADR 013](../../docs/adr/013-backup-and-restore.md). A set is independent of the pre-migration backup above, which stays the restore point of one upgrade. Nothing runs these commands on a schedule or restores a set yet; "Off-site copies" describes uploading a sealed set, and "Restoring a set" below says what is known so far about restore.
 
 The work is split into two commands so that no process needs both a database login and what comes after it. In two containers that share the work folder, only the one of `dump` gets a login. In the one-off pod of "Running commands in the cluster", `seal` inherits the login of the pod and does not use it.
 
@@ -537,6 +538,74 @@ director-db backup check --work DIR [--max-bytes BYTES] [--lock-timeout SECONDS]
 Before loading, the check revokes `PUBLIC` access on the scratch database (`REVOKE ALL ON DATABASE ... FROM PUBLIC`) and empties it with `DROP OWNED BY <scratch_role> CASCADE`, so leftovers from an earlier killed run do not disturb the next check. Each archive is loaded through `restore_load.load(..., privileges=False)` (`pg_restore --no-owner --no-privileges --exit-on-error` with the shared archive filter, never `--create`, `--clean` or `--role`), then hashed with `digests.snapshot_digests` and compared with `facts.json`. Size violations exit `1` before connecting to the scratch database (after deleting the plain files); differences and damaged or truncated archives exit `1` after emptying the scratch database and deleting the plain files. Retryable lock timeouts and transient database errors exit `75` and keep the plain files so the check can be retried.
 
 On success, the check records its result in the scratch database's comment (`COMMENT ON DATABASE <scratch> IS 'agent-director restore-check v1 status=ok checked_at=<UTC> taken_at=<UTC> databases=<names>'`, readable cluster-wide from `pg_shdescription` without connecting to `restore_check`) and appends the same summary line to `/dev/termination-log`.
+
+### Off-site copies
+
+```sh
+director-db backup upload --from DIR --tier {recent,daily} --credentials DIR
+                          [--monthly-credentials DIR] [--endpoint URL] [--region REGION]
+                          [--bucket NAME] [--monthly-bucket NAME] [--ca-bundle PATH]
+                          [--proof {sha256-echo,etag-md5,content-md5-only}]
+                          [--storage-class CLASS] [--timeout SECONDS]
+director-db backup probe-target --credentials DIR --bucket NAME
+                                [--read-credentials DIR] [--endpoint URL]
+                                [--region REGION] [--ca-bundle PATH] [--timeout SECONDS]
+```
+
+Both commands need no database (`PG*` variables are neither read nor required) and import `agent_director_db/offsite.py` lazily so the other CLI commands do not load the `ops` extra. Both accept `--endpoint` (default `$DB_BACKUP_S3_ENDPOINT`, must be `https://`), `--region` (default `$AWS_REGION` or `us-east-1`), and `--ca-bundle` (default `$AWS_CA_BUNDLE`; without either, the public certificate authorities that ship with botocore, not those of the operating system).
+
+**Object naming and tiers.** `upload` reads `upload.json` from `--from` and uploads every listed file in exact manifest order, with `set.json.age` last, under `<installation>/<system_identifier>/<UTC time>-<8 hex>/`.
+
+- `--tier recent` uploads to `--bucket` (default `$DB_BACKUP_BUCKET`) only. Passing `--monthly-bucket` or `--monthly-credentials` is refused.
+- `--tier daily` uploads to `--bucket` (default `$DB_BACKUP_BUCKET`) and requires both `--monthly-bucket` (default `$DB_BACKUP_MONTHLY_BUCKET`, which must differ from `--bucket`) and `--monthly-credentials` on every run, even on UTC days 4 through 31. When `taken_at` in `upload.json` (in UTC) falls on day 1, 2, or 3, a second copy is also uploaded to the monthly bucket under the same unique `<UTC time>-<8 hex>/` prefix, so every daily upload of those days stays as a monthly copy: with one a day, 3 copies per month and 3× the storage over the 365-day lock window. Later days never overwrite earlier dumps.
+
+The buckets need versioning and a default Object Lock in compliance mode: 2 days for `recent`, 30 for `daily` and 365 for `monthly`. An upload key needs only `writeFiles` and `listAllBucketNames`. `upload` neither sets nor checks an Object Lock: it relies on the default lock of the bucket, and a write-only key cannot read it back. Nothing in an upload shows that a copy is locked.
+
+**Proof of success.** `--proof` (or `$DB_BACKUP_OFFSITE_PROOF`) controls how a `PutObject` 2xx response is verified:
+
+- `sha256-echo`: requires the server to echo a `ChecksumSHA256` matching the SHA-256 sent.
+- `etag-md5`: requires a single-part ETag (after stripping one optional pair of surrounding double quotes and lowercasing, containing no `-`) matching the MD5 of the uploaded bytes.
+- `content-md5-only`: accepts a bare 2xx response without an echoed checksum or matching ETag. Use it only if a target offers nothing stronger and is proven (for example by `probe-target`) to refuse a wrong `Content-MD5`.
+
+A file that the server accepts without this proof ends the run at once. It is not sent again, because in a bucket with Object Lock each try would store another copy that nobody can delete. Other failures are tried up to three times.
+
+**Backblaze B2 profile.** Provider-specific S3 defaults live in `OffsiteProfile` / `B2_DEFAULT_PROFILE` in `agent_director_db/offsite.py`. Defaults marked *not measured yet* are conservative placeholders until measured against a real Backblaze B2 bucket with `probe-target`:
+
+| Field | Default | Status |
+|---|---|---|
+| `proof` | `etag-md5` | not measured yet |
+| `max_single_put_bytes` | `5 * 1024**3` (5 GiB) | S3 single-request `PutObject` limit |
+| `timeout_s` | `600.0` | not measured yet (one deadline shared by all files and targets in a run) |
+| `connect_timeout_s` | `60.0` | not measured yet (limits the connect and each write of the body, so a shorter stall of the uplink does not restart a file; near the end of the time budget the limit is an equal share of the time left) |
+| `upload_attempts` / `upload_backoff_s` | `3` / `1.0` | shared with `agent_director_db/backup.py` |
+| `storage_class` | `None` | optional override via `--storage-class` or `$DB_BACKUP_OFFSITE_STORAGE_CLASS` |
+
+**Credentials and folder checks.** `--credentials`, `--monthly-credentials` and `--read-credentials` each name a directory holding two regular files: `accessKey` and `secretKey` (each one printable ASCII line, at most 1024 bytes). Symlinks are allowed inside credential directories so Kubernetes Secret mounts (via `..data`) work. Values are hidden from `repr` and never appear in logs, error messages or stdout.
+
+`--from` may be mounted read-only. `upload` opens it with `O_DIRECTORY | O_NOFOLLOW`, requires it to belong to the invoking user, and holds a non-blocking exclusive `flock` on it for the run. Before uploading anything, it reads `upload.json` (at most 64 KiB) and refuses unexpected or missing files, non-regular files or symlinks, empty files, files larger than `max_single_put_bytes`, files that do not start with the `age` v1 header (`age-encryption.org/v1\n`), and SHA-256 or MD5 mismatches against `upload.json`. On success, it logs and appends a summary line (`offsite upload tier=<tier> <role>:s3://<bucket>/<prefix>(<count>) ...`) to `/dev/termination-log`.
+
+**Measuring a B2 target (`probe-target`).** Run this one command against a throwaway bucket (for example, one with a 1-day Object Lock) once a Backblaze B2 account exists to measure its S3 checksum, `If-None-Match`, write-key, and Object Lock behaviour:
+
+```sh
+director-db backup probe-target --endpoint https://<s3-endpoint> --bucket <throwaway-bucket> \
+  --credentials <write-key-dir> --read-credentials <read-key-dir>
+```
+
+`--bucket` is required explicitly and never falls back to `$DB_BACKUP_BUCKET`. The probe writes under a unique `probe-<UTC>-<8 hex>/` prefix, scopes all list calls to that prefix with `MaxKeys=10`, and checks valid `Content-MD5` upload, versioning (`VersionId`), ETag-vs-MD5, wrong `Content-MD5` refusal, `ChecksumSHA256` echo, `If-None-Match: *` behaviour, write-key denial of list/get/delete-version, overwrite plus delete-by-name, and (with `--read-credentials`) whether both versions, the overwritten one and the one that was current when its name was deleted, are still there byte for byte, and which retention `GetObjectRetention` reports for the first. The objects it writes stay in the bucket, except a version that the write key turned out to be able to delete and, in a bucket without versioning, `step1.bin`. It prints a sanitized JSON `ProbeReport` to stdout (no credentials, raw responses, `str(exc)`, or payload bytes) including `object_lock`, `recommended_proof`, and `passed`.
+
+`recommended_proof` is the strongest `--proof` that the bucket supports, or `null` when none was proven.
+
+| `object_lock` | Meaning |
+|---|---|
+| `compliance` | The version is locked in compliance mode until a time in the future. Only this value can pass |
+| `governance` | Locked, but a key with the right to bypass governance can delete the version |
+| `expired` | The server reports a retention time that is over |
+| `missing` | The server answers that the version has no retention |
+| `not_measured` | Nothing is known: no `--read-credentials`, a bucket without versioning, or a failed `GetObjectRetention`, for example because the read key may not see retention (on B2, `readFileRetentions`; not measured yet). `read_key_get_retention` shows the error |
+
+The probe proves the lock of this throwaway bucket, not of the buckets that hold backups. A refused delete of a version alone shows nothing about the lock, because a write-only key is refused either way; on a locked bucket it does not show either that the key lacks the right to delete. `--timeout` is checked before each request and limits each connect and each read, so a server that answers byte by byte can hold the probe longer.
+
+**Exit codes.** `0` on success (`probe-target` exits `0` only when `passed` is true), `1` on error (configuration, verification, upload failure, timeout budget expiry, or `probe-target` reporting `passed: false`), `2` on invalid arguments (argparse), `75` (`EX_TEMPFAIL`) when another command holds the `flock` lock on `--from`, and `129` (`SIGHUP`), `130` (`SIGINT`), `131` (`SIGQUIT`) or `143` (`SIGTERM`) when interrupted by a signal.
 
 ## Identity schema
 

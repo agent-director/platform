@@ -153,7 +153,7 @@ def max_cipher_bytes(plain_bytes: int, recipients: Sequence[str]) -> int:
     return plain_bytes + header + _AGE_TAG * (chunks + 1)
 
 
-def _open_regular_read(path: Path, *, dir_fd: int | None = None) -> int:
+def open_regular_read(path: Path, *, dir_fd: int | None = None) -> int:
     """Open ``path`` for reading without following symlinks or blocking on FIFOs."""
     target: Path | str = path.name if dir_fd is not None else path
     fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
@@ -184,7 +184,7 @@ def encrypt_file(
     if not parsed:
         raise BackupNotConfigured(RECIPIENTS_VARIABLE)
     cipher_target: Path | str = cipher.name if cipher_dir_fd is not None else cipher
-    with os.fdopen(_open_regular_read(plain, dir_fd=plain_dir_fd), "rb") as source:
+    with os.fdopen(open_regular_read(plain, dir_fd=plain_dir_fd), "rb") as source:
         cipher_fd = os.open(
             cipher_target,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,

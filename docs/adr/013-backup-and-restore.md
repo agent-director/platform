@@ -1,7 +1,7 @@
 # ADR 013: Backup and Restore
 
 ## Status
-Accepted. `director-db backup dump` and `backup seal` implement the backup set described here, `director-db backup check` restores a fresh dump into a scratch database and compares every table and sequence, and `director-db upgrade` marks a database as open and refuses one that a restore has not finished loading, or whose comment it cannot read. Everything else here is decided, not yet implemented: the schedule, the off-site upload, the test of the off-site copy, the restore command, everything that sets the other two states of the mark, and what happens to runs, outside writes and outside accounts after a restore.
+Accepted. `director-db backup dump` and `backup seal` implement the backup set described here, `director-db backup check` restores a fresh dump into a scratch database and compares every table and sequence, `director-db backup upload` uploads a sealed set to S3-compatible off-site storage (with `director-db backup probe-target` measuring a throwaway target bucket), and `director-db upgrade` marks a database as open and refuses one that a restore has not finished loading, or whose comment it cannot read. Everything else here is decided, not yet implemented: the schedule, the test of the off-site copy, the restore command, everything that sets the other two states of the mark, and what happens to runs, outside writes and outside accounts after a restore.
 
 ## Context
 The platform's records are in one PostgreSQL server on one machine. Before a migration, the migrator dumps the database into RustFS on the same machine. That covers a bad upgrade, not the loss of the machine.
@@ -16,8 +16,8 @@ A backup counts only if it can be restored without the machine that made it, and
 
 ### Where copies are
 - Off-cluster copies go to **Backblaze B2**. A **Synology NAS fetches** the daily and monthly copies from there. The cluster holds no login for the NAS. Cloudflare R2 has no write-only access, and an archive tier that takes a day to read breaks the one-hour target.
-- Every backup is kept 2 days, one a day for 30 days, and one a month for 12 months. There are **three buckets**, one for each time, because the provider sets the default lock for each bucket and a write key can be limited to one. The provider deletes old copies, and nobody can delete one earlier: the lock is in compliance mode. Only closing the whole account removes everything, and the copy on the NAS is for that case.
-- What B2 does with a write key, a lock and an expired file is taken from its documentation. It is **measured before the upload is built**, above all that a stolen write key cannot remove or replace a locked version.
+- Every backup is kept 2 days, one a day for 30 days, and one a month for 12 months. The daily backups of the first three days of a month all go to the monthly bucket, so that one failed day does not cost the month. There are **three buckets**, one for each time, because the provider sets the default lock for each bucket and a write key can be limited to one. The provider deletes old copies, and nobody can delete one earlier: the lock is in compliance mode. Only closing the whole account removes everything, and the copy on the NAS is for that case.
+- What B2 does with a write key, a lock and an expired file is taken from its documentation. It is **measured before the copies are relied on**: the write key and the lock with `backup probe-target`, above all that a stolen write key cannot remove or replace a locked version, and the removal of expired files separately, with a lifecycle rule.
 - Pre-migration dumps stay in RustFS. They serve the rollback of one upgrade in a living cluster.
 
 ### What a backup is
