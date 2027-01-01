@@ -37,7 +37,6 @@ ACCESS_KEY_FILE = "accessKey"
 SECRET_KEY_FILE = "secretKey"
 AGE_HEADER_MAGIC = b"age-encryption.org/v1\n"
 
-_MAX_CREDENTIAL_BYTES = 1024
 _MAX_UPLOAD_MANIFEST_BYTES = 64 * 1024
 _HASH_CHUNK_BYTES = 1024 * 1024
 _PROBE_MAX_KEYS = 10
@@ -56,19 +55,14 @@ class Tier(StrEnum):
 class OffsiteProfile:
     """Provider-specific S3 settings isolated in one place.
 
-    Backblaze B2 notes:
-    - B2 and S3 multipart uploads are limited to 10,000 parts (kept as a
-      documentation note rather than a runtime knob until multipart upload exists).
-    - Fields marked ``not measured yet`` use conservative defaults pending
-      measurement via ``director-db backup probe-target``.
+    Fields marked ``not measured yet`` use conservative defaults pending
+    measurement via ``director-db backup probe-target``.
     """
 
     # not measured yet: conservative default matching B2 MD5 ETag behavior
     proof: UploadProof = UploadProof.ETAG_MD5
     # S3 single-request PutObject limit (5 GiB)
     max_single_put_bytes: int = backup.MAX_SINGLE_PUT_BYTES
-    # not measured yet: intended multipart part size (100 MiB) for future large sets
-    part_size_bytes: int = 100 * 1024 * 1024
     # not measured yet: overall deadline shared by all uploads in a run
     timeout_s: float = DEFAULT_UPLOAD_TIMEOUT_S
     # not measured yet: per-socket connect timeout
@@ -76,13 +70,6 @@ class OffsiteProfile:
     upload_attempts: int = backup.UPLOAD_ATTEMPTS
     upload_backoff_s: float = backup.UPLOAD_BACKOFF_S
     storage_class: str | None = None
-    lock_days_recent: int = 2
-    lock_days_daily: int = 30
-    lock_days_monthly: int = 365
-    required_write_capabilities: tuple[str, ...] = (
-        "writeFiles",
-        "listAllBucketNames",
-    )
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.timeout_s) or self.timeout_s <= 0:
@@ -93,8 +80,6 @@ class OffsiteProfile:
             )
         if self.max_single_put_bytes <= 0:
             raise BackupConfigError("profile.max_single_put_bytes must be positive")
-        if self.part_size_bytes <= 0:
-            raise BackupConfigError("profile.part_size_bytes must be positive")
         if self.upload_attempts < 1:
             raise BackupConfigError("profile.upload_attempts must be at least 1")
         if not math.isfinite(self.upload_backoff_s) or self.upload_backoff_s < 0:
@@ -178,7 +163,6 @@ class UploadReport:
 class _VerifiedFile:
     entry: backup_set.UploadFile
     stat_key: tuple[int, int, int]
-    size: int
 
 
 @dataclass(frozen=True)
@@ -218,47 +202,26 @@ class ProbeReport:
     delete_by_name: ProbeStep
     read_key_list_versions: ProbeStep | None
     read_key_get_v1: ProbeStep | None
-    read_key_saw_v1: bool | None
+    read_key_get_v2: ProbeStep | None
     read_key_get_retention: ProbeStep | None
     object_lock: str
-    recommended_proof: str
+    recommended_proof: str | None
     passed: bool
 
 
-def _read_credential_file(directory: Path, name: str) -> str:
-    """Read one printable line from ``directory/name``. Never include its value."""
-    path = directory / name
-    try:
-        # Kubernetes Secret mounts are symlinks into ..data, so omit O_NOFOLLOW.
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise BackupConfigError(f"cannot read {path}: not a regular file")
-            with os.fdopen(fd, "rb") as handle:
-                fd = -1
-                data = handle.read(_MAX_CREDENTIAL_BYTES + 1)
-        finally:
-            if fd != -1:
-                os.close(fd)
-    except OSError as exc:
-        raise BackupConfigError(f"cannot read {path}: {exc.strerror}") from None
-    if len(data) > _MAX_CREDENTIAL_BYTES:
-        raise BackupConfigError(f"{path} must hold one line of printable text")
-    try:
-        value = data.decode("utf-8").removesuffix("\n")
-    except UnicodeDecodeError:
-        value = ""
+def _read_key(directory: Path, name: str) -> str:
+    value = backup_set.read_credential(directory, name)
     # botocore puts the access key into a header and names a character it cannot send.
-    if not value or not value.isascii() or not value.isprintable():
-        raise BackupConfigError(f"{path} must hold one line of printable text")
+    if not value.isascii():
+        raise BackupConfigError(f"{directory / name} must hold ASCII text")
     return value
 
 
 def load_credentials(directory: Path) -> S3Credentials:
     """Load ``accessKey`` and ``secretKey`` from a mounted Secret directory."""
     return S3Credentials(
-        access_key_id=_read_credential_file(directory, ACCESS_KEY_FILE),
-        secret_access_key=_read_credential_file(directory, SECRET_KEY_FILE),
+        access_key_id=_read_key(directory, ACCESS_KEY_FILE),
+        secret_access_key=_read_key(directory, SECRET_KEY_FILE),
     )
 
 
@@ -357,7 +320,6 @@ def _verify_folder_files(
             _VerifiedFile(
                 entry=entry,
                 stat_key=(info.st_dev, info.st_ino, info.st_size),
-                size=info.st_size,
             )
         )
     return verified
@@ -584,20 +546,18 @@ class _ProbeContext:
         try:
             yield client
         finally:
-            close = getattr(client, "close", None)
-            if callable(close):
-                close()
+            backup.close_client(client)
 
 
 def _probe_checksums(
     ctx: _ProbeContext,
     credentials: S3Credentials,
     prefix: str,
+    v1_key: str,
     v1_payload: bytes,
 ) -> tuple[str | None, bool, ProbeStep, ProbeStep, ProbeStep]:
     v1_sha_b64, v1_md5_hex, v1_md5_b64 = _digest_bytes(v1_payload)
     wrong_md5_b64 = base64.b64encode(b"\x00" * 16).decode("ascii")
-    v1_key = f"{prefix}step1.bin"
 
     v1_version_id: str | None = None
     etag_matches_md5 = False
@@ -610,9 +570,7 @@ def _probe_checksums(
                 ContentLength=len(v1_payload),
                 ContentMD5=v1_md5_b64,
             )
-        raw_vid = resp.get("VersionId")
-        if isinstance(raw_vid, str) and raw_vid and raw_vid != "null":
-            v1_version_id = raw_vid
+        v1_version_id = _version_id(resp)
         etag_matches_md5 = backup.etag_matches_md5(resp.get("ETag"), v1_md5_hex)
         valid_md5_put = ProbeStep(status="ok", http_status=_response_http_status(resp))
     except BackupTimeoutError:
@@ -765,13 +723,21 @@ def _probe_write_key_restrictions(
     return write_key_list, write_key_get, write_key_delete_version
 
 
+def _version_id(resp: Any) -> str | None:
+    """The version that a put created; ``None`` from a bucket without versioning."""
+    raw = resp.get("VersionId")
+    return raw if isinstance(raw, str) and raw and raw != "null" else None
+
+
 def _probe_overwrite_and_delete(
     ctx: _ProbeContext,
     credentials: S3Credentials,
     v1_key: str,
     v2_payload: bytes,
-) -> tuple[ProbeStep, ProbeStep]:
+) -> tuple[str | None, ProbeStep, ProbeStep]:
+    """Put ``v2`` over ``v1``, then delete the name while ``v2`` is current."""
     _, _, v2_md5_b64 = _digest_bytes(v2_payload)
+    v2_version_id: str | None = None
     try:
         with ctx.client(credentials, "overwrite_put") as client:
             resp = client.put_object(
@@ -781,6 +747,7 @@ def _probe_overwrite_and_delete(
                 ContentLength=len(v2_payload),
                 ContentMD5=v2_md5_b64,
             )
+        v2_version_id = _version_id(resp)
         overwrite_put = ProbeStep(status="ok", http_status=_response_http_status(resp))
     except BackupTimeoutError:
         raise
@@ -791,14 +758,14 @@ def _probe_overwrite_and_delete(
         with ctx.client(credentials, "delete_by_name") as client:
             resp = client.delete_object(Bucket=ctx.bucket, Key=v1_key)
         delete_by_name = ProbeStep(
-            status="hidden", http_status=_response_http_status(resp, default=204)
+            status="accepted", http_status=_response_http_status(resp, default=204)
         )
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe classifies refusal
         delete_by_name = _denied_step(exc)
 
-    return overwrite_put, delete_by_name
+    return v2_version_id, overwrite_put, delete_by_name
 
 
 # What S3 servers answer for an object without retention, or a bucket without a lock.
@@ -856,53 +823,60 @@ def _probe_object_lock(
     )
 
 
-def _probe_read_key_v1(
+def _probe_list_versions(
     ctx: _ProbeContext,
     read_credentials: S3Credentials,
     prefix: str,
     v1_key: str,
-    v1_version_id: str | None,
-    v1_payload: bytes,
-) -> tuple[ProbeStep, ProbeStep, bool]:
+    version_ids: set[str | None],
+) -> ProbeStep:
     try:
         with ctx.client(read_credentials, "read_key_list_versions") as client:
             listed = client.list_object_versions(
                 Bucket=ctx.bucket, Prefix=prefix, MaxKeys=_PROBE_MAX_KEYS
             )
-        versions = listed.get("Versions", [])
-        saw_v1 = v1_version_id is not None and any(
-            item.get("Key") == v1_key and item.get("VersionId") == v1_version_id
-            for item in versions
-        )
-        list_step = ProbeStep(
-            status="ok" if saw_v1 else "missing_v1",
-            http_status=_response_http_status(listed),
-        )
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
-        saw_v1 = False
-        list_step = _error_step(exc)
+        return _error_step(exc)
+    found = {
+        item.get("VersionId")
+        for item in listed.get("Versions", [])
+        if item.get("Key") == v1_key
+    }
+    return ProbeStep(
+        status="ok" if version_ids <= found else "missing_version",
+        http_status=_response_http_status(listed),
+    )
 
-    if v1_version_id is None:
-        return list_step, ProbeStep(status="skipped_no_version_id"), False
 
+def _probe_get_version(
+    ctx: _ProbeContext,
+    read_credentials: S3Credentials,
+    step: str,
+    key: str,
+    version_id: str | None,
+    payload: bytes,
+) -> ProbeStep:
+    """``ok`` only when the read key gets exactly ``payload`` for the version."""
+    if version_id is None:
+        return ProbeStep(status="skipped_no_version_id")
     try:
-        with ctx.client(read_credentials, "read_key_get_v1") as client:
-            got = client.get_object(
-                Bucket=ctx.bucket, Key=v1_key, VersionId=v1_version_id
-            )
-            data = _read_bounded_body(got.get("Body"), len(v1_payload) + 1)
-        exact = data == v1_payload
-        get_step = ProbeStep(
-            status="ok" if exact else "mismatch",
-            http_status=_response_http_status(got),
-        )
-        return list_step, get_step, saw_v1 and exact
+        with ctx.client(read_credentials, step) as client:
+            got = client.get_object(Bucket=ctx.bucket, Key=key, VersionId=version_id)
+            data = _read_bounded_body(got.get("Body"), len(payload) + 1)
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
-        return list_step, _error_step(exc), False
+        return _error_step(exc)
+    return ProbeStep(
+        status="ok" if data == payload else "mismatch",
+        http_status=_response_http_status(got),
+    )
+
+
+def _is_ok(step: ProbeStep | None) -> bool:
+    return step is not None and step.status == "ok"
 
 
 def probe_target(
@@ -961,7 +935,7 @@ def probe_target(
         valid_md5_put,
         bad_md5_put,
         checksum_sha256_put,
-    ) = _probe_checksums(ctx, credentials, prefix, v1_payload)
+    ) = _probe_checksums(ctx, credentials, prefix, v1_key, v1_payload)
     versioning_enabled = v1_version_id is not None
 
     if_none_match = _probe_if_none_match(
@@ -977,28 +951,35 @@ def probe_target(
             len(v1_payload) + 1,
         )
     )
-    overwrite_put, delete_by_name = _probe_overwrite_and_delete(
+    v2_version_id, overwrite_put, delete_by_name = _probe_overwrite_and_delete(
         ctx, credentials, v1_key, v2_payload
     )
 
     read_key_list_versions: ProbeStep | None = None
     read_key_get_v1: ProbeStep | None = None
-    read_key_saw_v1: bool | None = None
+    read_key_get_v2: ProbeStep | None = None
     read_key_get_retention: ProbeStep | None = None
     object_lock = "not_measured"
     if read_credentials is not None:
-        read_key_list_versions, read_key_get_v1, read_key_saw_v1 = _probe_read_key_v1(
-            ctx, read_credentials, prefix, v1_key, v1_version_id, v1_payload
+        read_key_list_versions = _probe_list_versions(
+            ctx, read_credentials, prefix, v1_key, {v1_version_id, v2_version_id}
+        )
+        read_key_get_v1 = _probe_get_version(
+            ctx, read_credentials, "read_key_get_v1", v1_key, v1_version_id, v1_payload
+        )
+        read_key_get_v2 = _probe_get_version(
+            ctx, read_credentials, "read_key_get_v2", v1_key, v2_version_id, v2_payload
         )
         read_key_get_retention, object_lock = _probe_object_lock(
             ctx, read_credentials, v1_key, v1_version_id
         )
 
+    recommended_proof: str | None = None
     if checksum_sha256_put.status == "echoed":
         recommended_proof = UploadProof.SHA256_ECHO.value
     elif etag_matches_md5:
         recommended_proof = UploadProof.ETAG_MD5.value
-    else:
+    elif _is_ok(valid_md5_put) and bad_md5_put.status == "refused":
         recommended_proof = UploadProof.CONTENT_MD5_ONLY.value
 
     passed = (
@@ -1011,8 +992,10 @@ def probe_target(
         and _is_denied(write_key_get)
         and _is_denied(write_key_delete_version)
         and overwrite_put.status == "ok"
-        and delete_by_name.status in {"hidden", "denied"}
-        and read_key_saw_v1 is True
+        and delete_by_name.status in {"accepted", "denied"}
+        and _is_ok(read_key_list_versions)
+        and _is_ok(read_key_get_v1)
+        and _is_ok(read_key_get_v2)
         and object_lock == "compliance"
     )
     return ProbeReport(
@@ -1031,7 +1014,7 @@ def probe_target(
         delete_by_name=delete_by_name,
         read_key_list_versions=read_key_list_versions,
         read_key_get_v1=read_key_get_v1,
-        read_key_saw_v1=read_key_saw_v1,
+        read_key_get_v2=read_key_get_v2,
         read_key_get_retention=read_key_get_retention,
         object_lock=object_lock,
         recommended_proof=recommended_proof,

@@ -551,14 +551,14 @@ director-db backup probe-target --credentials DIR --bucket NAME
                                 [--region REGION] [--ca-bundle PATH] [--timeout SECONDS]
 ```
 
-Both commands need no database (`PG*` variables are neither read nor required) and import `agent_director_db/offsite.py` lazily so the other CLI commands do not load the `ops` extra. Both accept `--endpoint` (default `$DB_BACKUP_S3_ENDPOINT`, must be `https://`), `--region` (default `$AWS_REGION` or `us-east-1`), and `--ca-bundle` (default `$AWS_CA_BUNDLE`; when omitted, the system trust store is used).
+Both commands need no database (`PG*` variables are neither read nor required) and import `agent_director_db/offsite.py` lazily so the other CLI commands do not load the `ops` extra. Both accept `--endpoint` (default `$DB_BACKUP_S3_ENDPOINT`, must be `https://`), `--region` (default `$AWS_REGION` or `us-east-1`), and `--ca-bundle` (default `$AWS_CA_BUNDLE`; without either, the public certificate authorities that ship with botocore, not those of the operating system).
 
 **Object naming and tiers.** `upload` reads `upload.json` from `--from` and uploads every listed file in exact manifest order, with `set.json.age` last, under `<installation>/<system_identifier>/<UTC time>-<8 hex>/`.
 
 - `--tier recent` uploads to `--bucket` (default `$DB_BACKUP_BUCKET`) only. Passing `--monthly-bucket` or `--monthly-credentials` is refused.
-- `--tier daily` uploads to `--bucket` (default `$DB_BACKUP_BUCKET`) and requires both `--monthly-bucket` (default `$DB_BACKUP_MONTHLY_BUCKET`, which must differ from `--bucket`) and `--monthly-credentials` on every run, even on UTC days 4 through 31. When `taken_at` in `upload.json` (in UTC) falls on day 1, 2, or 3, a second copy is also uploaded to the monthly bucket under the same unique `<UTC time>-<8 hex>/` prefix, so up to 3 separate monthly copies are kept per month (up to 3× monthly bucket storage over the 365-day lock window) and later days never overwrite earlier dumps.
+- `--tier daily` uploads to `--bucket` (default `$DB_BACKUP_BUCKET`) and requires both `--monthly-bucket` (default `$DB_BACKUP_MONTHLY_BUCKET`, which must differ from `--bucket`) and `--monthly-credentials` on every run, even on UTC days 4 through 31. When `taken_at` in `upload.json` (in UTC) falls on day 1, 2, or 3, a second copy is also uploaded to the monthly bucket under the same unique `<UTC time>-<8 hex>/` prefix, so every daily upload of those days stays as a monthly copy: with one a day, 3 copies per month and 3× the storage over the 365-day lock window. Later days never overwrite earlier dumps.
 
-`upload` neither sets nor checks an Object Lock: it relies on the default lock of the bucket, and a write-only key cannot read it back. Nothing in an upload shows that a copy is locked.
+The buckets need versioning and a default Object Lock in compliance mode: 2 days for `recent`, 30 for `daily` and 365 for `monthly`. An upload key needs only `writeFiles` and `listAllBucketNames`. `upload` neither sets nor checks an Object Lock: it relies on the default lock of the bucket, and a write-only key cannot read it back. Nothing in an upload shows that a copy is locked.
 
 **Proof of success.** `--proof` (or `$DB_BACKUP_OFFSITE_PROOF`) controls how a `PutObject` 2xx response is verified:
 
@@ -572,13 +572,10 @@ Both commands need no database (`PG*` variables are neither read nor required) a
 |---|---|---|
 | `proof` | `etag-md5` | not measured yet |
 | `max_single_put_bytes` | `5 * 1024**3` (5 GiB) | S3 single-request `PutObject` limit |
-| `part_size_bytes` | `100 * 1024 * 1024` (100 MiB) | not measured yet (intended multipart part size for future large sets; B2 and S3 allow at most 10,000 parts) |
 | `timeout_s` | `600.0` | not measured yet (one deadline shared by all files and targets in a run) |
 | `connect_timeout_s` | `10.0` | not measured yet (per-socket connect timeout) |
 | `upload_attempts` / `upload_backoff_s` | `3` / `1.0` | shared with `agent_director_db/backup.py` |
 | `storage_class` | `None` | optional override via `--storage-class` or `$DB_BACKUP_OFFSITE_STORAGE_CLASS` |
-| `lock_days_recent` / `lock_days_daily` / `lock_days_monthly` | `2` / `30` / `365` | the lock times the buckets should have; documentation only |
-| `required_write_capabilities` | `("writeFiles", "listAllBucketNames")` | the capabilities an upload key needs; documentation only |
 
 **Credentials and folder checks.** `--credentials`, `--monthly-credentials` and `--read-credentials` each name a directory holding two regular files: `accessKey` and `secretKey` (each one printable ASCII line, at most 1024 bytes). Symlinks are allowed inside credential directories so Kubernetes Secret mounts (via `..data`) work. Values are hidden from `repr` and never appear in logs, error messages or stdout.
 
@@ -591,7 +588,9 @@ director-db backup probe-target --endpoint https://<s3-endpoint> --bucket <throw
   --credentials <write-key-dir> --read-credentials <read-key-dir>
 ```
 
-`--bucket` is required explicitly and never falls back to `$DB_BACKUP_BUCKET`. The probe writes under a unique `probe-<UTC>-<8 hex>/` prefix, scopes all list calls to that prefix with `MaxKeys=10`, and checks valid `Content-MD5` upload, versioning (`VersionId`), ETag-vs-MD5, wrong `Content-MD5` refusal, `ChecksumSHA256` echo, `If-None-Match: *` behaviour, write-key denial of list/get/delete-version, overwrite plus delete-by-name, and (with `--read-credentials`) whether the original `v1` version survived intact and which retention `GetObjectRetention` reports for it. The objects it writes stay in the bucket. It prints a sanitized JSON `ProbeReport` to stdout (no credentials, raw responses, `str(exc)`, or payload bytes) including `object_lock`, `recommended_proof`, and `passed`.
+`--bucket` is required explicitly and never falls back to `$DB_BACKUP_BUCKET`. The probe writes under a unique `probe-<UTC>-<8 hex>/` prefix, scopes all list calls to that prefix with `MaxKeys=10`, and checks valid `Content-MD5` upload, versioning (`VersionId`), ETag-vs-MD5, wrong `Content-MD5` refusal, `ChecksumSHA256` echo, `If-None-Match: *` behaviour, write-key denial of list/get/delete-version, overwrite plus delete-by-name, and (with `--read-credentials`) whether both versions, the overwritten one and the one that was current when its name was deleted, are still there byte for byte, and which retention `GetObjectRetention` reports for the first. The objects it writes stay in the bucket, except a version that the write key turned out to be able to delete. It prints a sanitized JSON `ProbeReport` to stdout (no credentials, raw responses, `str(exc)`, or payload bytes) including `object_lock`, `recommended_proof`, and `passed`.
+
+`recommended_proof` is the strongest `--proof` that the bucket supports, or `null` when none was proven.
 
 | `object_lock` | Meaning |
 |---|---|

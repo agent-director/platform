@@ -146,6 +146,15 @@ def _config(
     )
 
 
+def _daily_config(server: FakeS3Server) -> offsite.OffsiteConfig:
+    return _config(
+        server,
+        tier=offsite.Tier.DAILY,
+        monthly_bucket=_MONTHLY_BUCKET,
+        monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
+    )
+
+
 def _run_upload(
     folder_path: Path, config: offsite.OffsiteConfig
 ) -> offsite.UploadReport:
@@ -670,15 +679,10 @@ def test_b2_default_profile_has_expected_configurable_defaults() -> None:
     profile = offsite.B2_DEFAULT_PROFILE
     assert profile.proof is UploadProof.ETAG_MD5
     assert profile.max_single_put_bytes == 5 * 1024**3
-    assert profile.part_size_bytes == 100 * 1024 * 1024
     assert profile.timeout_s > 0
     assert profile.connect_timeout_s > 0
     assert profile.upload_attempts >= 1
     assert profile.storage_class is None
-    assert profile.lock_days_recent == 2
-    assert profile.lock_days_daily == 30
-    assert profile.lock_days_monthly == 365
-    assert "writeFiles" in profile.required_write_capabilities
 
     with pytest.raises(BackupConfigError):
         offsite.OffsiteProfile(timeout_s=0)
@@ -727,6 +731,7 @@ def test_upload_timeout_bounds_local_folder_hashing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sealed, _ = _make_sealed_folder(tmp_path)
+    monkeypatch.setattr(offsite, "_HASH_CHUNK_BYTES", 8)
     clock_calls = 0
 
     def advancing_monotonic() -> float:
@@ -739,12 +744,82 @@ def test_upload_timeout_bounds_local_folder_hashing(
     monkeypatch.setattr(backup, "_monotonic", advancing_monotonic)
     with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
         profile = replace(offsite.B2_DEFAULT_PROFILE, timeout_s=5.0)
-        with pytest.raises(BackupTimeoutError, match="verifying "):
+        with pytest.raises(BackupTimeoutError, match="verifying platform"):
             _run_upload(sealed, _config(server, profile=profile))
         assert server.requests == []
 
 
+@pytest.mark.parametrize(
+    ("taken_at", "copied"),
+    [("2026-12-01T01:00:00+02:00", False), ("2026-11-30T23:00:00-02:00", True)],
+)
+def test_the_monthly_copy_depends_on_the_utc_day(
+    tmp_path: Path, taken_at: str, copied: bool
+) -> None:
+    sealed, _ = _make_sealed_folder(tmp_path, taken_at=taken_at)
+    with FakeS3Server(
+        tmp_path,
+        b2_etag_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
+    ) as server:
+        report = _run_upload(sealed, _daily_config(server))
+    assert [u.role for u in report.uploads] == ["daily", "monthly"][: 1 + copied]
+
+
+def test_a_file_replaced_during_the_run_is_not_uploaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sealed, manifest = _make_sealed_folder(tmp_path)
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        original = server._handle_put
+
+        def replace_next(req: FakeS3Request) -> tuple[int, dict[str, str], bytes]:
+            new = tmp_path / "new.age"
+            new.write_bytes((sealed / "vikunja.dump.age").read_bytes())
+            new.replace(sealed / "vikunja.dump.age")
+            return original(req)
+
+        monkeypatch.setattr(server, "_handle_put", replace_next)
+        with pytest.raises(BackupUploadError, match="changed after verification"):
+            _run_upload(sealed, _config(server, bucket=_RECENT_BUCKET))
+        assert server.keys(_RECENT_BUCKET) == [f"{manifest.prefix}platform.dump.age"]
+
+
+def test_all_files_and_targets_share_one_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sealed, manifest = _make_sealed_folder(tmp_path)
+    now = 100.0
+    monkeypatch.setattr(backup, "_monotonic", lambda: now)
+    with FakeS3Server(
+        tmp_path,
+        b2_etag_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
+    ) as server:
+        original = server._handle_put
+
+        def slow(req: FakeS3Request) -> tuple[int, dict[str, str], bytes]:
+            nonlocal now
+            now += 150.0
+            return original(req)
+
+        monkeypatch.setattr(server, "_handle_put", slow)
+        with pytest.raises(BackupTimeoutError):
+            _run_upload(sealed, _daily_config(server))
+        # Four uploads of 150 seconds use up 600: the daily set and one monthly dump.
+        _assert_stored_set(server, _DAILY_BUCKET, manifest)
+        assert server.keys(_MONTHLY_BUCKET) == [f"{manifest.prefix}platform.dump.age"]
+
+
 # --- probe_target tests ----------------------------------------------------
+
+
+def _probe(server: FakeS3Server) -> offsite.ProbeReport:
+    return offsite.probe_target(
+        endpoint=server.endpoint,
+        bucket="probe-throwaway",
+        credentials=_creds(),
+        read_credentials=_creds(READ_ACCESS, READ_SECRET),
+        ca_bundle=server.ca_bundle,
+    )
 
 
 def test_probe_target_b2_like_server_with_read_key_passes_and_recommends_etag_md5(
@@ -764,7 +839,8 @@ def test_probe_target_b2_like_server_with_read_key_passes_and_recommends_etag_md
     assert report.etag_matches_md5 is True
     assert report.object_lock == "compliance"
     assert report.recommended_proof == UploadProof.ETAG_MD5.value
-    assert report.read_key_saw_v1 is True
+    assert report.read_key_get_v1 is not None
+    assert report.read_key_get_v1.status == "ok"
     assert report.bad_md5_put.status == "refused"
     assert report.write_key_list.status == "denied"
     assert report.write_key_get.status == "denied"
@@ -801,7 +877,8 @@ def test_probe_target_fails_when_object_lock_disabled_even_with_write_only_key(
         )
     assert report.versioning_enabled is True
     assert report.write_key_delete_version.status == "denied"
-    assert report.read_key_saw_v1 is True
+    assert report.read_key_get_v1 is not None
+    assert report.read_key_get_v1.status == "ok"
     assert report.object_lock == "missing"
     assert report.passed is False
 
@@ -842,7 +919,7 @@ def test_probe_target_without_read_credentials_reports_not_measured_and_fails(
             ca_bundle=server.ca_bundle,
         )
     assert report.object_lock == "not_measured"
-    assert report.read_key_saw_v1 is None
+    assert report.read_key_get_v1 is None
     assert report.passed is False
 
 
@@ -955,6 +1032,108 @@ def test_probe_target_raises_backup_timeout_when_budget_expires(
             read_credentials=_creds(READ_ACCESS, READ_SECRET),
             ca_bundle=server.ca_bundle,
         )
+
+
+@pytest.mark.parametrize("last", range(1, 14))
+def test_probe_target_raises_when_the_budget_ends_before_any_later_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, last: int
+) -> None:
+    calls = 0
+
+    original = backup.Budget.remaining
+
+    def remaining(self: backup.Budget, step: str) -> float:
+        nonlocal calls
+        calls += 1
+        if calls > last:
+            raise BackupTimeoutError(f"expired before {step}")
+        return original(self, step)
+
+    monkeypatch.setattr(backup.Budget, "remaining", remaining)
+    with (
+        FakeS3Server(tmp_path, b2_etag_behavior()) as server,
+        pytest.raises(BackupTimeoutError, match="expired"),
+    ):
+        _probe(server)
+
+
+@pytest.mark.parametrize("event", ["overwrite", "delete"])
+def test_probe_target_fails_when_an_earlier_version_is_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    """A server that returns version ids but keeps only some of the versions."""
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        original_put, original_delete = server._handle_put, server._handle_delete
+
+        def put(req: FakeS3Request) -> tuple[int, dict[str, str], bytes]:
+            result = original_put(req)
+            if event == "overwrite":
+                del server._store[req.bucket][req.key][:-1]
+            return result
+
+        def delete(req: FakeS3Request) -> tuple[int, dict[str, str], bytes]:
+            if event == "delete" and "versionId" not in req.query:
+                server._store[req.bucket][req.key].pop()
+                return 204, {}, b""
+            return original_delete(req)
+
+        monkeypatch.setattr(server, "_handle_put", put)
+        monkeypatch.setattr(server, "_handle_delete", delete)
+        report = _probe(server)
+    lost, kept = report.read_key_get_v1, report.read_key_get_v2
+    if event == "delete":
+        lost, kept = kept, lost
+    assert lost is not None and lost.status == "error"
+    assert kept is not None and kept.status == "ok"
+    assert report.read_key_list_versions is not None
+    assert report.read_key_list_versions.status == "missing_version"
+    assert report.passed is False
+
+
+def test_probe_target_report_never_repeats_what_the_server_says(tmp_path: Path) -> None:
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        server.add_failure(
+            lambda _req: True,
+            status=403,
+            code="AccessDenied",
+            message=f"leak {WRITE_SECRET} {READ_SECRET}",
+        )
+        report = _probe(server)
+    text = json.dumps(dataclasses.asdict(report))
+    _assert_no_secrets(text)
+    assert "leak" not in text
+    assert report.recommended_proof is None
+    assert report.object_lock == "not_measured"
+
+
+def test_probe_target_touches_nothing_outside_its_prefix(tmp_path: Path) -> None:
+    with FakeS3Server(
+        tmp_path, b2_etag_behavior(object_lock=False, enforce_key_permissions=False)
+    ) as server:
+        conn = backup.S3ConnectionConfig(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            access_key_id=WRITE_ACCESS,
+            secret_access_key=WRITE_SECRET,
+            ca_bundle=server.ca_bundle,
+        )
+        client = backup.build_s3_client(conn)
+        client.put_object(Bucket="probe-throwaway", Key="live/set.json.age", Body=b"x")
+        client.close()
+        server.reset_requests()
+        report = _probe(server)
+        assert server.current_body("probe-throwaway", "live/set.json.age") == b"x"
+        assert all(
+            req.key.startswith(report.prefix) for req in server.requests if req.key
+        )
+
+
+def test_probe_target_recommends_no_proof_when_a_wrong_md5_is_accepted(
+    tmp_path: Path,
+) -> None:
+    behavior = b2_etag_behavior(accept_bad_md5=True, etag_mode="omit")
+    with FakeS3Server(tmp_path, behavior) as server:
+        assert _probe(server).recommended_proof is None
 
 
 def test_probe_target_429_on_bad_md5_is_error_not_refused(tmp_path: Path) -> None:
@@ -1083,7 +1262,7 @@ def test_load_credentials_rejects_oversize_non_utf8_non_printable_and_dir(
 
     # A header cannot carry it, and the error would name the character.
     (bad_dir / "accessKey").write_text("key\u2026\n", encoding="utf-8")
-    with pytest.raises(BackupConfigError, match="printable text") as excinfo:
+    with pytest.raises(BackupConfigError, match="ASCII") as excinfo:
         offsite.load_credentials(bad_dir)
     assert "2026" not in ascii(str(excinfo.value))
 
@@ -1146,7 +1325,6 @@ def test_probe_target_unversioned_and_content_md5_only_and_list_scoping(
     assert report.write_key_delete_version.status == "skipped_no_version_id"
     assert report.read_key_get_v1 is not None
     assert report.read_key_get_v1.status == "skipped_no_version_id"
-    assert report.read_key_saw_v1 is False
     assert report.object_lock == "not_measured"
     assert report.recommended_proof == "content-md5-only"
     assert report.if_none_match.status == "refused"
@@ -1160,6 +1338,7 @@ def test_probe_target_read_key_mismatch_and_bounded_close(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     closed_clients = 0
+    limits: list[float] = []
     original_build = backup.build_s3_client
 
     def tracking_build(
@@ -1168,6 +1347,8 @@ def test_probe_target_read_key_mismatch_and_bounded_close(
         timeout_s: float | None = None,
         connect_timeout_s: float = backup.DEFAULT_CONNECT_TIMEOUT_S,
     ) -> object:
+        assert timeout_s is not None
+        limits.append(timeout_s)
         client = original_build(
             config, timeout_s=timeout_s, connect_timeout_s=connect_timeout_s
         )
@@ -1203,9 +1384,9 @@ def test_probe_target_read_key_mismatch_and_bounded_close(
         )
     assert report.read_key_get_v1 is not None
     assert report.read_key_get_v1.status == "mismatch"
-    assert report.read_key_saw_v1 is False
     assert report.passed is False
-    assert closed_clients == 13
+    assert closed_clients == 14
+    assert all(0 < limit <= 600 for limit in limits)
 
 
 @pytest.mark.parametrize("failing_suffix", ["sha256.bin", "if-none-match.bin"])
@@ -1228,7 +1409,7 @@ def test_probe_target_500_on_feature_probe_marks_error_and_fails_passed(
         assert report.if_none_match.status == "error"
 
 
-def test_probe_target_unversioned_read_key_list_reports_missing_v1(
+def test_probe_target_unversioned_read_key_list_reports_missing_version(
     tmp_path: Path,
 ) -> None:
     behavior = FakeS3Behavior(versioned=False)
@@ -1241,5 +1422,5 @@ def test_probe_target_unversioned_read_key_list_reports_missing_v1(
             ca_bundle=server.ca_bundle,
         )
     assert report.read_key_list_versions is not None
-    assert report.read_key_list_versions.status == "missing_v1"
+    assert report.read_key_list_versions.status == "missing_version"
     assert report.passed is False

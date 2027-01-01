@@ -1509,7 +1509,7 @@ def test_a_credential_loses_one_line_end_and_nothing_else(
     tmp_path: Path, content: bytes, value: str
 ) -> None:
     (tmp_path / "password").write_bytes(content)
-    assert backup_set._credential(tmp_path, "password") == value
+    assert backup_set.read_credential(tmp_path, "password") == value
 
 
 @pytest.mark.parametrize("file", ["username", "password"])
@@ -1549,7 +1549,7 @@ def test_a_non_regular_credential_file_is_refused_without_blocking(
     else:
         target.mkdir()
     with pytest.raises(BackupConfigError, match=r"password: not a regular file"):
-        backup_set._credential(tmp_path, "password")
+        backup_set.read_credential(tmp_path, "password")
 
 
 def test_a_work_folder_that_is_a_link_or_a_file_is_refused(tmp_path: Path) -> None:

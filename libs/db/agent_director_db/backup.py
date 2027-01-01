@@ -66,6 +66,9 @@ SECRET_KEY_VARIABLE = "AWS_SECRET_ACCESS_KEY"
 REGION_VARIABLE = "AWS_REGION"
 SCRATCH_LIMIT_VARIABLE = "DB_BACKUP_SCRATCH_LIMIT_BYTES"
 REUSE_RECEIPT_VARIABLE = "DB_BACKUP_REUSE_POD_RECEIPT"
+MONTHLY_BUCKET_VARIABLE = "DB_BACKUP_MONTHLY_BUCKET"
+PROOF_VARIABLE = "DB_BACKUP_OFFSITE_PROOF"
+STORAGE_CLASS_VARIABLE = "DB_BACKUP_OFFSITE_STORAGE_CLASS"
 DEFAULT_REGION = "us-east-1"
 DEFAULT_CONNECT_TIMEOUT_S = 10.0
 RECEIPT_FILE = "receipt.json"
@@ -261,8 +264,9 @@ def build_s3_client(
     Without ``timeout_s`` the client retries up to three times with generous
     timeouts. With it the client makes exactly one attempt and both its connect
     and read timeouts (each one socket operation) stay within ``timeout_s``, so
-    the caller owns the retries and the deadline. When ``ca_bundle`` is ``None``,
-    the system trust store is used (``verify=True``).
+    the caller owns the retries and the deadline. Without ``ca_bundle`` botocore
+    trusts the public authorities it ships with (certifi), not the operating
+    system's store.
     """
     import boto3
     from botocore.config import Config
@@ -321,7 +325,7 @@ class _LocalUploadError(BackupUploadError):
     """Non-retryable local file validation failure before any S3 request."""
 
 
-def _close_client(client: Any) -> None:
+def close_client(client: Any) -> None:
     close = getattr(client, "close", None)
     if callable(close):
         close()
@@ -439,29 +443,15 @@ class S3ObjectWriter:
         self._connect_timeout_s = connect_timeout_s
 
     def _build_client(self, *, timeout_s: float | None = None) -> Any:
-        kwargs: dict[str, Any] = {}
-        if timeout_s is not None:
-            kwargs["timeout_s"] = timeout_s
-        if self._connect_timeout_s != DEFAULT_CONNECT_TIMEOUT_S:
-            kwargs["connect_timeout_s"] = self._connect_timeout_s
-        return build_s3_client(self._config, **kwargs)
+        return build_s3_client(
+            self._config,
+            timeout_s=timeout_s,
+            connect_timeout_s=self._connect_timeout_s,
+        )
 
-    def put(
-        self,
-        path: Path,
-        key: str,
-        sha256_hex: str,
-        md5_b64: str,
-        *,
-        dir_fd: int | None = None,
-        expected_stat: tuple[int, int, int] | None = None,
-    ) -> None:
+    def put(self, path: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
         handle, size = _open_upload_handle(
-            path,
-            key,
-            dir_fd=dir_fd,
-            expected_stat=expected_stat,
-            max_single_put_bytes=self._max_single_put_bytes,
+            path, key, max_single_put_bytes=self._max_single_put_bytes
         )
         owned_client: Any | None = None
         try:
@@ -482,7 +472,7 @@ class S3ObjectWriter:
         finally:
             handle.close()
             if owned_client is not None:
-                _close_client(owned_client)
+                close_client(owned_client)
 
     def put_within(
         self,
@@ -545,7 +535,7 @@ class S3ObjectWriter:
             finally:
                 handle.close()
                 if owned_client is not None:
-                    _close_client(owned_client)
+                    close_client(owned_client)
 
         worker = threading.Thread(target=attempt, name="backup-upload", daemon=True)
         try:
@@ -654,8 +644,9 @@ def upload_with_retries(
     put_within = getattr(writer, "put_within", None)
     extra: dict[str, Any] = {}
     if dir_fd is not None or expected_stat is not None:
-        extra["dir_fd"] = dir_fd
-        extra["expected_stat"] = expected_stat
+        if put_within is None:
+            raise BackupConfigError("this writer cannot check the file it sends")
+        extra = {"dir_fd": dir_fd, "expected_stat": expected_stat}
     failure: BackupUploadError | None = None
     for attempt in range(attempts):
         if attempt:
@@ -673,7 +664,7 @@ def upload_with_retries(
                     **extra,
                 )
             else:
-                writer.put(cipher, key, sha256_hex, md5_b64, **extra)
+                writer.put(cipher, key, sha256_hex, md5_b64)
             return
         except _LocalUploadError:
             raise

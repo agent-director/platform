@@ -478,7 +478,7 @@ def test_the_backup_module_never_uses_managed_transfers_or_listing() -> None:
         assert forbidden not in code, forbidden
 
 
-def test_build_s3_client_uses_system_trust_store_when_ca_bundle_is_none() -> None:
+def test_build_s3_client_verifies_tls_without_a_ca_bundle() -> None:
     conn = backup.S3ConnectionConfig(
         endpoint="https://s3.example.test",
         bucket="platform-db-backups",
@@ -677,6 +677,51 @@ def test_expected_stat_mismatch_fails_immediately_without_retries(
         )
     assert built == 0
     assert sleeps == []
+
+
+def test_a_signal_stops_an_upload_that_is_still_sending(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    stopped = threading.Event()
+
+    class EndlessClient:
+        def put_object(self, *, Body: Any, **_kwargs: object) -> dict[str, str]:
+            signal.raise_signal(signal.SIGTERM)
+            deadline = time.monotonic() + 10
+            try:
+                while time.monotonic() < deadline:
+                    Body.read(1)
+            except Exception:
+                stopped.set()
+                raise
+            return {}
+
+    writer = backup.S3ObjectWriter(backup_config(environ), client=EndlessClient())
+    with pytest.raises(SystemExit) as excinfo:
+        termination.run_until_signal(
+            lambda: writer.put_within(
+                path, "k.dump.age", sha_hex, md5_b64, timeout_s=10.0, stall_s=10.0
+            ),
+            cleanup=lambda: None,
+        )
+    assert excinfo.value.code == 143
+    assert stopped.wait(5.0)
+
+
+def test_a_writer_that_cannot_check_its_file_is_refused(tmp_path: Path) -> None:
+    writer = MemoryWriter()
+    with pytest.raises(BackupConfigError, match="cannot check"):
+        backup.upload_with_retries(
+            writer,
+            tmp_path / "f.age",
+            "k.age",
+            "0" * 64,
+            base64.b64encode(b"\x00" * 16).decode(),
+            backup.Budget(30.0),
+            expected_stat=(1, 2, 3),
+        )
+    assert writer.puts == []
 
 
 def test_s3_object_writer_closes_internally_built_clients(
@@ -1499,9 +1544,7 @@ def test_a_real_s3_writer_with_a_mismatched_echo_aborts_the_migration(
     stubber.activate()
     monkeypatch.setattr(backup, "_sleep", _no_sleep)
 
-    def stubbed_client(
-        _config: backup.BackupConfig, *, timeout_s: float | None = None
-    ) -> Any:
+    def stubbed_client(_config: backup.BackupConfig, **_: object) -> Any:
         return client
 
     monkeypatch.setattr(backup, "build_s3_client", stubbed_client)
@@ -1957,7 +2000,9 @@ def test_the_s3_writer_builds_its_client_with_the_stall_bound(
         def put_object(self, **_: Any) -> dict[str, Any]:
             return {"ChecksumSHA256": expected}
 
-    def build(_config: backup.BackupConfig, *, timeout_s: float | None = None) -> Any:
+    def build(
+        _config: backup.BackupConfig, *, timeout_s: float | None = None, **_: object
+    ) -> Any:
         requested.append(timeout_s)
         return Accepting()
 

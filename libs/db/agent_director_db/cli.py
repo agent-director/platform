@@ -558,33 +558,38 @@ def _cmd_backup_check(args: argparse.Namespace) -> int:
 def _resolve_s3_connection_args(
     args: argparse.Namespace,
 ) -> tuple[str, str, Path | None]:
-    endpoint = args.endpoint or os.environ.get("DB_BACKUP_S3_ENDPOINT", "")
+    # Imported here so the other commands never load the ops extra.
+    from agent_director_db import backup
+
+    endpoint = args.endpoint or os.environ.get(backup.ENDPOINT_VARIABLE, "")
     if not endpoint:
-        raise BackupNotConfigured("DB_BACKUP_S3_ENDPOINT")
-    region = args.region or os.environ.get("AWS_REGION") or "us-east-1"
-    ca_bundle_raw = args.ca_bundle or os.environ.get("AWS_CA_BUNDLE") or None
+        raise BackupNotConfigured(backup.ENDPOINT_VARIABLE)
+    region = (
+        args.region or os.environ.get(backup.REGION_VARIABLE) or backup.DEFAULT_REGION
+    )
+    ca_bundle_raw = args.ca_bundle or os.environ.get(backup.CA_BUNDLE_VARIABLE)
     ca_bundle = Path(ca_bundle_raw) if ca_bundle_raw else None
     return endpoint, region, ca_bundle
 
 
 def _cmd_backup_upload(args: argparse.Namespace) -> int:
     # Imported here so the other commands never load the ops extra.
-    from agent_director_db import backup_set, offsite
+    from agent_director_db import backup, backup_set, offsite
 
     endpoint, region, ca_bundle = _resolve_s3_connection_args(args)
-    bucket = args.bucket or os.environ.get("DB_BACKUP_BUCKET", "")
+    bucket = args.bucket or os.environ.get(backup.BUCKET_VARIABLE, "")
     if not bucket:
-        raise BackupNotConfigured("DB_BACKUP_BUCKET")
+        raise BackupNotConfigured(backup.BUCKET_VARIABLE)
     tier = offsite.Tier(args.tier)
     monthly_bucket: str | None
     if args.monthly_bucket is not None:
         monthly_bucket = args.monthly_bucket
     elif tier is offsite.Tier.DAILY:
-        monthly_bucket = os.environ.get("DB_BACKUP_MONTHLY_BUCKET") or None
+        monthly_bucket = os.environ.get(backup.MONTHLY_BUCKET_VARIABLE) or None
     else:
         monthly_bucket = None
 
-    env_proof = os.environ.get("DB_BACKUP_OFFSITE_PROOF")
+    env_proof = os.environ.get(backup.PROOF_VARIABLE)
     if args.proof is not None:
         proof = UploadProof(args.proof)
     elif env_proof:
@@ -592,7 +597,7 @@ def _cmd_backup_upload(args: argparse.Namespace) -> int:
             proof = UploadProof(env_proof)
         except ValueError:
             raise BackupConfigError(
-                "DB_BACKUP_OFFSITE_PROOF must be one of "
+                f"{backup.PROOF_VARIABLE} must be one of "
                 + ", ".join(mode.value for mode in UploadProof)
             ) from None
     else:
@@ -601,7 +606,7 @@ def _cmd_backup_upload(args: argparse.Namespace) -> int:
     storage_class = (
         args.storage_class
         if args.storage_class is not None
-        else (os.environ.get("DB_BACKUP_OFFSITE_STORAGE_CLASS") or None)
+        else (os.environ.get(backup.STORAGE_CLASS_VARIABLE) or None)
     )
     profile = dataclasses.replace(
         offsite.B2_DEFAULT_PROFILE,
@@ -627,17 +632,9 @@ def _cmd_backup_upload(args: argparse.Namespace) -> int:
         profile=profile,
     )
     with backup_set.Folder(args.source) as source:
-        report = run_until_signal(
+        run_until_signal(
             lambda: offsite.upload_set(source, config),
             cleanup=lambda: None,
-        )
-    for item in report.uploads:
-        _logger.info(
-            "uploaded role=%s bucket=%s prefix=%s files=%d",
-            item.role,
-            item.bucket,
-            item.prefix,
-            len(item.keys),
         )
     return EXIT_OK
 
@@ -855,7 +852,7 @@ def _add_backup_parser(
         "--ca-bundle",
         metavar="PATH",
         help="absolute path to a custom CA bundle (default: $AWS_CA_BUNDLE, "
-        "or system trust store when unset)",
+        "or the public CAs shipped with botocore when unset)",
     )
     upload.add_argument(
         "--proof",
@@ -919,7 +916,7 @@ def _add_backup_parser(
         "--ca-bundle",
         metavar="PATH",
         help="absolute path to a custom CA bundle (default: $AWS_CA_BUNDLE, "
-        "or system trust store when unset)",
+        "or the public CAs shipped with botocore when unset)",
     )
     probe.add_argument(
         "--timeout",

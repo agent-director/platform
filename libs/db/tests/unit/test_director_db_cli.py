@@ -790,6 +790,8 @@ def test_backup_upload_cli_and_env_precedence(
     (mcreds / "secretKey").write_text("msk\n", encoding="utf-8")
     ca_file = tmp_path / "ca.pem"
     ca_file.write_text("dummy\n", encoding="utf-8")
+    other_ca = tmp_path / "other-ca.pem"
+    other_ca.write_text("dummy\n", encoding="utf-8")
     src = tmp_path / "src"
     src.mkdir(mode=0o700)
 
@@ -810,29 +812,27 @@ def test_backup_upload_cli_and_env_precedence(
     monkeypatch.setenv("AWS_CA_BUNDLE", str(ca_file))
     monkeypatch.setenv("DB_BACKUP_OFFSITE_PROOF", "sha256-echo")
     monkeypatch.setenv("DB_BACKUP_OFFSITE_STORAGE_CLASS", "STANDARD_IA")
+    monkeypatch.setenv("AWS_REGION", "us-west-2")
 
     # Env vars apply when CLI flags are omitted.
-    assert (
-        cli.main(
-            [
-                "backup",
-                "upload",
-                "--from",
-                str(src),
-                "--tier",
-                "daily",
-                "--credentials",
-                str(creds),
-                "--monthly-credentials",
-                str(mcreds),
-            ]
-        )
-        == 0
-    )
+    daily = [
+        "backup",
+        "upload",
+        "--from",
+        str(src),
+        "--tier",
+        "daily",
+        "--credentials",
+        str(creds),
+        "--monthly-credentials",
+        str(mcreds),
+    ]
+    assert cli.main(daily) == 0
     cfg = captured[-1]
     assert cfg.bucket == "daily-bucket"
     assert cfg.monthly_bucket == "monthly-bucket"
     assert cfg.ca_bundle == ca_file
+    assert cfg.region == "us-west-2"
     assert cfg.profile.proof is UploadProof.SHA256_ECHO
     assert cfg.profile.storage_class == "STANDARD_IA"
 
@@ -852,6 +852,16 @@ def test_backup_upload_cli_and_env_precedence(
                 "content-md5-only",
                 "--storage-class",
                 "GLACIER",
+                "--endpoint",
+                "https://other.example.test",
+                "--region",
+                "eu-central-1",
+                "--bucket",
+                "other-bucket",
+                "--ca-bundle",
+                str(other_ca),
+                "--timeout",
+                "42",
             ]
         )
         == 0
@@ -860,6 +870,14 @@ def test_backup_upload_cli_and_env_precedence(
     assert cfg2.monthly_bucket is None
     assert cfg2.profile.proof is UploadProof.CONTENT_MD5_ONLY
     assert cfg2.profile.storage_class == "GLACIER"
+    assert cfg2.endpoint == "https://other.example.test"
+    assert cfg2.region == "eu-central-1"
+    assert cfg2.bucket == "other-bucket"
+    assert cfg2.ca_bundle == other_ca
+    assert cfg2.profile.timeout_s == 42
+
+    assert cli.main([*daily, "--monthly-bucket", "other-monthly"]) == 0
+    assert captured[-1].monthly_bucket == "other-monthly"
 
     # Invalid env values exit 1 with clear error messages.
     monkeypatch.setenv("DB_BACKUP_OFFSITE_PROOF", "bogus")
@@ -954,8 +972,10 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
         cli.main(["backup", "probe-target", "--credentials", str(creds)])
     assert excinfo.value.code == 2
 
+    seen: dict[str, object] = {}
+
     def fake_probe(**kwargs: object) -> offsite.ProbeReport:
-        assert kwargs["bucket"] == "throwaway-probe"
+        seen.update(kwargs)
         step = offsite.ProbeStep(status="ok", http_status=200)
         return offsite.ProbeReport(
             bucket="throwaway-probe",
@@ -972,10 +992,10 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
                 status="denied", http_status=403
             ),
             overwrite_put=step,
-            delete_by_name=offsite.ProbeStep(status="hidden", http_status=200),
+            delete_by_name=offsite.ProbeStep(status="accepted", http_status=204),
             read_key_list_versions=step,
             read_key_get_v1=step,
-            read_key_saw_v1=True,
+            read_key_get_v2=step,
             read_key_get_retention=step,
             object_lock="compliance",
             recommended_proof="etag-md5",
@@ -983,6 +1003,10 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
         )
 
     monkeypatch.setattr(offsite, "probe_target", fake_probe)
+    read_creds = tmp_path / "read-creds"
+    read_creds.mkdir(mode=0o700)
+    (read_creds / "accessKey").write_text("rak\n", encoding="utf-8")
+    (read_creds / "secretKey").write_text("rsk\n", encoding="utf-8")
     code = cli.main(
         [
             "backup",
@@ -991,9 +1015,17 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
             str(creds),
             "--bucket",
             "throwaway-probe",
+            "--read-credentials",
+            str(read_creds),
+            "--timeout",
+            "42",
         ]
     )
     assert code == 0
+    assert seen["bucket"] == "throwaway-probe"
+    assert seen["credentials"] == offsite.S3Credentials("ak", "sk")
+    assert seen["read_credentials"] == offsite.S3Credentials("rak", "rsk")
+    assert seen["timeout_s"] == 42
     import json
 
     payload = json.loads(capsys.readouterr().out)
