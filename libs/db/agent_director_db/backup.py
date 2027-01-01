@@ -529,6 +529,8 @@ class S3ObjectWriter:
         try:
             worker.start()
         except BaseException:
+            # A signal can end ``start`` when the worker already runs.
+            abandoned.set()
             handle.close()
             raise
         try:

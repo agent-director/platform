@@ -681,10 +681,12 @@ def test_a_signal_stops_an_upload_that_is_still_sending(
 ) -> None:
     path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
     stopped = threading.Event()
+    main_thread = threading.get_ident()
 
     class EndlessClient:
         def put_object(self, *, Body: Any, **_kwargs: object) -> dict[str, str]:
-            signal.raise_signal(signal.SIGTERM)
+            # Only a signal to the main thread interrupts its wait for the worker.
+            signal.pthread_kill(main_thread, signal.SIGTERM)
             deadline = time.monotonic() + 10
             try:
                 while time.monotonic() < deadline:
