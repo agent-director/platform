@@ -66,7 +66,7 @@ rustfs:
   bucketInit:
     image:
       repository: docker.io/amazon/aws-cli
-      tag: "2.44.2@sha256:8e55a5c3781f1955396e0192a05385a2f654796a17f77dee5180ea34a7dac315"
+      tag: "2.44.3@sha256:d65adaae3d922167c7e726bc66049180e199db21b69fe73677d4a1c134064ee6"
       pullPolicy: IfNotPresent
     # RustFS rc client that provisions the backup writer user and policy, one initContainer per step. It receives
     # the root key via RC_HOST_rfs and the writer secret via --secret-from-env (requires rc with both, e.g. v0.1.40+;
@@ -306,7 +306,7 @@ temporalDev:
   enabled: false
   image:
     repository: docker.io/temporalio/admin-tools
-    tag: "1.32.3@sha256:3543f8b37ea077e2a220e56644ddb87024ad1b4311d217de57faed0b49ef40d5"
+    tag: "1.33.0@sha256:6a92ffde3fd4d949204e3216b0c749bcc536b2902ec808ea665059762fcca27f"
   service:
     port: 7233
   resources:
@@ -343,7 +343,7 @@ temporal:
     replicaCount: 1
     image:
       repository: docker.io/temporalio/server
-      tag: "1.32.3@sha256:58396de462cc6bba5fc9590412ca1a1e7a112f2a1ae048b1db93b0ca5d8aa3a3"
+      tag: "1.33.0@sha256:186e82429c2c22489a82cd1ef38f22b101d3b9e06a4e1d88b662061587182518"
       pullPolicy: IfNotPresent
     resources:
       requests:
@@ -368,7 +368,7 @@ temporal:
   admintools:
     image:
       repository: docker.io/temporalio/admin-tools
-      tag: "1.32.3@sha256:3543f8b37ea077e2a220e56644ddb87024ad1b4311d217de57faed0b49ef40d5"
+      tag: "1.33.0@sha256:6a92ffde3fd4d949204e3216b0c749bcc536b2902ec808ea665059762fcca27f"
       pullPolicy: IfNotPresent
   schema:
     backoffLimit: 100
