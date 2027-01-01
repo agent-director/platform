@@ -44,12 +44,15 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
-      {{- if $migrator }}
       # Each provisioning step runs rc directly without a shell, one initContainer per step. The root key
       # reaches rc only through RC_HOST_rfs, and the writer secret reaches rc-user-add only through
       # --secret-from-env, so neither secret appears in argv.
       initContainers:
-        {{- range $step := list (dict "name" "rc-user-add" "user" true) (dict "name" "rc-policy-create") (dict "name" "rc-policy-attach" "user" true) }}
+        {{- $steps := list (dict "name" "rc-snapshot-create") (dict "name" "rc-snapshot-clear-expiry") }}
+        {{- if $migrator }}
+        {{- $steps = concat $steps (list (dict "name" "rc-user-add" "user" true) (dict "name" "rc-policy-create") (dict "name" "rc-policy-attach" "user" true)) }}
+        {{- end }}
+        {{- range $step := $steps }}
         - name: {{ $step.name }}
           image: {{ $.Values.rustfs.bucketInit.adminImage | quote }}
           imagePullPolicy: {{ $.Values.rustfs.bucketInit.image.pullPolicy }}
@@ -65,7 +68,11 @@ spec:
             limits:
               cpu: 200m
               memory: 128Mi
-          {{- if eq $step.name "rc-user-add" }}
+          {{- if eq $step.name "rc-snapshot-create" }}
+          args: [bucket, create, --ignore-existing, {{ printf "rfs/%s" $.Values.rustfs.snapshotBucket | quote }}]
+          {{- else if eq $step.name "rc-snapshot-clear-expiry" }}
+          args: [bucket, lifecycle, rule, remove, --all, {{ printf "rfs/%s" $.Values.rustfs.snapshotBucket | quote }}]
+          {{- else if eq $step.name "rc-user-add" }}
           args: [admin, user, add, rfs, "$(WRITER_ACCESS_KEY)", --secret-from-env, WRITER_SECRET_KEY]
           {{- else if eq $step.name "rc-policy-create" }}
           args: [admin, policy, create, rfs, {{ $policyName }}, /etc/db-backup-policy/policy.json]
@@ -109,11 +116,12 @@ spec:
             - name: rustfs-trust
               mountPath: /etc/rustfs-ca
               readOnly: true
+            {{- if eq $step.name "rc-policy-create" }}
             - name: db-backup-policy
               mountPath: /etc/db-backup-policy
               readOnly: true
+            {{- end }}
         {{- end }}
-      {{- end }}
       containers:
         - name: create-bucket
           image: "{{ .Values.rustfs.bucketInit.image.repository }}:{{ .Values.rustfs.bucketInit.image.tag }}"
@@ -147,6 +155,32 @@ spec:
               ensure_bucket "$BUCKET"
               {{- if $migrator }}
               ensure_bucket "$DB_BACKUP_BUCKET"
+              # Use the complete, auto-paginated JSON listing so embedded newlines stay inside keys.
+              aws s3api list-objects-v2 --bucket="$DB_BACKUP_BUCKET" --query 'Contents[].Key || `[]`' --output json --cli-connect-timeout 5 --cli-read-timeout 10 > "$HOME/keys.json"
+              python3 - "$HOME/keys.json" <<'PY'
+              import json, re, sys
+              from datetime import datetime
+
+              # Both migrators use the same timestamp and cipher digest suffix.
+              rev = r"[0-9]{4}_[a-z0-9]+(?:_[a-z0-9]+)*"
+              platform = re.compile(rf"platform/({rev})_to_({rev})")
+              vikunja = re.compile(r"vikunja/(?:none|[0-9]{14})_to_[0-9]{14}")
+              dump = re.compile(r"([0-9]{8}T[0-9]{6}Z)-[0-9a-f]{12}\.dump\.age")
+              refusal = "refusing backup expiry: bucket contains a non-backup key"
+              with open(sys.argv[1]) as listing:
+                  for key in json.load(listing):
+                      path, _, filename = key.rpartition("/")
+                      revisions = platform.fullmatch(path)
+                      if not vikunja.fullmatch(path) and (not revisions or max(map(len, revisions.groups())) > 32):
+                          sys.exit(refusal)
+                      match = dump.fullmatch(filename)
+                      if not match:
+                          sys.exit(refusal)
+                      try:
+                          datetime.strptime(match[1], "%Y%m%dT%H%M%SZ")
+                      except ValueError:
+                          sys.exit(refusal)
+              PY
               aws s3api put-bucket-lifecycle-configuration --bucket="$DB_BACKUP_BUCKET" --lifecycle-configuration "$DB_BACKUP_LIFECYCLE" --cli-connect-timeout 5 --cli-read-timeout 10
               {{- end }}
           env:

@@ -432,6 +432,51 @@ def test_check_refuses_live_database_names_and_roles(
     assert _work_names(seeded_backup.work) == set()
 
 
+@pytest.mark.parametrize(
+    ("ddl", "other_owner"),
+    [
+        ("CREATE TABLE public.keep_me (id int)", False),
+        ("CREATE SCHEMA live; CREATE TABLE live.keep_me (id int)", False),
+        ("CREATE TYPE public.keep_me AS ENUM ('live')", True),
+        ("CREATE SCHEMA live", True),
+        ("SELECT lo_create(1234)", False),
+        ("SELECT lo_create(0)", True),
+    ],
+)
+def test_cleanup_refuses_unmarked_nonempty_database(
+    scratch_target: ScratchEnv, ddl: str, other_owner: bool
+) -> None:
+    with connect(
+        scratch_target.superuser if other_owner else scratch_target.env
+    ) as conn:
+        run_sql(conn, ddl)
+    assert not restore_load.cleanup_scratch(scratch_target.env)
+    assert_unclaimed(scratch_target)
+
+
+def assert_unclaimed(target: ScratchEnv) -> None:
+    with connect(target.env) as conn:
+        assert conn.execute(
+            "SELECT shobj_description(oid, 'pg_database'), datacl "
+            "FROM pg_database WHERE datname = current_database()"
+        ).fetchone() == (None, None)
+
+
+def test_check_refuses_unmarked_nonempty_database(
+    seeded_backup: SeededBackup, scratch_target: ScratchEnv
+) -> None:
+    with connect(scratch_target.env) as conn:
+        run_sql(conn, "CREATE TABLE public.keep_me AS SELECT 42 AS id")
+    with (
+        backup_set.Folder(seeded_backup.work) as folder,
+        pytest.raises(RestorePreflightError, match="not empty"),
+    ):
+        restore_load.check_set(scratch_target.env, folder)
+    assert_unclaimed(scratch_target)
+    with connect(scratch_target.env) as conn:
+        assert conn.execute("SELECT id FROM public.keep_me").fetchone() == (42,)
+
+
 def test_check_refuses_a_marked_database_even_named_restore_check(
     seeded_backup: SeededBackup, scratch_target: ScratchEnv
 ) -> None:
@@ -698,6 +743,7 @@ def test_a_killed_check_leaving_objects_does_not_disturb_the_next_check(
     seeded_backup: SeededBackup, scratch_target: ScratchEnv
 ) -> None:
     # Simulate a previous check killed with SIGKILL mid-restore.
+    assert restore_load.cleanup_scratch(scratch_target.env)
     with connect(scratch_target.env) as conn:
         run_sql(
             conn,
@@ -1109,7 +1155,8 @@ def test_cleanup_scratch_respects_advisory_lock_and_refuses_live_db(
     scratch_target: ScratchEnv,
     seeded_backup: SeededBackup,
 ) -> None:
-    # Dirty the scratch DB
+    # Dirty a previously claimed scratch DB.
+    assert restore_load.cleanup_scratch(scratch_target.env)
     with connect(scratch_target.env) as conn:
         run_sql(conn, "CREATE TABLE public.dirty (id int)")
     assert _foreign_objects(scratch_target.env) != []
@@ -1177,6 +1224,12 @@ def test_hostile_dump_cannot_forge_ok_comment_or_public_grant_on_failure(
         budget: Any = None,
         folder: Any = None,
     ) -> None:
+        # The first load must already have a durable marker if the process dies.
+        with connect(scratch_target.env) as observer:
+            assert observer.execute(
+                "SELECT shobj_description(oid, 'pg_database') "
+                "FROM pg_database WHERE datname = current_database()"
+            ).fetchone() == (restore_load.SCRATCH_MARKER,)
         real_load(
             archive,
             connection,
@@ -1212,7 +1265,7 @@ def test_hostile_dump_cannot_forge_ok_comment_or_public_grant_on_failure(
     ):
         restore_load.check_set(scratch_target.env, folder)
 
-    # Forged status=ok comment was reverted (None) and PUBLIC CONNECT was revoked again.
+    # Forged status=ok was reverted and PUBLIC CONNECT was revoked again.
     plat_engine = create_sync(seeded_backup.platform_owner)
     try:
         with plat_engine.connect() as conn:
@@ -1283,7 +1336,7 @@ def test_in_session_cleanup_reverts_non_record_comment_without_falling_back(
             "SELECT shobj_description(oid, 'pg_database') "
             "FROM pg_database WHERE datname = current_database()"
         ).fetchone()
-    assert comment == (None,)
+    assert comment == (restore_load.SCRATCH_MARKER,)
 
 
 def test_load_refuses_mismatched_pghost_or_pgport(

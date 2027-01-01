@@ -1137,8 +1137,13 @@ def test_db_backup_bucket_is_write_only(
         + f"\nsnapshot_bucket = {json.dumps(snapshot_bucket)}\n"
         + """
 import uuid
-key = "writer-probe/" + uuid.uuid4().hex
-mpu_key = key + "-mpu"
+from datetime import UTC, datetime
+from agent_director_db.backup import STAMP_FORMAT
+from agent_director_db.migrate import schema_head
+revision = schema_head()
+prefix = f"platform/{revision}_to_{revision}/{datetime.now(UTC):{STAMP_FORMAT}}-"
+key = prefix + uuid.uuid4().hex[:12] + ".dump.age"
+mpu_key = prefix + uuid.uuid4().hex[:12] + ".dump.age"
 upload_id = client.create_multipart_upload(Bucket=bucket, Key=mpu_key)["UploadId"]
 results = {}
 for name, call in {

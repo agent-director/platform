@@ -25,7 +25,7 @@
               "admin"
             ]
           },
-          { "pattern": "^pg_" }
+          { "pattern": "^(pg_|restore_check)" }
         ]
       }
     },
@@ -208,7 +208,7 @@
                   "admin"
                 ]
               },
-              { "pattern": "^pg_" }
+              { "pattern": "^(pg_|restore_check)" }
             ]
           }
         },
@@ -218,15 +218,20 @@
           "maxLength": 63,
           "pattern": "^[a-z][a-z0-9_]*$",
           "not": {
-            "enum": [
-              "postgres",
-              "template0",
-              "template1",
-              "platform",
-              "langfuse",
-              "temporal",
-              "temporal_visibility",
-              "vikunja"
+            "anyOf": [
+              { "pattern": "^restore_check" },
+              {
+                "enum": [
+                  "postgres",
+                  "template0",
+                  "template1",
+                  "platform",
+                  "langfuse",
+                  "temporal",
+                  "temporal_visibility",
+                  "vikunja"
+                ]
+              }
             ]
           }
         }

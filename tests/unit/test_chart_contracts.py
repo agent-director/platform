@@ -4631,6 +4631,104 @@ def bucket_init_job(documents: list[Manifest]) -> Manifest:
     ]["spec"]
 
 
+@pytest.mark.parametrize("migrator", [True, False])
+def test_snapshot_expiry_is_removed_even_on_bucket_swap(
+    chart_dir: str, migrator: bool
+) -> None:
+    documents = render(
+        Path(chart_dir),
+        {
+            "rustfs.snapshotBucket": "platform-db-backups",
+            "rustfs.dbBackupBucket": "substrate-snapshots",
+            "dbMigrator.enabled": migrator,
+            "workers.enabled": migrator,
+            "vikunja.enabled": migrator,
+        },
+    )
+    pod = bucket_init_job(documents)
+    steps = [step["args"] for step in pod.get("initContainers", [])]
+    assert steps[:2] == [
+        ["bucket", "create", "--ignore-existing", "rfs/platform-db-backups"],
+        ["bucket", "lifecycle", "rule", "remove", "--all", "rfs/platform-db-backups"],
+    ]
+    if not migrator:
+        assert len(steps) == 2
+        assert "put-bucket-lifecycle" not in pod["containers"][0]["args"][0]
+
+
+def test_backup_expiry_requires_a_complete_listing_of_only_dumps(
+    chart_dir: str, tmp_path: Path
+) -> None:
+    pod = bucket_init_job(
+        render(
+            Path(chart_dir),
+            {
+                "rustfs.snapshotBucket": "platform-db-backups",
+                "rustfs.dbBackupBucket": "substrate-snapshots",
+            },
+        )
+    )
+    container = pod["containers"][0]
+    env = environment(container)
+    fake_aws = """
+    aws() {
+        echo "$2 $3" >&2
+        case "$2" in
+            head-bucket|put-bucket-lifecycle-configuration) return 0 ;;
+            list-objects-v2) [ -n "$KEYS" ] || return 1; printf '%s' "$KEYS" ;;
+            *) exit 2 ;;
+        esac
+    }
+    """
+
+    def run(keys: list[str] | None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [*container["command"], fake_aws + container["args"][0]],
+            env={
+                "HOME": str(tmp_path),
+                "BUCKET": env["BUCKET"],
+                "DB_BACKUP_BUCKET": env["DB_BACKUP_BUCKET"],
+                "DB_BACKUP_LIFECYCLE": env["DB_BACKUP_LIFECYCLE"],
+                "KEYS": json.dumps(keys) if keys is not None else "",
+            },
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    valid = "platform/0001_baseline_to_0002_add_table/20261231T235959Z-012345abcdef.dump.age"
+    put = "put-bucket-lifecycle-configuration"
+    for bad in (
+        "snapshots/live",
+        valid + ".bak",
+        valid.replace("012345", "ABCDEF"),
+        valid.replace("platform/", "snapshots/"),
+        valid.replace("_to_", "/"),
+        valid.replace("1231T", "1331T"),
+        valid.replace("platform/", "vikunja/"),
+        valid + "\n" + valid,
+    ):
+        refused = run([valid, bad])
+        assert refused.returncode != 0 and put not in refused.stderr
+        assert "refusing" in refused.stderr
+    failed = run(None)
+    assert failed.returncode != 0 and put not in failed.stderr
+    filename = valid.rsplit("/", 1)[1]
+    for keys in (
+        list[str](),
+        [valid],
+        [
+            valid,
+            f"vikunja/none_to_20261201000000/{filename}",
+            f"vikunja/20261201000000_to_20261231000000/{filename}",
+        ],
+    ):
+        applied = run(keys)
+        assert applied.returncode == 0, applied.stderr
+        assert "list-objects-v2 --bucket=substrate-snapshots" in applied.stderr
+        assert f"{put} --bucket=substrate-snapshots" in applied.stderr
+
+
 def test_backup_bucket_policy_lifecycle_and_rc_steps(chart_dir: str) -> None:
     documents = render(Path(chart_dir), {"dbMigrator.backupRetentionDays": 14})
     pod = bucket_init_job(documents)
@@ -4673,7 +4771,13 @@ def test_backup_bucket_policy_lifecycle_and_rc_steps(chart_dir: str) -> None:
     assert admin_image.startswith("docker.io/rustfs/rc:")
     assert "@sha256:" in admin_image
     steps = {step["name"]: step for step in pod["initContainers"]}
-    assert list(steps) == ["rc-user-add", "rc-policy-create", "rc-policy-attach"]
+    assert list(steps) == [
+        "rc-snapshot-create",
+        "rc-snapshot-clear-expiry",
+        "rc-user-add",
+        "rc-policy-create",
+        "rc-policy-attach",
+    ]
     for step in steps.values():
         assert step["image"] == admin_image
         assert step["securityContext"]["readOnlyRootFilesystem"] is True
@@ -4752,6 +4856,8 @@ def test_rustfs_root_key_consumers_are_an_exhaustive_allowlist(chart_dir: str) -
     assert rustfs_root_consumers(platform) == {
         (workload("rustfs"), "rustfs"),
         (f"{FULLNAME}-rustfs-bucket-init", "create-bucket"),
+        (f"{FULLNAME}-rustfs-bucket-init", "rc-snapshot-create"),
+        (f"{FULLNAME}-rustfs-bucket-init", "rc-snapshot-clear-expiry"),
         (f"{FULLNAME}-rustfs-bucket-init", "rc-user-add"),
         (f"{FULLNAME}-rustfs-bucket-init", "rc-policy-create"),
         (f"{FULLNAME}-rustfs-bucket-init", "rc-policy-attach"),
@@ -6327,6 +6433,20 @@ def test_vikunja_objects_are_absent_when_it_is_disabled_but_its_database_stays(
     )
     spec = resource(documents, "postgresql", f"{RELEASE}-db")["spec"]
     assert spec["users"]["vikunja"] == [] and spec["databases"]["vikunja"] == "vikunja"
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["appUser", "workerUser", "probeUser", "substrateUser", "substrateDatabase"],
+)
+@pytest.mark.parametrize(
+    "name", ["restore_check", "restore_check_live", "restore_checker"]
+)
+def test_restore_check_prefix_is_reserved(
+    chart_dir: str, field: str, name: str
+) -> None:
+    error = render_error(Path(chart_dir), {f"database.{field}": name})
+    assert SCHEMA_ERROR in error and f"database/{field}" in error
 
 
 @pytest.mark.parametrize(

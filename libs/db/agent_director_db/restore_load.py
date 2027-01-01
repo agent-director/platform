@@ -50,6 +50,7 @@ from agent_director_db.termination import hold_signals, write_termination_messag
 SCRATCH_DATABASE: Final = "restore_check"
 SCRATCH_NAME_PATTERN: Final = re.compile(r"^restore_check(?:_[a-z0-9_]+)?$")
 CHECK_RECORD_PREFIX: Final = "agent-director restore-check v1 "
+SCRATCH_MARKER: Final = CHECK_RECORD_PREFIX + "scratch"
 _CHECK_RECORD_PATTERN: Final = re.compile(
     r"^agent-director restore-check v1 "
     r"status=ok "
@@ -468,12 +469,55 @@ def _verify_scratch_database(
         raise RestorePreflightError(
             f"scratch role {current_user!r} must own scratch database {current_db!r}"
         )
-    if comment is not None and parse_check_record(comment) is None:
+    if comment not in (None, SCRATCH_MARKER) and parse_check_record(comment) is None:
         raise RestorePreflightError(
             f"refusing to touch database {current_db!r}: it carries a database mark "
             "or foreign comment"
         )
     return current_db, current_user, comment
+
+
+def _claim_scratch_database(
+    connection: Connection, environ: Mapping[str, str]
+) -> tuple[str, str, str]:
+    """Recheck under the restore lock and mark an empty database before any cleanup."""
+    database, role, comment = _verify_scratch_database(connection, environ)
+    if comment is not None:
+        return database, role, comment
+
+    # PostgreSQL allocates user objects from FirstNormalObjectId (16384).
+    # Check every local object catalog, even for objects with no dependencies
+    # or owned by a pinned role. Large objects can have caller-chosen OIDs.
+    catalogs = connection.exec_driver_sql(
+        "SELECT c.relname FROM pg_catalog.pg_class c "
+        "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid "
+        "WHERE c.relnamespace = 'pg_catalog'::regnamespace AND c.relkind = 'r' "
+        "AND NOT c.relisshared AND a.attname = 'oid' "
+        # The private pg_user_mapping catalog requires a foreign server,
+        # which is itself covered by pg_foreign_server.
+        "AND c.relname NOT IN ('pg_user_mapping', 'pg_largeobject_metadata')"
+    )
+    checks: list[sql.Composable] = [
+        sql.SQL("SELECT 1 FROM pg_catalog.{} WHERE oid >= 16384").format(
+            sql.Identifier(name)
+        )
+        for (name,) in catalogs
+    ]
+    checks.append(sql.SQL("SELECT 1 FROM pg_catalog.pg_largeobject_metadata"))
+    # Subscriptions belong to a database but live in a shared catalog.
+    checks.append(
+        sql.SQL(
+            "SELECT 1 FROM pg_catalog.pg_subscription WHERE subdbid = "
+            "(SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())"
+        )
+    )
+    query = sql.SQL("SELECT EXISTS ({})").format(sql.SQL(" UNION ALL ").join(checks))
+    if digests.run_sql(connection, query).scalar_one():
+        raise RestorePreflightError(
+            f"refusing to claim unmarked database {database!r}: it is not empty"
+        )
+    _set_database_comment(connection, database, SCRATCH_MARKER)
+    return database, role, SCRATCH_MARKER
 
 
 def _empty_scratch(connection: Connection, role: str) -> None:
@@ -557,9 +601,7 @@ def cleanup_scratch(
                         "skipping scratch cleanup: another restore check holds the lock"
                     )
                     return False
-                current_db, current_user, _ = _verify_scratch_database(
-                    conn, cleanup_env
-                )
+                current_db, current_user, _ = _claim_scratch_database(conn, cleanup_env)
                 _terminate_orphaned_pg_restore(conn)
                 _empty_scratch(conn, current_user)
                 _revoke_public_access(conn, current_db)
@@ -623,7 +665,7 @@ def check_set(
             acquire_restore_check_lock(conn, timeout_s=lock_timeout_s)
             # Re-verify under the lock so ``previous_comment`` reflects any check
             # that completed while we waited and refuses any foreign comment added.
-            current_db, current_user, previous_comment = _verify_scratch_database(
+            current_db, current_user, previous_comment = _claim_scratch_database(
                 conn, environ
             )
             if on_scratch_locked is not None:
