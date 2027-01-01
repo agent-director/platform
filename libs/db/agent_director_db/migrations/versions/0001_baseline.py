@@ -42,6 +42,7 @@ def upgrade() -> None:
     _risk()
     _openappa()
     _permissions()
+    _tool_registry()
     _representable_times()
     _purge_functions()
     # Last, once every table exists and every protection is in place.
@@ -148,7 +149,7 @@ def _identity() -> None:
             name=op.f("ck_users_import_batch_id_format"),
         ),
         sa.CheckConstraint(
-            "login !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "login !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_users_login_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -261,7 +262,7 @@ def _identity() -> None:
             "origin IN ('native', 'import')", name=op.f("ck_projects_origin_values")
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_projects_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -491,7 +492,7 @@ def _identity() -> None:
             name=op.f("ck_repo_bindings_origin_values"),
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_repo_bindings_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -632,6 +633,13 @@ def _provider_checks(table: str) -> list[sa.CheckConstraint]:
     ]
 
 
+_IMAGE_REPOSITORY_SQL = (
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+"
+    r"(?:/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)+$"
+)
+
+
 def _catalogue() -> None:
     # The command function body is a frozen literal as well. A change to any
     # literal fails test_catalog_matches_models until this revision matches the
@@ -719,7 +727,7 @@ END
             name=op.f("ck_instruction_profiles_origin_values"),
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_instruction_profiles_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -837,7 +845,7 @@ END
             "origin IN ('native', 'import')", name=op.f("ck_integrations_origin_values")
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_integrations_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -847,6 +855,17 @@ END
         sa.CheckConstraint(
             "((transport ->> 'url') IS NULL OR ((transport ->> 'url') ~ '^https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?(?:/[!\"$->@-\\[\\]-~]*)?$' AND (transport ->> 'url') !~ '^https://(?:[^/:]*\\.)?(?:[0-9]+|0[xX][0-9A-Fa-f]*)(?::|/|$)'))",
             name=op.f("ck_integrations_transport_url"),
+        ),
+        sa.CheckConstraint(
+            "(transport ->> 'image') IS NULL OR ("
+            "(transport ->> 'kind') IS NOT DISTINCT FROM 'stdio' AND "
+            "(char_length((transport ->> 'image')) <= 255 AND "
+            f"(transport ->> 'image') ~ '{_IMAGE_REPOSITORY_SQL}'))",
+            name=op.f("ck_integrations_transport_image"),
+        ),
+        sa.CheckConstraint(
+            "slug <> 'platform'",
+            name=op.f("ck_integrations_slug_not_reserved"),
         ),
         sa.CheckConstraint(
             "(seed_key IS NULL AND seed_version IS NULL AND seed_content_hash IS NULL) OR (seed_key IS NOT NULL AND seed_version IS NOT NULL AND seed_content_hash IS NOT NULL)",
@@ -938,7 +957,7 @@ END
             name=op.f("ck_logical_models_origin_values"),
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_logical_models_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -1035,7 +1054,7 @@ END
             name=op.f("ck_variants_prompt_prefix_non_blank"),
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_variants_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -1126,7 +1145,7 @@ END
             "origin IN ('native', 'import')", name=op.f("ck_workflows_origin_values")
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_workflows_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -1225,7 +1244,7 @@ END
             "origin IN ('native', 'import')", name=op.f("ck_agents_origin_values")
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_agents_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -1334,7 +1353,7 @@ END
             "scope IN ('global', 'project')", name=op.f("ck_credentials_scope_values")
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_credentials_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -1898,7 +1917,7 @@ END
             "origin IN ('native', 'import')", name=op.f("ck_blocks_origin_values")
         ),
         sa.CheckConstraint(
-            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_blocks_slug_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -2225,7 +2244,7 @@ END
             name=op.f("ck_project_integration_bindings_access_values"),
         ),
         sa.CheckConstraint(
-            "name !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "name !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_project_integration_bindings_name_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -2310,7 +2329,7 @@ END
             name=op.f("ck_block_integration_requirements_access_values"),
         ),
         sa.CheckConstraint(
-            "name !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "name !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_block_integration_requirements_name_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -2465,7 +2484,7 @@ END
             name=op.f("ck_workflow_nodes_parameter_overrides_is_object"),
         ),
         sa.CheckConstraint(
-            "node_key !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
+            "node_key !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'",
             name=op.f("ck_workflow_nodes_node_key_not_an_id"),
         ),
         sa.CheckConstraint(
@@ -2633,9 +2652,9 @@ END
 _NOT_AN_ID = (
     "slug !~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess|bgtoken"
     "|binding|block|bundle|chkpt|cred|decision|deploy|event|ext|gh|grade|grant|guse|ident"
-    "|import|inst|integ|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq|pkg|policy"
-    "|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task"
-    "|toolkit|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)"
+    "|import|inst|integ|integrev|jira|job|linear|mcp|mem|model|oci|outact|outcome|permreq"
+    "|pkg|policy|polrev|profile|project|repo|riskeval|riskprof|run|slack|stratum|symbol|task"
+    "|tool|toolact|toolkit|toolok|transition|user|variant|vikunja|wedge|wnode|workflow|ws|zone)"
     "-[a-z][a-z0-9]{23}$'"
 )
 
@@ -3162,9 +3181,9 @@ def _spec() -> None:
 _SUBJECT_ID = (
     "subject_id ~ '^(acct|agent|approval|area|artifact|attest|audit|batrev|battery|bgsess"
     "|bgtoken|binding|block|bundle|chkpt|cred|decision|deploy|event|grade|grant|guse|ident"
-    "|import|inst|integ|job|mem|model|outact|outcome|permreq|policy|polrev|profile|project|repo"
-    "|riskeval|riskprof|run|stratum|symbol|task|transition|user|variant|wedge"
-    "|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'"
+    "|import|inst|integ|integrev|job|mem|model|outact|outcome|permreq|policy|polrev|profile"
+    "|project|repo|riskeval|riskprof|run|stratum|symbol|task|tool|toolact|toolok|transition"
+    "|user|variant|wedge|wnode|workflow|ws|zone)-[a-z][a-z0-9]{23}$'"
 )
 
 
@@ -5447,6 +5466,505 @@ def _permissions() -> None:
     helpers.create_outside_action_trigger(op)
 
 
+def _tool_actor_checks(table: str) -> list[sa.CheckConstraint]:
+    return [
+        sa.CheckConstraint(
+            f"actor_kind IN ({_ACTOR_KINDS})",
+            name=op.f(f"ck_{table}_actor_kind_values"),
+        ),
+        sa.CheckConstraint(
+            f"surface IN ({_SURFACES})",
+            name=op.f(f"ck_{table}_surface_values"),
+        ),
+        sa.CheckConstraint(
+            "((actor_kind = 'human') = (actor_user_id IS NOT NULL))",
+            name=op.f(f"ck_{table}_human_has_user"),
+        ),
+        sa.CheckConstraint(
+            f"operator ~ '[^{_WHITESPACE}]' AND char_length(operator) <= 256",
+            name=op.f(f"ck_{table}_operator_valid"),
+        ),
+    ]
+
+
+_TOOL_SHA256_SQL = r"^[0-9a-f]{64}$"
+
+
+def _create_integration_revisions() -> None:
+    table = "integration_revisions"
+    op.create_table(
+        table,
+        sa.Column("integration_id", _id_text(), nullable=False),
+        sa.Column("revision", sa.Integer(), nullable=False),
+        sa.Column(
+            "definition",
+            postgresql.JSONB(none_as_null=True, astext_type=sa.Text()),
+            nullable=False,
+        ),
+        sa.Column("source_repository", sa.Text(), nullable=False),
+        sa.Column("source_release", sa.Text(), nullable=False),
+        sa.Column(
+            "source_version",
+            sa.Text(),
+            sa.Computed("ltrim(source_release, 'v')", persisted=True),
+            nullable=False,
+        ),
+        sa.Column("source_commit", sa.Text(), nullable=False),
+        sa.Column("image_repository", sa.Text(), nullable=False),
+        sa.Column("image_digest", sa.Text(), nullable=False),
+        sa.Column("image_platform", sa.Text(), nullable=False),
+        sa.Column("publisher_status", sa.Text(), nullable=False),
+        sa.Column("publisher_reason", sa.Text(), nullable=True),
+        sa.Column("signer_workflow", sa.Text(), nullable=True),
+        sa.Column("source_ref", sa.Text(), nullable=True),
+        sa.Column("lock_sha256", sa.Text(), nullable=False),
+        sa.Column("scanned_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("actor_kind", sa.Text(), nullable=False),
+        sa.Column("actor_user_id", _id_text(), nullable=True),
+        sa.Column("surface", sa.Text(), nullable=False),
+        sa.Column("operator", sa.Text(), nullable=False),
+        _timestamp("created_at"),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
+        *_provenance_columns(),
+        *_provenance_checks(table),
+        _id_check(table, "integrev"),
+        sa.CheckConstraint("revision >= 1", name=op.f(f"ck_{table}_revision_positive")),
+        sa.CheckConstraint(
+            "jsonb_typeof(definition) = 'object'",
+            name=op.f(f"ck_{table}_definition_is_object"),
+        ),
+        sa.CheckConstraint(
+            "char_length(source_repository) <= 256"
+            r" AND source_repository ~ '^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$'"
+            r" AND source_repository !~ '/\.{1,2}$'",
+            name=op.f(f"ck_{table}_source_repository_format"),
+        ),
+        sa.CheckConstraint(
+            r"source_release ~ '^v?(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}$'",
+            name=op.f(f"ck_{table}_source_release_format"),
+        ),
+        sa.CheckConstraint(
+            r"source_commit ~ '^[0-9a-f]{40}([0-9a-f]{24})?$'",
+            name=op.f(f"ck_{table}_source_commit_format"),
+        ),
+        sa.CheckConstraint(
+            f"(char_length(image_repository) <= 255"
+            f" AND image_repository ~ '{_IMAGE_REPOSITORY_SQL}')",
+            name=op.f(f"ck_{table}_image_repository_format"),
+        ),
+        sa.CheckConstraint(
+            "(definition -> 'transport' ->> 'image')"
+            " IS NOT DISTINCT FROM image_repository",
+            name=op.f(f"ck_{table}_image_matches_definition"),
+        ),
+        sa.CheckConstraint(
+            r"image_digest ~ '^sha256:[0-9a-f]{64}$'",
+            name=op.f(f"ck_{table}_image_digest_format"),
+        ),
+        sa.CheckConstraint(
+            "image_platform = 'linux/amd64'",
+            name=op.f(f"ck_{table}_image_platform_linux_amd64"),
+        ),
+        sa.CheckConstraint(
+            "publisher_status IN ('verified', 'exception')",
+            name=op.f(f"ck_{table}_publisher_status_values"),
+        ),
+        sa.CheckConstraint(
+            f"publisher_reason IS NULL OR (publisher_reason ~ '[^{_WHITESPACE}]'"
+            " AND char_length(publisher_reason) <= 2048)",
+            name=op.f(f"ck_{table}_publisher_reason_valid"),
+        ),
+        sa.CheckConstraint(
+            "signer_workflow IS NULL OR (char_length(signer_workflow) <= 512"
+            r" AND signer_workflow ~ '^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$'"
+            r" AND signer_workflow !~ '/\.{1,2}/\.github/workflows/')",
+            name=op.f(f"ck_{table}_signer_workflow_format"),
+        ),
+        sa.CheckConstraint(
+            "signer_workflow IS NULL OR starts_with("
+            "signer_workflow, source_repository || '/.github/workflows/')",
+            name=op.f(f"ck_{table}_signer_workflow_matches_repo"),
+        ),
+        sa.CheckConstraint(
+            "source_ref IS NULL OR (char_length(source_ref) <= 256"
+            " AND source_ref = 'refs/tags/' || source_release)",
+            name=op.f(f"ck_{table}_source_ref_matches_release"),
+        ),
+        sa.CheckConstraint(
+            "(publisher_status = 'verified' AND signer_workflow IS NOT NULL"
+            " AND source_ref IS NOT NULL AND publisher_reason IS NULL)"
+            " OR (publisher_status = 'exception' AND signer_workflow IS NULL"
+            " AND source_ref IS NULL AND publisher_reason IS NOT NULL)",
+            name=op.f(f"ck_{table}_publisher_fields_match_status"),
+        ),
+        sa.CheckConstraint(
+            f"lock_sha256 ~ '{_TOOL_SHA256_SQL}'",
+            name=op.f(f"ck_{table}_lock_sha256_format"),
+        ),
+        *_tool_actor_checks(table),
+        sa.ForeignKeyConstraint(
+            ["owner_id", "integration_id"],
+            ["integrations.owner_id", "integrations.id"],
+            name=op.f(f"fk_{table}_owner_id_integration_id_integrations"),
+            ondelete="RESTRICT",
+        ),
+        _user_fk(table, "actor_user_id"),
+        _owner_fk(table),
+        sa.PrimaryKeyConstraint("id", name=op.f(f"pk_{table}")),
+        _owner_unique(table),
+        sa.UniqueConstraint(
+            "integration_id",
+            "revision",
+            name=op.f(f"uq_{table}_integration_id_revision"),
+        ),
+        sa.UniqueConstraint(
+            "integration_id",
+            "id",
+            name=op.f(f"uq_{table}_integration_id_id"),
+        ),
+        sa.UniqueConstraint(
+            "integration_id",
+            "source_version",
+            name=op.f(f"uq_{table}_integration_id_source_version"),
+        ),
+    )
+
+
+def _create_integration_tools() -> None:
+    table = "integration_tools"
+    op.create_table(
+        table,
+        sa.Column("integration_revision_id", _id_text(), nullable=False),
+        sa.Column("name", sa.Text(), nullable=False),
+        sa.Column("title", sa.Text(), nullable=True),
+        sa.Column("description", sa.Text(), nullable=True),
+        sa.Column(
+            "input_schema",
+            postgresql.JSONB(none_as_null=True, astext_type=sa.Text()),
+            nullable=False,
+        ),
+        sa.Column(
+            "output_schema",
+            postgresql.JSONB(none_as_null=True, astext_type=sa.Text()),
+            nullable=True,
+        ),
+        sa.Column(
+            "annotations",
+            postgresql.JSONB(none_as_null=True, astext_type=sa.Text()),
+            nullable=True,
+        ),
+        sa.Column("version", sa.Text(), nullable=False),
+        sa.Column(
+            "major",
+            sa.Integer(),
+            sa.Computed("split_part(version, '.', 1)::integer", persisted=True),
+            nullable=False,
+        ),
+        sa.Column("fingerprint", sa.Text(), nullable=False),
+        _timestamp("created_at"),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
+        *_provenance_columns(),
+        *_provenance_checks(table),
+        _id_check(table, "tool"),
+        sa.CheckConstraint(
+            r"name ~ '^[A-Za-z0-9_.-]{1,128}$'",
+            name=op.f(f"ck_{table}_name_format"),
+        ),
+        sa.CheckConstraint(
+            "title IS NULL OR char_length(title) <= 256",
+            name=op.f(f"ck_{table}_title_max_length"),
+        ),
+        sa.CheckConstraint(
+            "description IS NULL OR char_length(description) <= 16384",
+            name=op.f(f"ck_{table}_description_max_length"),
+        ),
+        sa.CheckConstraint(
+            "jsonb_typeof(input_schema) = 'object'",
+            name=op.f(f"ck_{table}_input_schema_is_object"),
+        ),
+        sa.CheckConstraint(
+            "output_schema IS NULL OR jsonb_typeof(output_schema) = 'object'",
+            name=op.f(f"ck_{table}_output_schema_is_object"),
+        ),
+        sa.CheckConstraint(
+            "annotations IS NULL OR jsonb_typeof(annotations) = 'object'",
+            name=op.f(f"ck_{table}_annotations_is_object"),
+        ),
+        sa.CheckConstraint(
+            r"version ~ '^[1-9][0-9]{0,5}(\.(0|[1-9][0-9]{0,5})){2}$'",
+            name=op.f(f"ck_{table}_version_format"),
+        ),
+        sa.CheckConstraint(
+            f"fingerprint ~ '{_TOOL_SHA256_SQL}'",
+            name=op.f(f"ck_{table}_fingerprint_format"),
+        ),
+        sa.ForeignKeyConstraint(
+            ["owner_id", "integration_revision_id"],
+            ["integration_revisions.owner_id", "integration_revisions.id"],
+            name=op.f("fk_integration_tools_owner_revision_id"),
+            ondelete="RESTRICT",
+        ),
+        _owner_fk(table),
+        sa.PrimaryKeyConstraint("id", name=op.f(f"pk_{table}")),
+        _owner_unique(table),
+        sa.UniqueConstraint(
+            "integration_revision_id",
+            "name",
+            name=op.f(f"uq_{table}_integration_revision_id_name"),
+        ),
+        sa.UniqueConstraint(
+            "owner_id",
+            "id",
+            "fingerprint",
+            name=op.f(f"uq_{table}_owner_id_id_fingerprint"),
+        ),
+    )
+
+
+def _create_integration_tool_approvals() -> None:
+    table = "integration_tool_approvals"
+    op.create_table(
+        table,
+        sa.Column("integration_tool_id", _id_text(), nullable=False),
+        sa.Column("tool_fingerprint", sa.Text(), nullable=False),
+        sa.Column("sequence", sa.Integer(), nullable=False),
+        sa.Column("action", sa.Text(), nullable=False),
+        sa.Column("effect", sa.Text(), nullable=True),
+        sa.Column("replay", sa.Text(), nullable=True),
+        sa.Column(
+            "external_prose_fields",
+            postgresql.JSONB(none_as_null=True, astext_type=sa.Text()),
+            nullable=True,
+        ),
+        sa.Column("approval_sha256", sa.Text(), nullable=True),
+        sa.Column("reason", sa.Text(), nullable=True),
+        sa.Column("carried_from_id", _id_text(), nullable=True),
+        sa.Column("actor_kind", sa.Text(), nullable=False),
+        sa.Column("actor_user_id", _id_text(), nullable=True),
+        sa.Column("surface", sa.Text(), nullable=False),
+        sa.Column("operator", sa.Text(), nullable=False),
+        _timestamp("created_at"),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
+        *_provenance_columns(),
+        *_provenance_checks(table),
+        _id_check(table, "toolok"),
+        sa.CheckConstraint(
+            f"tool_fingerprint ~ '{_TOOL_SHA256_SQL}'",
+            name=op.f(f"ck_{table}_tool_fingerprint_format"),
+        ),
+        sa.CheckConstraint("sequence >= 1", name=op.f(f"ck_{table}_sequence_positive")),
+        sa.CheckConstraint(
+            "action IN ('approve', 'reject', 'revoke')",
+            name=op.f(f"ck_{table}_action_values"),
+        ),
+        sa.CheckConstraint(
+            "effect IN ('read_only', 'workspace', 'external')",
+            name=op.f(f"ck_{table}_effect_values"),
+        ),
+        sa.CheckConstraint(
+            "replay IN ('safe', 'unsafe')",
+            name=op.f(f"ck_{table}_replay_values"),
+        ),
+        sa.CheckConstraint(
+            "external_prose_fields IS NULL"
+            " OR jsonb_typeof(external_prose_fields) = 'array'",
+            name=op.f(f"ck_{table}_external_prose_fields_is_array"),
+        ),
+        sa.CheckConstraint(
+            f"approval_sha256 IS NULL OR approval_sha256 ~ '{_TOOL_SHA256_SQL}'",
+            name=op.f(f"ck_{table}_approval_sha256_format"),
+        ),
+        sa.CheckConstraint(
+            "(action = 'approve' AND effect IS NOT NULL AND replay IS NOT NULL"
+            " AND approval_sha256 IS NOT NULL)"
+            " OR (action <> 'approve' AND effect IS NULL AND replay IS NULL"
+            " AND approval_sha256 IS NULL)",
+            name=op.f(f"ck_{table}_approve_fields_match_action"),
+        ),
+        sa.CheckConstraint(
+            "(effect IS NOT DISTINCT FROM 'external')"
+            " = (external_prose_fields IS NOT NULL)",
+            name=op.f(f"ck_{table}_prose_fields_match_effect"),
+        ),
+        sa.CheckConstraint(
+            f"reason IS NULL OR (reason ~ '[^{_WHITESPACE}]'"
+            " AND char_length(reason) <= 2048)",
+            name=op.f(f"ck_{table}_reason_valid"),
+        ),
+        sa.CheckConstraint(
+            "action <> 'revoke' OR reason IS NOT NULL",
+            name=op.f(f"ck_{table}_revoke_has_reason"),
+        ),
+        sa.CheckConstraint(
+            "carried_from_id ~ '^toolok-[a-z][a-z0-9]{23}$'",
+            name=op.f(f"ck_{table}_carried_from_id_format"),
+        ),
+        sa.CheckConstraint(
+            "carried_from_id IS NULL OR carried_from_id <> id",
+            name=op.f(f"ck_{table}_carried_from_not_self"),
+        ),
+        *_tool_actor_checks(table),
+        sa.ForeignKeyConstraint(
+            ["owner_id", "integration_tool_id", "tool_fingerprint"],
+            [
+                "integration_tools.owner_id",
+                "integration_tools.id",
+                "integration_tools.fingerprint",
+            ],
+            name=op.f("fk_integration_tool_approvals_owner_tool_fingerprint"),
+            ondelete="RESTRICT",
+        ),
+        _user_fk(table, "actor_user_id"),
+        _owner_fk(table),
+        sa.PrimaryKeyConstraint("id", name=op.f(f"pk_{table}")),
+        _owner_unique(table),
+        sa.UniqueConstraint(
+            "integration_tool_id",
+            "sequence",
+            name=op.f(f"uq_{table}_integration_tool_id_sequence"),
+        ),
+    )
+    op.create_index(
+        "ix_integration_tool_approvals_tool_id_fingerprint",
+        table,
+        ["integration_tool_id", "tool_fingerprint"],
+        unique=False,
+    )
+
+
+def _create_integration_activations() -> None:
+    table = "integration_activations"
+    op.create_table(
+        table,
+        sa.Column("integration_id", _id_text(), nullable=False),
+        sa.Column("integration_revision_id", _id_text(), nullable=False),
+        sa.Column("sequence", sa.Integer(), nullable=False),
+        sa.Column("routine", sa.Boolean(), nullable=False),
+        sa.Column("actor_kind", sa.Text(), nullable=False),
+        sa.Column("actor_user_id", _id_text(), nullable=True),
+        sa.Column("surface", sa.Text(), nullable=False),
+        sa.Column("operator", sa.Text(), nullable=False),
+        _timestamp("created_at"),
+        sa.Column("id", _id_text(), nullable=False),
+        sa.Column("owner_id", _id_text(), nullable=False),
+        *_provenance_columns(),
+        *_provenance_checks(table),
+        _id_check(table, "toolact"),
+        sa.CheckConstraint("sequence >= 1", name=op.f(f"ck_{table}_sequence_positive")),
+        *_tool_actor_checks(table),
+        sa.ForeignKeyConstraint(
+            ["owner_id", "integration_id"],
+            ["integrations.owner_id", "integrations.id"],
+            name=op.f(f"fk_{table}_owner_id_integration_id_integrations"),
+            ondelete="RESTRICT",
+        ),
+        sa.ForeignKeyConstraint(
+            ["owner_id", "integration_revision_id"],
+            ["integration_revisions.owner_id", "integration_revisions.id"],
+            name=op.f("fk_integration_activations_owner_revision_id"),
+            ondelete="RESTRICT",
+        ),
+        sa.ForeignKeyConstraint(
+            ["integration_id", "integration_revision_id"],
+            ["integration_revisions.integration_id", "integration_revisions.id"],
+            name=op.f("fk_integration_activations_integ_revision_id"),
+            ondelete="RESTRICT",
+        ),
+        _user_fk(table, "actor_user_id"),
+        _owner_fk(table),
+        sa.PrimaryKeyConstraint("id", name=op.f(f"pk_{table}")),
+        _owner_unique(table),
+        sa.UniqueConstraint(
+            "integration_id",
+            "sequence",
+            name=op.f(f"uq_{table}_integration_id_sequence"),
+        ),
+    )
+    op.create_index(
+        "ix_integration_activations_revision_id_integration_id",
+        table,
+        ["integration_revision_id", "integration_id"],
+        unique=False,
+    )
+
+
+def _tool_registry() -> None:
+    _create_integration_revisions()
+    _create_integration_tools()
+    _create_integration_tool_approvals()
+    _create_integration_activations()
+
+    helpers.make_append_only(
+        op,
+        "integration_revisions",
+        allowed_update=helpers.AllowedUpdate(
+            columns=helpers.update_columns("integration_revisions", [revision]),
+            condition_sql="NEW.scanned_at > OLD.scanned_at",
+        ),
+    )
+    helpers.make_append_only(op, "integration_tools")
+    helpers.make_append_only(op, "integration_tool_approvals")
+    helpers.make_append_only(op, "integration_activations")
+
+    helpers.create_sequential_revision_trigger(
+        op, "integration_revisions", "integration_id"
+    )
+    helpers.create_sequential_revision_trigger(
+        op,
+        "integration_tool_approvals",
+        "integration_tool_id",
+        number_column="sequence",
+    )
+    helpers.create_sequential_revision_trigger(
+        op, "integration_activations", "integration_id", number_column="sequence"
+    )
+
+    helpers.create_not_in_future_trigger(
+        op, "integration_revisions", "scanned_at", events="INSERT OR UPDATE"
+    )
+    helpers.create_not_in_future_trigger(op, "integration_tools", "created_at")
+    helpers.create_not_in_future_trigger(op, "integration_tool_approvals", "created_at")
+    helpers.create_not_in_future_trigger(op, "integration_activations", "created_at")
+
+    # Restored approvals and activations count immediately (no origin filter).
+    helpers.create_view(
+        op,
+        "active_integration_tools",
+        "SELECT a.owner_id, a.integration_id, i.slug AS integration_slug,"
+        " a.integration_revision_id, a.id AS integration_activation_id,"
+        " t.id AS integration_tool_id, p.id AS integration_tool_approval_id,"
+        " r.image_repository, r.image_digest, t.name, t.major, t.version,"
+        " t.fingerprint, p.effect, p.replay, p.external_prose_fields"
+        " FROM public.integrations AS i"
+        " CROSS JOIN LATERAL ("
+        "SELECT id, owner_id, integration_id, integration_revision_id"
+        " FROM public.integration_activations"
+        " WHERE owner_id = i.owner_id AND integration_id = i.id"
+        " ORDER BY sequence DESC"
+        " LIMIT 1"
+        ") AS a"
+        " JOIN public.integration_revisions AS r"
+        " ON r.owner_id = a.owner_id"
+        " AND r.integration_id = a.integration_id"
+        " AND r.id = a.integration_revision_id"
+        " JOIN public.integration_tools AS t"
+        " ON t.owner_id = r.owner_id AND t.integration_revision_id = r.id"
+        " CROSS JOIN LATERAL ("
+        "SELECT id, tool_fingerprint, action, effect, replay,"
+        " external_prose_fields"
+        " FROM public.integration_tool_approvals"
+        " WHERE owner_id = t.owner_id AND integration_tool_id = t.id"
+        " ORDER BY sequence DESC"
+        " LIMIT 1"
+        ") AS p"
+        " WHERE p.tool_fingerprint = t.fingerprint"
+        " AND p.action = 'approve'",
+    )
+
+
 _MUTABLE_ROW_TIMES = ("created_at", "imported_at", "updated_at")
 # Every timestamp column of every table, sorted within a table.
 _TIME_COLUMNS: dict[str, tuple[str, ...]] = {
@@ -5464,6 +5982,10 @@ _TIME_COLUMNS: dict[str, tuple[str, ...]] = {
     "decisions": ("imported_at", "occurred_at"),
     "dormant_symbol_registry": ("cleared_at", "created_at", "imported_at"),
     "instruction_profiles": _MUTABLE_ROW_TIMES,
+    "integration_activations": ("created_at", "imported_at"),
+    "integration_revisions": ("created_at", "imported_at", "scanned_at"),
+    "integration_tool_approvals": ("created_at", "imported_at"),
+    "integration_tools": ("created_at", "imported_at"),
     "integrations": _MUTABLE_ROW_TIMES,
     "logical_models": _MUTABLE_ROW_TIMES,
     "model_deployments": _MUTABLE_ROW_TIMES,

@@ -76,8 +76,6 @@ spec:
           env:
             - name: WORKER_HEALTH_PORT
               value: {{ .Values.workers.health.port | quote }}
-            - name: UNIFIED_API_URL
-              value: {{ include "platform.httpURL" (dict "root" . "component" "unifiedApi") | quote }}
             - name: TEMPORAL_URL
               value: {{ include "platform.temporalAddress" . | quote }}
             - name: TEMPORAL_NAMESPACE
@@ -156,12 +154,12 @@ spec:
       ports:
         - protocol: TCP
           port: {{ include "platform.temporalPort" . }}
-    {{- range $component := list "unifiedApi" "litellm" "langfuse" }}
+    {{- range $component := list "litellm" "langfuse" }}
     {{- if (index $.Values $component).enabled }}
     - to:
         - podSelector:
             matchLabels:
-              {{- include "platform.selectorLabels" (dict "root" $ "component" (ternary "unified-api" $component (eq $component "unifiedApi"))) | nindent 14 }}
+              {{- include "platform.selectorLabels" (dict "root" $ "component" $component) | nindent 14 }}
       ports:
         - protocol: TCP
           port: {{ include "platform.port" (dict "root" $ "component" $component) }}

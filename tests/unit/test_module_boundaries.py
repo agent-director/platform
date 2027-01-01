@@ -15,7 +15,6 @@ from contracts import (
     ROUTES,
     ConfigUpdateRequest,
     ConfigUpdateResponse,
-    HealthResponse,
 )
 from contracts.uids import CUID2_BODY_PATTERN
 from unified_api.main import create_app
@@ -118,6 +117,15 @@ def test_sandbox_exec_never_imports_control_plane_packages() -> None:
         )
 
 
+def test_sandbox_exec_never_imports_contracts() -> None:
+    files = _python_files_under("apps/sandbox-exec")
+    assert files, "Expected Python files in apps/sandbox-exec"
+    for py_file in files:
+        assert "contracts" not in _imported_top_level_modules(py_file), (
+            f"{py_file.relative_to(REPO_ROOT)} must not import contracts"
+        )
+
+
 def test_temporal_access_imports_no_other_control_plane_package() -> None:
     files = _python_files_under("apps/core/temporal_access")
     assert files, "Expected Python files in apps/core/temporal_access"
@@ -187,13 +195,14 @@ def test_imported_top_level_modules_detects_synthetic_violations(
 
 def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None:
     for target_file, forbidden_import in (
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "unified_api"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "orchestrator"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "director"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "git_remote"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "repo_scan"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "run_state"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "temporal_access"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "unified_api"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "orchestrator"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "director"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "git_remote"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "repo_scan"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "run_state"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "temporal_access"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "contracts"),
         ("apps/core/unified_api/main.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "unified_api"),
         ("libs/contracts/contracts/schemas.py", "git_remote"),
@@ -201,7 +210,7 @@ def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None
         ("libs/contracts/contracts/schemas.py", "run_state"),
         ("libs/contracts/contracts/schemas.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "agent_director_db"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "agent_director_db"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "agent_director_db"),
         ("libs/db/agent_director_db/engine.py", "unified_api"),
         ("libs/db/agent_director_db/engine.py", "orchestrator"),
         ("libs/db/agent_director_db/engine.py", "git_remote"),
@@ -468,9 +477,10 @@ def test_nx_project_graph_enforces_layered_dependency_boundaries() -> None:
     }
     assert projects["core"].get("implicitDependencies") == ["contracts", "db"]
     assert set(projects["core"]["targets"]) >= {"lint", "typecheck", "test"}
-    for app_name in ("sandbox-exec", "ui"):
-        assert projects[app_name].get("implicitDependencies") == ["contracts"]
-        assert set(projects[app_name]["targets"]) >= {"lint", "typecheck", "test"}
+    assert projects["ui"].get("implicitDependencies") == ["contracts"]
+    assert set(projects["ui"]["targets"]) >= {"lint", "typecheck", "test"}
+    assert projects["sandbox-exec"].get("implicitDependencies", []) == []
+    assert set(projects["sandbox-exec"]["targets"]) >= {"lint", "typecheck", "test"}
 
     assert set(projects["contracts"]["targets"]) >= {"lint", "typecheck", "test"}
     assert set(projects["scripts"]["targets"]) >= {"lint", "typecheck"}
@@ -558,7 +568,6 @@ def test_msw_handlers_match_the_route_manifest_and_the_served_api() -> None:
         schemas["ConfigUpdateResponse"]["properties"].keys()
         == ConfigUpdateResponse.model_json_schema()["properties"].keys()
     )
-    assert HealthResponse().status == "ok"
 
 
 _RAW_RUN_EVENTS_WRITE_RE = re.compile(

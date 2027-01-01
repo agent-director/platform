@@ -1,126 +1,116 @@
+import json
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
 from contracts import (
+    CommandResult,
+    CommandStatus,
     ConfigUpdateRequest,
     ConfigUpdateResponse,
-    HealthResponse,
-    HydrateRequest,
-    HydrateResponse,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+SANDBOX_FIXTURE = (
+    REPO_ROOT / "apps/sandbox-exec/tests/unit/fixtures/command_results.json"
 )
 
 
-def test_health_response_defaults_and_round_trip() -> None:
-    health = HealthResponse()
-    assert health.status == "ok"
-    assert health.service == "sandbox-exec"
-    restored = HealthResponse.model_validate_json(health.model_dump_json())
-    assert restored == health
+def test_command_result_parses_sandbox_exec_fixtures() -> None:
+    raw_items = json.loads(SANDBOX_FIXTURE.read_text(encoding="utf-8"))
+    assert isinstance(raw_items, list) and len(raw_items) == 7
+    parsed = [CommandResult.model_validate(item) for item in raw_items]
+    by_key = {(item.status, item.truncated): item for item in parsed}
+    assert set(by_key.keys()) == {
+        (CommandStatus.EXITED, False),
+        (CommandStatus.EXITED, True),
+        (CommandStatus.SIGNALLED, False),
+        (CommandStatus.TIMED_OUT, False),
+        (CommandStatus.CANCELLED, False),
+        (CommandStatus.NOT_STARTED, False),
+        (CommandStatus.LOST, True),
+    }
+    assert by_key[(CommandStatus.EXITED, False)].exit_code == 0
+    assert by_key[(CommandStatus.EXITED, True)].stdout_truncated is True
+    assert by_key[(CommandStatus.SIGNALLED, False)].signal == 9
+    assert by_key[(CommandStatus.LOST, True)].ended_at is None
+    for item in parsed:
+        assert CommandResult.model_validate_json(item.model_dump_json()) == item
 
-    schema = HealthResponse.model_json_schema()
-    assert "status" in schema["properties"]
-    assert "service" in schema["properties"]
 
+def test_command_result_forbids_extra_and_invalid_states() -> None:
+    base: dict[str, object] = {
+        "id": "cmd-1",
+        "group": "run-1",
+        "status": "exited",
+        "exit_code": 0,
+        "signal": None,
+        "started_at": "2026-12-29T12:00:00Z",
+        "ended_at": "2026-12-29T12:00:01Z",
+        "stdout_bytes": 10,
+        "stderr_bytes": 0,
+        "stdout_truncated": False,
+        "stderr_truncated": False,
+        "truncated": False,
+    }
+    valid = CommandResult.model_validate(base)
+    assert valid.exit_code == 0
 
-def test_health_response_rejects_invalid_status_extra_and_mutation() -> None:
     with pytest.raises(ValidationError):
-        HealthResponse.model_validate({"status": "degraded"})
+        CommandResult.model_validate({**base, "unexpected": True})
     with pytest.raises(ValidationError):
-        HealthResponse.model_validate({"status": "ok", "unexpected": "field"})
-    health = HealthResponse()
+        CommandResult.model_validate({**base, "id": "../bad"})
     with pytest.raises(ValidationError):
-        health.__setattr__("service", "other")
-
-
-def test_hydrate_request_validation_and_schema() -> None:
-    req = HydrateRequest(
-        workspace_id="ws-123",
-        repo_url="https://github.com/agent-director/platform.git",
-    )
-    assert req.ref == "main"
-    restored = HydrateRequest.model_validate_json(req.model_dump_json())
-    assert restored == req
-
-    schema = HydrateRequest.model_json_schema()
-    assert "workspace_id" in schema["properties"]
-    assert "repo_url" in schema["properties"]
-    assert "ref" in schema["properties"]
-
+        CommandResult.model_validate({**base, "group": "../bad"})
     with pytest.raises(ValidationError):
-        HydrateRequest(workspace_id="", repo_url="https://example.com/repo.git")
+        CommandResult.model_validate({**base, "status": "running"})
     with pytest.raises(ValidationError):
-        HydrateRequest(workspace_id="ws-123", repo_url="")
+        CommandResult.model_validate({**base, "exit_code": None})
+    for bad_exit in (-1, 256):
+        with pytest.raises(ValidationError):
+            CommandResult.model_validate({**base, "exit_code": bad_exit})
     with pytest.raises(ValidationError):
-        HydrateRequest(
-            workspace_id="ws-123",
-            repo_url="https://example.com/repo.git",
-            ref="",
+        CommandResult.model_validate({**base, "signal": 9})
+    with pytest.raises(ValidationError):
+        CommandResult.model_validate(
+            {**base, "status": "signalled", "exit_code": None, "signal": None}
         )
     with pytest.raises(ValidationError):
-        HydrateRequest.model_validate(
-            {
-                "workspace_id": "ws-123",
-                "repo_url": "https://example.com/repo.git",
-                "extra_field": True,
-            }
+        CommandResult.model_validate(
+            {**base, "status": "signalled", "exit_code": 0, "signal": 9}
         )
-
-
-@pytest.mark.parametrize(
-    ("kwargs"),
-    [
-        {"workspace_id": "../../etc/passwd", "repo_url": "https://example.com/r.git"},
-        {"workspace_id": "   ", "repo_url": "https://example.com/r.git"},
-        {"workspace_id": ".hidden", "repo_url": "https://example.com/r.git"},
-        {"workspace_id": "ws-123", "repo_url": "-oProxyCommand=evil"},
-        {"workspace_id": "ws-123", "repo_url": "   "},
-        {"workspace_id": "ws-123", "repo_url": "https://example.com/..\n/r.git"},
-        {"workspace_id": "ws-123", "repo_url": "https://example.com/../r.git"},
-        {
-            "workspace_id": "ws-123",
-            "repo_url": "https://example.com/r.git",
-            "ref": "--upload-pack=evil",
-        },
-        {
-            "workspace_id": "ws-123",
-            "repo_url": "https://example.com/r.git",
-            "ref": "   ",
-        },
-        {
-            "workspace_id": "ws-123",
-            "repo_url": "https://example.com/r.git",
-            "ref": "refs/heads/../main",
-        },
-    ],
-)
-def test_hydrate_request_rejects_traversal_and_option_injection(
-    kwargs: dict[str, str],
-) -> None:
+    for bad_signal in (0, -1):
+        with pytest.raises(ValidationError):
+            CommandResult.model_validate(
+                {**base, "status": "signalled", "exit_code": None, "signal": bad_signal}
+            )
+    for terminal in ("timed_out", "cancelled", "not_started", "lost"):
+        with pytest.raises(ValidationError):
+            CommandResult.model_validate(
+                {**base, "status": terminal, "exit_code": 0, "signal": None}
+            )
+        with pytest.raises(ValidationError):
+            CommandResult.model_validate(
+                {**base, "status": terminal, "exit_code": None, "signal": 9}
+            )
     with pytest.raises(ValidationError):
-        HydrateRequest.model_validate(kwargs)
-
-
-def test_hydrate_response_round_trip_and_schema() -> None:
-    resp = HydrateResponse(
-        workspace_id="ws-123",
-        hydrated=True,
-        checkout_path="/workspace/ws-123",
-    )
-    restored = HydrateResponse.model_validate_json(resp.model_dump_json())
-    assert restored == resp
-
-    schema = HydrateResponse.model_json_schema()
-    assert set(schema["required"]) == {"workspace_id", "hydrated", "checkout_path"}
-
-    with pytest.raises(ValidationError):
-        HydrateResponse.model_validate(
-            {
-                "workspace_id": "ws-123",
-                "hydrated": True,
-                "checkout_path": "/workspace/ws-123",
-                "extra": "forbidden",
-            }
+        CommandResult.model_validate(
+            {**base, "stdout_truncated": True, "truncated": False}
         )
+    with pytest.raises(ValidationError):
+        CommandResult.model_validate(
+            {**base, "stderr_truncated": True, "truncated": False}
+        )
+    with pytest.raises(ValidationError):
+        CommandResult.model_validate({**base, "started_at": "2026-12-29T12:00:00"})
+    with pytest.raises(ValidationError):
+        CommandResult.model_validate({**base, "ended_at": "2026-12-29T12:00:01"})
+
+    sentinel = "untrusted-sandbox-output-marker"
+    with pytest.raises(ValidationError) as exc_info:
+        CommandResult.model_validate({**base, "status": sentinel})
+    assert sentinel not in str(exc_info.value)
 
 
 def test_config_update_request_and_response_contracts() -> None:

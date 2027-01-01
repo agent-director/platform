@@ -37,6 +37,8 @@ USER_HEADERS = {
 }
 ADMIN_HEADERS = {**USER_HEADERS, "Tailscale-User-Login": "admin@example.com"}
 CONFIG_PAYLOAD = {"config_yaml": "model_list: []\nrouter_settings: {}"}
+STATE_PATH = "/api/workflows/wf_123/state"
+INTERNAL_LOGIN = {"Tailscale-User-Login": "orchestrator@internal"}
 
 
 class EventStream(httpx.AsyncByteStream):
@@ -78,6 +80,28 @@ def test_auth_missing_header(client: TestClient) -> None:
     response = client.get("/api/workflows/wf_123/state")
     assert response.status_code == 401
     assert "Missing Tailscale-User-Login header" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "path,body",
+    [
+        ("/api/workflows", {"name": "test", "args": {}}),
+        ("/api/workflows/wf_123/signal", {"action": "resume"}),
+    ],
+    ids=["create", "signal"],
+)
+def test_workflow_posts_require_a_user(
+    client: TestClient, path: str, body: dict[str, object]
+) -> None:
+    assert client.post(path, json=body, headers=USER_HEADERS).status_code == 200
+    response = client.post(
+        path, json=body, headers={"X-Platform-CSRF": "1", "Origin": TEST_ORIGIN}
+    )
+    assert response.status_code == 401
+    assert response.json() == {
+        "detail": "Missing Tailscale-User-Login header",
+        "code": "unauthenticated",
+    }
 
 
 def test_auth_with_dev_env(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -129,6 +153,63 @@ def test_internal_service_requires_token(
     )
     headers["Authorization"] = "Bearer unit-test-token"
     assert client.get("/api/workflows/wf_123/state", headers=headers).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "environment", ["staging", "test", "production", "canary", "prod"]
+)
+def test_every_environment_except_dev_requires_authentication(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, environment: str
+) -> None:
+    monkeypatch.setenv("ENV", environment)
+    monkeypatch.setenv("INTERNAL_TOKEN", "unit-test-token")
+    missing_login = client.get(STATE_PATH)
+    assert missing_login.status_code == 401
+    assert missing_login.json()["detail"] == "Missing Tailscale-User-Login header"
+
+    for headers in (
+        INTERNAL_LOGIN,
+        {**INTERNAL_LOGIN, "Authorization": "Bearer wrong-token"},
+    ):
+        rejected = client.get(STATE_PATH, headers=headers)
+        assert rejected.status_code == 401
+        assert rejected.json()["detail"] == "Invalid internal service token"
+
+    accepted = client.get(
+        STATE_PATH,
+        headers={**INTERNAL_LOGIN, "Authorization": "Bearer unit-test-token"},
+    )
+    assert accepted.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    ["unit-test-token", "Bearer xunit-test-tokenx", "Bearer unit-test-tokenx"],
+    ids=["no-scheme", "surrounded", "suffixed"],
+)
+def test_internal_token_must_match_exactly(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, authorization: str
+) -> None:
+    monkeypatch.setenv("INTERNAL_TOKEN", "unit-test-token")
+    response = client.get(
+        STATE_PATH, headers={**INTERNAL_LOGIN, "Authorization": authorization}
+    )
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Invalid internal service token"
+
+
+def test_checkpoint_auth_token_is_the_internal_token_fallback(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The client fixture removes INTERNAL_TOKEN.
+    monkeypatch.setenv("CHECKPOINT_AUTH_TOKEN", "checkpoint-token")
+    assert Settings.from_environment().internal_token == "checkpoint-token"
+    for token, status in (("checkpoint-token", 200), ("wrong-token", 401)):
+        response = client.get(
+            STATE_PATH,
+            headers={**INTERNAL_LOGIN, "Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == status, token
 
 
 def test_verify_admin_success(
@@ -240,6 +321,14 @@ def test_configmap_symlink_swap_invalidates_allowlist_and_config_cache(
 
 def test_verify_admin_forbidden(client: TestClient, mock_admin_allowlist: None) -> None:
     response = client.get("/api/config", headers=USER_HEADERS)
+    assert response.status_code == 403
+    assert "Admin privileges required" in response.json()["detail"]
+
+
+def test_update_config_forbidden_for_non_admin(
+    client: TestClient, mock_admin_allowlist: None
+) -> None:
+    response = client.post("/api/config", json=CONFIG_PAYLOAD, headers=USER_HEADERS)
     assert response.status_code == 403
     assert "Admin privileges required" in response.json()["detail"]
 
@@ -671,6 +760,33 @@ def test_update_config_conflict(
     assert "A configuration PR is already open" in response.json()["detail"]
 
 
+def test_update_config_conflict_on_the_second_page_of_open_prs(
+    client: TestClient, mock_admin_allowlist: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pages = {
+        "1": [{"head": {"ref": f"feature-{number}"}} for number in range(100)],
+        "2": [{"head": {"ref": "config-update-abc12345"}}],
+    }
+    requested: list[str] = []
+
+    def paged_get(url: str, **kwargs: object) -> httpx.Response:
+        parsed = httpx.URL(url)
+        assert parsed.path.endswith("/pulls"), f"went past the open-PR check: {url}"
+        page = parsed.params["page"]
+        requested.append(page)
+        return httpx.Response(200, json=pages[page])
+
+    monkeypatch.setenv("GITHUB_TOKEN", "mock")
+    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
+        mock_get.side_effect = paged_get
+        response = client.post(
+            "/api/config", json=CONFIG_PAYLOAD, headers=ADMIN_HEADERS
+        )
+    assert response.status_code == 409
+    assert "A configuration PR is already open" in response.json()["detail"]
+    assert requested == ["1", "2"]
+
+
 def test_update_config_github_upstream_failure(
     client: TestClient, mock_admin_allowlist: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1051,10 +1167,6 @@ def test_public_origin_canonicalization_and_blank_value() -> None:
         )
         == "https://h.t.ts.net"
     )
-
-
-STATE_PATH = "/api/workflows/wf_123/state"
-INTERNAL_LOGIN = {"Tailscale-User-Login": "orchestrator@internal"}
 
 
 def i16_client(**overrides: str) -> TestClient:

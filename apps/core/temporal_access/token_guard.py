@@ -640,6 +640,7 @@ class TokenGuard:
         body: bytes | None = None,
         max_bytes: int,
         drop_body_on_status: int | None = None,
+        accept: str = "application/json",
     ) -> tuple[int, bytes]:
         token = _read_token(self.config.token_file)
         ctx = _build_ssl_context(self.config.ca_file)
@@ -648,7 +649,7 @@ class TokenGuard:
 
         headers: dict[str, str] = {
             "Authorization": f"Bearer {token}",
-            "Accept": "application/json",
+            "Accept": accept,
             "Connection": "close",
         }
         if body is not None:
@@ -718,6 +719,7 @@ class TokenGuard:
             "GET",
             "/openid/v1/jwks",
             max_bytes=_MAX_JWKS_BYTES,
+            accept="application/jwk-set+json, application/json",
         )
         if 300 <= status < 400:
             raise _JWKSError(f"HTTP {status}: unexpected redirect")
@@ -897,7 +899,25 @@ class TokenGuard:
                 finally:
                     self._slots.release()
 
-        self._server = _Server((self.config.bind_host, self.config.port), ProbeHandler)
+        class _IPv6Server(_Server):
+            address_family = socket.AF_INET6
+
+        class _DualStackServer(_IPv6Server):
+            @override
+            def server_bind(self) -> None:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                super().server_bind()
+
+        bind_host = self.config.bind_host
+        if bind_host == "0.0.0.0" and socket.has_ipv6:
+            try:
+                self._server = _DualStackServer(("::", self.config.port), ProbeHandler)
+            except OSError:
+                self._server = _Server((bind_host, self.config.port), ProbeHandler)
+        elif ":" in bind_host:
+            self._server = _IPv6Server((bind_host, self.config.port), ProbeHandler)
+        else:
+            self._server = _Server((bind_host, self.config.port), ProbeHandler)
         self._server_thread = threading.Thread(
             target=self._server.serve_forever,
             kwargs={"poll_interval": 0.2},

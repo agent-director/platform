@@ -100,6 +100,10 @@ EXPECTED_TABLE_PREFIXES = {
     "permission_grant_uses": "guse",
     "permission_requests": "permreq",
     "outside_actions": "outact",
+    "integration_revisions": "integrev",
+    "integration_tools": "tool",
+    "integration_tool_approvals": "toolok",
+    "integration_activations": "toolact",
 }
 
 UNMAPPED_ENTITIES = {
