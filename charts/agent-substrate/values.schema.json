@@ -354,8 +354,8 @@
       "properties": {
         "host": { "type": "string", "minLength": 1 },
         "port": { "$ref": "#/definitions/port" },
-        "user": { "type": "string", "minLength": 1 },
-        "name": { "type": "string", "minLength": 1 },
+        "user": { "type": "string", "minLength": 1, "not": { "pattern": "^restore_check" } },
+        "name": { "type": "string", "minLength": 1, "not": { "pattern": "^restore_check" } },
         "credentialSecret": { "type": "string" },
         "trustConfigMap": { "type": "string", "minLength": 1 },
         "trustKey": { "type": "string" }

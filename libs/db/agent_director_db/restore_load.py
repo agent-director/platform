@@ -18,8 +18,10 @@ import contextlib
 import logging
 import os
 import re
+import select
+import subprocess
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -192,6 +194,7 @@ def load(
     privileges: bool,
     budget: backup.Budget | None = None,
     folder: backup_set.Folder | None = None,
+    client: subprocess.Popen[bytes] | None = None,
 ) -> None:
     """Load ``archive`` into the empty, non-superuser database behind ``connection``.
 
@@ -290,6 +293,30 @@ def load(
         ]
         if not privileges:
             argv.append("--no-privileges")
+        if client is not None:
+            # New connections are disabled. Stream to an existing session
+            # without buffering the dump in memory.
+            assert client.stdin is not None
+            try:
+                result_sql = subprocess.run(
+                    [*argv, "--file=-", str(archive)],
+                    env=restore_env,
+                    stdout=client.stdin,
+                    stderr=subprocess.DEVNULL,
+                    timeout=effective_budget.remaining("pg_restore"),
+                    check=False,
+                )
+                client.stdin.close()
+                status = client.wait(timeout=effective_budget.remaining("psql"))
+            except subprocess.TimeoutExpired:
+                raise RestoreLoadError("scratch restore timed out") from None
+            finally:
+                with hold_signals():
+                    client.kill()
+                    client.wait()
+            if result_sql.returncode or status:
+                raise RestoreLoadError(f"pg_restore or psql failed for {archive.name}")
+            return
         argv += ["-d", current_db, str(archive)]
         result = backup.run_tool(argv, "pg_restore", restore_env, effective_budget)
         if result.returncode != 0:
@@ -482,8 +509,6 @@ def _claim_scratch_database(
 ) -> tuple[str, str, str]:
     """Recheck under the restore lock and mark an empty database before any cleanup."""
     database, role, comment = _verify_scratch_database(connection, environ)
-    if comment is not None:
-        return database, role, comment
 
     # PostgreSQL allocates user objects from FirstNormalObjectId (16384).
     # Check every local object catalog, even for objects with no dependencies
@@ -514,13 +539,23 @@ def _claim_scratch_database(
     query = sql.SQL("SELECT EXISTS ({})").format(sql.SQL(" UNION ALL ").join(checks))
     if digests.run_sql(connection, query).scalar_one():
         raise RestorePreflightError(
-            f"refusing to claim unmarked database {database!r}: it is not empty"
+            f"refusing scratch database {database!r}: it is not empty. "
+            "Inspect and preserve any data, then provision an empty scratch database."
         )
+    if comment is not None:
+        return database, role, comment
     _set_database_comment(connection, database, SCRATCH_MARKER)
     return database, role, SCRATCH_MARKER
 
 
 def _empty_scratch(connection: Connection, role: str) -> None:
+    if connection.exec_driver_sql(
+        "SELECT datallowconn FROM pg_database WHERE datname = current_database()"
+    ).scalar_one():
+        raise RestorePreflightError(
+            "scratch database reopened during restore. Inspect its contents "
+            "and provision an empty scratch database before retrying."
+        )
     digests.run_sql(
         connection,
         sql.SQL("DROP OWNED BY {} CASCADE").format(sql.Identifier(role)),
@@ -557,31 +592,87 @@ def _reset_session_timeouts(connection: Connection) -> None:
     backup_set.limit_idle_session(connection)
 
 
-def _terminate_orphaned_pg_restore(connection: Connection) -> None:
-    """End any orphaned ``pg_restore`` backend left by a killed parent on this scratch DB."""
-    connection.exec_driver_sql(
-        "SELECT pg_terminate_backend(pid, 5000) "
-        "FROM pg_stat_activity "
-        "WHERE datname = current_database() "
-        "AND usename = current_user "
-        "AND pid <> pg_backend_pid() "
-        "AND application_name = 'pg_restore'"
-    )
+@contextlib.contextmanager
+def _exclusive_scratch(
+    conn: Connection, environ: Mapping[str, str], count: int, budget: backup.Budget
+) -> Generator[list[subprocess.Popen[bytes]]]:
+    """Block new sessions, including superusers, before checking for objects."""
+    database = environ["PGDATABASE"]
+    env = _pg_restore_environment(environ)
+    psql = backup.resolve_tool("psql", env.get("PATH"))
+    control = backup_set.create_keepalive_engine({**environ, "PGDATABASE": "postgres"})
+    with contextlib.ExitStack() as stack:
+        stack.callback(control.dispose)
+        admin = stack.enter_context(control.connect()).execution_options(
+            isolation_level="AUTOCOMMIT"
+        )
+        _set_ddl_timeouts(admin)
+        clients: list[subprocess.Popen[bytes]] = []
+        pids = {conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()}
+        for _ in range(count):
+            client = stack.enter_context(
+                subprocess.Popen(
+                    [
+                        psql,
+                        "-XqAtw",
+                        "-v",
+                        "ON_ERROR_STOP=1",
+                        "-c",
+                        "SELECT pg_backend_pid()",
+                        "-c",
+                        r"\o /dev/null",
+                        "-f",
+                        "-",
+                    ],
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            )
+            stack.callback(client.kill)
+            clients.append(client)
+            assert client.stdout is not None
+            ready, _, _ = select.select(
+                [client.stdout], (), (), budget.remaining("psql startup")
+            )
+            pid = client.stdout.readline().strip() if ready else b""
+            if not pid.isdigit():
+                raise RestorePreflightError("cannot establish scratch psql session")
+            pids.add(int(pid))
+
+        # PostgreSQL disallows changing ALLOW_CONNECTIONS to false from the
+        # target itself. The same non-superuser owner can do it from postgres.
+        alter = sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS ").format(
+            sql.Identifier(database)
+        )
+        try:
+            with hold_signals():
+                digests.run_sql(admin, alter + sql.SQL("false"))
+                stack.callback(digests.run_sql, admin, alter + sql.SQL("true"))
+            closed = conn.exec_driver_sql(
+                "SELECT NOT datallowconn AND pg_stat_get_db_numbackends(oid) = %s "
+                "AND NOT EXISTS (SELECT FROM pg_prepared_xacts WHERE database = current_database()) "
+                "FROM pg_database WHERE datname = current_database()",
+                (len(pids),),
+            ).scalar_one()
+            active = set(
+                conn.exec_driver_sql(
+                    "SELECT pid FROM pg_stat_activity WHERE datname = current_database()"
+                ).scalars()
+            )
+            if not closed or active != pids:
+                raise RestorePreflightError(
+                    f"cannot isolate {database!r}: close other sessions and resolve prepared transactions before retrying"
+                )
+            yield clients
+        finally:
+            with hold_signals():
+                stack.close()
 
 
-def cleanup_scratch(
-    environ: Mapping[str, str],
-    *,
-    restore_comment: tuple[bool, str | None] = (False, None),
-) -> bool:
-    """Best-effort ``DROP OWNED BY <scratch_role> CASCADE`` after an interruption.
-
-    Re-verifies every scratch invariant and acquires ``RESTORE_CHECK_LOCK_KEY``
-    non-blockingly before issuing ``DROP OWNED``, so it can never touch a live
-    database or wipe a concurrent restore check. Returns ``True`` only when the
-    lock was acquired and cleanup completed. Failures are logged and never mask
-    the caller's exit.
-    """
+def cleanup_scratch(environ: Mapping[str, str]) -> bool:
+    """After losing the original session, never infer object provenance from a comment."""
     try:
         _validate_scratch_env(environ)
         cleanup_env = {
@@ -601,13 +692,8 @@ def cleanup_scratch(
                         "skipping scratch cleanup: another restore check holds the lock"
                     )
                     return False
-                current_db, current_user, _ = _claim_scratch_database(conn, cleanup_env)
-                _terminate_orphaned_pg_restore(conn)
-                _empty_scratch(conn, current_user)
-                _revoke_public_access(conn, current_db)
-                should_restore, previous_comment = restore_comment
-                if should_restore:
-                    _set_database_comment(conn, current_db, previous_comment)
+                with _exclusive_scratch(conn, cleanup_env, 0, backup.Budget(30)):
+                    _claim_scratch_database(conn, cleanup_env)
                 return True
         finally:
             engine.dispose()
@@ -629,7 +715,7 @@ def check_set(
 ) -> dict[backup_set.DatabaseName, digests.DatabaseDigests]:
     """Restore every dump in ``folder`` into the scratch database and verify its digests.
 
-    Empties the scratch database before each load and after each check (and on error),
+    Requires an empty database and cleans up each load under exclusive access,
     and removes the plain files from ``folder`` on both success and non-retryable
     failure. Retryable errors (``LockTimeout`` and transient database errors) preserve
     the plain files so a retry after exit 75 can succeed. When another process holds
@@ -658,11 +744,15 @@ def check_set(
 
         engine = backup_set.create_keepalive_engine(environ)
         checked: dict[backup_set.DatabaseName, digests.DatabaseDigests] = {}
-        with engine.connect() as raw:
+        with engine.connect() as raw, contextlib.ExitStack() as sessions:
             conn = raw.execution_options(isolation_level="AUTOCOMMIT")
             _reset_session_timeouts(conn)
             _verify_scratch_database(conn, environ)
             acquire_restore_check_lock(conn, timeout_s=lock_timeout_s)
+            budget = backup.Budget(timeout_s)
+            clients = sessions.enter_context(
+                _exclusive_scratch(conn, environ, len(facts.databases), budget)
+            )
             # Re-verify under the lock so ``previous_comment`` reflects any check
             # that completed while we waited and refuses any foreign comment added.
             current_db, current_user, previous_comment = _claim_scratch_database(
@@ -671,18 +761,13 @@ def check_set(
             if on_scratch_locked is not None:
                 on_scratch_locked()
             try:
-                budget = backup.Budget(timeout_s)
                 _set_ddl_timeouts(conn)
-                _terminate_orphaned_pg_restore(conn)
                 _revoke_public_access(conn, current_db)
                 for name, expected in facts.databases.items():
-                    _set_ddl_timeouts(conn)
-                    _empty_scratch(conn, current_user)
                     _reset_session_timeouts(conn)
                     archive = folder.path / backup_set.dump_name(name)
                     scratch_dirty = True
-                    # ``pg_restore`` runs in a separate subprocess connection for up to
-                    # ``timeout_s`` while this autocommit connection holds the advisory lock.
+                    # Keep the control session alive while the restore client runs.
                     conn.exec_driver_sql("SET idle_session_timeout = '0'")
                     load(
                         archive,
@@ -691,6 +776,7 @@ def check_set(
                         privileges=False,
                         budget=budget,
                         folder=folder,
+                        client=clients.pop(),
                     )
                     _reset_session_timeouts(conn)
                     actual = digests.snapshot_digests(
@@ -734,7 +820,6 @@ def check_set(
                     if scratch_dirty and not conn.closed and not conn.invalidated:
                         try:
                             _set_ddl_timeouts(conn)
-                            _terminate_orphaned_pg_restore(conn)
                             _empty_scratch(conn, current_user)
                             _revoke_public_access(conn, current_db)
                             _set_database_comment(conn, current_db, previous_comment)
@@ -758,9 +843,7 @@ def check_set(
                 with contextlib.suppress(Exception):
                     engine.dispose()
                 engine = None
-            if scratch_dirty and cleanup_scratch(
-                environ, restore_comment=(True, previous_comment)
-            ):
+            if scratch_dirty and cleanup_scratch(environ):
                 scratch_dirty = False
             if not scratch_dirty and on_scratch_cleaned is not None:
                 on_scratch_cleaned()

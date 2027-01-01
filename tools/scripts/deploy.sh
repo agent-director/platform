@@ -535,7 +535,7 @@ print_vikunja_backup() {
 # Copies the RustFS and database trust material into the substrate namespace and upgrades the substrate release.
 # Used by the normal flow and by the EXIT-trap catch-up, so it reports failure instead of calling fail/exit.
 upgrade_substrate() {
-    local rustfs_secret sub_cred_secret trust rustfs_trust
+    local rustfs_secret sub_cred_secret trust rustfs_trust image_values
     IFS=$'\t' read -r rustfs_secret sub_cred_secret trust rustfs_trust < <(
         run jq -er '[.rustfsSecret, .substrateDatabaseCredentialSecret, .databaseTrustConfigMap, .rustfsTrustConfigMap] | @tsv' <<< "$CONTRACT"
     ) || return 1
@@ -546,11 +546,13 @@ upgrade_substrate() {
     copy_resource configmap "$rustfs_trust" || return 1
     mkdir -p "$ROOT/.cache/deploy"
     SUBSTRATE_VALUES_FILE=$(umask 077; mktemp "$ROOT/.cache/deploy/substrate-values.XXXXXXXX") || return 1
-    run jq -n --argjson c "$CONTRACT" --arg ns "$NAMESPACE" --arg tag "$IMAGE_TAG" \
-        '{platformNamespace:$ns,global:{image:{tag:$tag}},database:{host:$c.databaseService,port:($c.databasePort|tonumber),user:$c.substrateDatabaseUser,name:$c.substrateDatabaseName,credentialSecret:$c.substrateDatabaseCredentialSecret,trustConfigMap:$c.databaseTrustConfigMap,trustKey:$c.databaseTrustKey},rustfs:{host:$c.rustfsService,port:($c.rustfsPort|tonumber),secretName:$c.rustfsSecret,trustConfigMap:$c.rustfsTrustConfigMap,trustKey:$c.rustfsTrustKey},ateapi:{snapshotLocation:("s3://"+$c.rustfsSnapshotBucket)}}' > "$SUBSTRATE_VALUES_FILE" || return 1
+    run jq -n --argjson c "$CONTRACT" --arg ns "$NAMESPACE" \
+        '{platformNamespace:$ns,database:{host:$c.databaseService,port:($c.databasePort|tonumber),user:$c.substrateDatabaseUser,name:$c.substrateDatabaseName,credentialSecret:$c.substrateDatabaseCredentialSecret,trustConfigMap:$c.databaseTrustConfigMap,trustKey:$c.databaseTrustKey},rustfs:{host:$c.rustfsService,port:($c.rustfsPort|tonumber),secretName:$c.rustfsSecret,trustConfigMap:$c.rustfsTrustConfigMap,trustKey:$c.rustfsTrustKey},ateapi:{snapshotLocation:("s3://"+$c.rustfsSnapshotBucket)}}' > "$SUBSTRATE_VALUES_FILE" || return 1
+    # Keep the caller's image overrides, but bind storage to the platform contract last.
+    image_values=$(run jq -n --arg tag "$IMAGE_TAG" '{global:{image:{tag:$tag}}}') || return 1
     helm_context upgrade --install "$SUBSTRATE_RELEASE_NAME" charts/agent-substrate \
-        -f "$SUBSTRATE_VALUES_FILE" "${SUBSTRATE_HELM_ARGS[@]}" \
-        --wait --timeout "$WAIT_TIMEOUT"
+        -f - "${SUBSTRATE_HELM_ARGS[@]}" -f "$SUBSTRATE_VALUES_FILE" \
+        --wait --timeout "$WAIT_TIMEOUT" <<< "$image_values"
 }
 
 catch_up_substrate() {

@@ -1138,16 +1138,17 @@ def test_db_backup_bucket_is_write_only(
         + """
 import uuid
 from datetime import UTC, datetime
-from agent_director_db.backup import STAMP_FORMAT
+from agent_director_db.backup import MIGRATION_PREFIX, STAMP_FORMAT
 from agent_director_db.migrate import schema_head
 revision = schema_head()
-prefix = f"platform/{revision}_to_{revision}/{datetime.now(UTC):{STAMP_FORMAT}}-"
+prefix = f"{MIGRATION_PREFIX}platform/{revision}_to_{revision}/{datetime.now(UTC):{STAMP_FORMAT}}-"
 key = prefix + uuid.uuid4().hex[:12] + ".dump.age"
 mpu_key = prefix + uuid.uuid4().hex[:12] + ".dump.age"
 upload_id = client.create_multipart_upload(Bucket=bucket, Key=mpu_key)["UploadId"]
 results = {}
 for name, call in {
     "put": lambda: client.put_object(Bucket=bucket, Key=key, Body=b"probe"),
+    "outside_prefix": lambda: client.put_object(Bucket=bucket, Key="writer-probe/" + uuid.uuid4().hex, Body=b"probe"),
     "get": lambda: client.get_object(Bucket=bucket, Key=key),
     "list": lambda: client.list_objects_v2(Bucket=bucket),
     "delete": lambda: client.delete_object(Bucket=bucket, Key=key),
@@ -1174,6 +1175,7 @@ print("RESULT " + json.dumps(results))
     results = json.loads(match.group(1))
     assert results["put"] == "ok", results
     refused_ops = (
+        "outside_prefix",
         "get",
         "list",
         "delete",
@@ -1240,7 +1242,7 @@ def test_migrator_backup_writes_to_rustfs(
     assert match is not None, selftest
     bucket, key, cipher_sha256, plain_sha256 = match.groups()
     assert bucket == required_value(integration_env.lifecycle, "dbBackupBucket")
-    assert key.startswith("platform/") and key.endswith(".dump.age")
+    assert key.startswith("migration-backups/platform/") and key.endswith(".dump.age")
 
     fetched = _run_python_in_migrator_image(
         integration_env,
@@ -1338,13 +1340,13 @@ def test_db_backup_bucket_lifecycle_configured(
         S3_CLIENT_PRELUDE
         + """
 rules = client.get_bucket_lifecycle_configuration(Bucket=bucket)["Rules"]
-print("RESULT " + json.dumps([rule["Expiration"]["Days"] for rule in rules]))
+print("RESULT " + json.dumps([[rule["Filter"]["Prefix"], rule["Expiration"]["Days"]] for rule in rules]))
 """,
         root_key=True,
     )
     match = re.search(r"^RESULT (\[.*\])$", output, re.MULTILINE)
     assert match is not None, output
-    assert json.loads(match.group(1)) == [days]
+    assert json.loads(match.group(1)) == [["migration-backups/", days]]
 
 
 def test_unified_api_has_no_db_credentials(

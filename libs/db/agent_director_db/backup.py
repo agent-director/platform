@@ -79,6 +79,7 @@ _STORAGE_CLASS_PATTERN = re.compile(r"^[\x21-\x7e]+$")
 DUMP_ARGS = ("--format=custom", "--schema=public")
 ZSTD_ARGS = ("--compress=zstd:3",)
 SNAPSHOT_LOCK_WAIT_MS = 10_000
+MIGRATION_PREFIX = "migration-backups/"
 STAMP_FORMAT = "%Y%m%dT%H%M%SZ"
 MIGRATOR_SPACE_HINT = "raise dbMigrator.scratchSizeLimit"
 # Python cannot wait for a process for longer than about 24 days.
@@ -1049,7 +1050,7 @@ class PgDumpBackup:
             )
             taken_at = str(stored["taken_at"])
             matches = stored["to_rev"] == to_rev and receipt.key.startswith(
-                f"{database}/"
+                f"{MIGRATION_PREFIX}{database}/"
             )
         except (OSError, ValueError, KeyError, TypeError):
             return None
@@ -1113,7 +1114,7 @@ class PgDumpBackup:
         stamp = self._clock().strftime(STAMP_FORMAT)
         database = self._environ["PGDATABASE"]
         key = (
-            f"{database}/{from_rev}_to_{to_rev}/"
+            f"{MIGRATION_PREFIX}{database}/{from_rev}_to_{to_rev}/"
             f"{stamp}-{digests.sha256_hex[:12]}.dump.age"
         )
         upload_with_retries(

@@ -849,7 +849,7 @@ def test_a_plain_database_name_is_accepted(environ: dict[str, str]) -> None:
     writer = MemoryWriter()
     env = {**environ, "PGDATABASE": environ["PGDATABASE"]}
     _hook(env, writer).before_upgrade(packaged_head(), _NEXT_REVISION)
-    assert writer.puts[0].key.startswith(f"{environ['PGDATABASE']}/")
+    assert writer.puts[0].key.startswith(f"migration-backups/{environ['PGDATABASE']}/")
 
 
 def test_a_missing_pg_dump_is_a_preflight_error(
@@ -891,7 +891,9 @@ def test_the_dump_is_verified_encrypted_and_uploaded(
     receipt = _hook(environ, writer).before_upgrade(head, _NEXT_REVISION)
 
     (put,) = writer.puts
-    assert put.key.startswith(f"{migrated_db.database}/{head}_to_{_NEXT_REVISION}/")
+    assert put.key.startswith(
+        f"migration-backups/{migrated_db.database}/{head}_to_{_NEXT_REVISION}/"
+    )
     assert put.key.endswith(".dump.age")
     assert re.search(r"/\d{8}T\d{6}Z-[0-9a-f]{12}\.dump\.age$", put.key)
     assert put.data.startswith(AGE_HEADER)
@@ -1736,13 +1738,13 @@ def test_the_upload_key_has_the_documented_shape(
     receipt = hook.before_upgrade(head, _NEXT_REVISION)
 
     pattern = (
-        rf"{re.escape(migrated_db.database)}/{re.escape(head)}_to_"
+        rf"migration-backups/{re.escape(migrated_db.database)}/{re.escape(head)}_to_"
         rf"{re.escape(_NEXT_REVISION)}/20261222T150405Z-"
         rf"{receipt.cipher_sha256[:12]}\.dump\.age"
     )
     assert re.fullmatch(pattern, receipt.key)
     assert ".." not in receipt.key.split("/")
-    assert receipt.key.count("/") == 2
+    assert receipt.key.count("/") == 3
 
 
 def test_a_dump_exactly_at_the_single_request_limit_is_uploaded(
@@ -2238,14 +2240,14 @@ def test_a_receipt_of_another_database_is_not_reused(environ: dict[str, str]) ->
     hook.before_upgrade(packaged_head(), _NEXT_REVISION)
     path = _scratch(environ) / "receipt.json"
     stored = json.loads(path.read_text(encoding="utf-8"))
-    database, rest = stored["key"].split("/", 1)
-    stored["key"] = f"{database}_other/{rest}"
+    prefix, database, rest = stored["key"].split("/", 2)
+    stored["key"] = f"{prefix}/{database}_other/{rest}"
     path.write_text(json.dumps(stored), encoding="utf-8")
 
     receipt = hook.before_upgrade(packaged_head(), _NEXT_REVISION)
 
     assert len(writer.puts) == 2
-    assert receipt.key.startswith(f"{database}/")
+    assert receipt.key.startswith(f"migration-backups/{database}/")
 
 
 def test_an_unreadable_receipt_is_ignored(environ: dict[str, str]) -> None:

@@ -253,8 +253,8 @@ for line in sys.stdin:
         fi
         if [[ -n "${FAKE_SUBSTRATE_VALUES_CAPTURE:-}" && " $* " == *' charts/agent-substrate '* ]]; then
           args=("$@")
-          for ((i=0; i<${#args[@]}; i++)); do
-            if [[ "${args[$i]}" == -f && $((i + 1)) -lt ${#args[@]} ]]; then
+          for ((i=${#args[@]}-2; i>=0; i--)); do
+            if [[ "${args[$i]}" == -f ]]; then
               cp "${args[$((i + 1))]}" "$FAKE_SUBSTRATE_VALUES_CAPTURE"
               break
             fi
@@ -2426,8 +2426,8 @@ def normal_deploy_commands() -> list[str]:
             *["kubectl apply --namespace substrate-unit -f -"] * 4,
             (
                 "helm upgrade --install substrate-release-unit charts/agent-substrate"
-                f" -f ROOT/.cache/deploy/substrate-values.TEMP {substrate}"
-                f" --set ateapi.service.port=50051 --wait {cluster}"
+                f" -f - {substrate} --set ateapi.service.port=50051"
+                f" -f ROOT/.cache/deploy/substrate-values.TEMP --wait {cluster}"
             ),
             *(
                 command
@@ -4867,3 +4867,19 @@ def test_deploy_token_rule_signal_during_upgrade_and_catchup_prints_last_line(
     )
     assert rc2 == 143
     assert _last_stderr_line(stderr2) == REMEMBERED_TOKEN_RULE_LINE
+
+
+def test_generated_substrate_storage_wins_over_overrides(
+    substrate_chart_harness: ScriptHarness,
+) -> None:
+    harness = substrate_chart_harness
+    override = harness.root / "conflicting-values.yaml"
+    override.write_text(
+        "database: {user: other, name: other}\n"
+        "ateapi: {snapshotLocation: 's3://platform-db-backups'}\n"
+    )
+    harness.env["SUBSTRATE_VALUES"] = str(override)
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    (command,) = substrate_upgrades(harness)
+    assert command.index(str(override)) < command.index("/substrate-values.")

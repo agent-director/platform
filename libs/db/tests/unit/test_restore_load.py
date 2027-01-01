@@ -18,6 +18,7 @@ from _concurrency_support import background
 from _migration_support import NoopHook, PgServer, connect, run_sql
 from fixtures.seed_records import seed_records
 from psycopg import sql
+from sqlalchemy.exc import OperationalError
 
 from agent_director_db import (
     backup_set,
@@ -33,7 +34,6 @@ from agent_director_db.backup_types import (
     RestoreVerificationError,
 )
 from agent_director_db.engine import create_sync
-from agent_director_db.locks import LockTimeout
 
 pytestmark = pytest.mark.usefixtures("stray_signals")
 
@@ -739,7 +739,7 @@ def test_check_cleans_scratch_and_plain_files_on_signal_interruption(
     assert _work_names(seeded_backup.work) == set()
 
 
-def test_a_killed_check_leaving_objects_does_not_disturb_the_next_check(
+def test_interrupted_check_cannot_prove_leftover_ownership(
     seeded_backup: SeededBackup, scratch_target: ScratchEnv
 ) -> None:
     # Simulate a previous check killed with SIGKILL mid-restore.
@@ -752,15 +752,17 @@ def test_a_killed_check_leaving_objects_does_not_disturb_the_next_check(
         )
     assert _foreign_objects(scratch_target.env) != []
 
-    with backup_set.Folder(seeded_backup.work) as folder:
-        checked = restore_load.check_set(scratch_target.env, folder)
-
-    assert set(checked) == {"platform", "vikunja"}
-    assert _foreign_objects(scratch_target.env) == []
+    with (
+        backup_set.Folder(seeded_backup.work) as folder,
+        pytest.raises(RestorePreflightError, match="provision an empty"),
+    ):
+        restore_load.check_set(scratch_target.env, folder)
+    with connect(scratch_target.env) as conn:
+        assert conn.execute("SELECT note FROM public.leftover").fetchone() == ("stale",)
     assert _work_names(seeded_backup.work) == set()
 
 
-def test_two_checks_at_once_wait_on_advisory_lock_and_second_fails_cleanly(
+def test_second_check_retries_after_exclusive_session_ends(
     seeded_backup: SeededBackup,
     scratch_target: ScratchEnv,
     tmp_path: Path,
@@ -804,14 +806,15 @@ def test_two_checks_at_once_wait_on_advisory_lock_and_second_fails_cleanly(
         try:
             assert first_loaded.wait(timeout=30)
             assert not first_error, first_error
-            # Second check waits on the advisory lock and fails cleanly with LockTimeout.
+            # Admission is closed even to the scratch owner.
             with (
                 backup_set.Folder(second_work) as folder2,
-                pytest.raises(LockTimeout, match="restore-check lock"),
+                pytest.raises(
+                    OperationalError, match="not currently accepting connections"
+                ),
             ):
                 restore_load.check_set(scratch_target.env, folder2, lock_timeout_s=0.3)
-            # First check's objects in the scratch database were NOT touched by the second check.
-            assert _foreign_objects(scratch_target.env) != []
+
         finally:
             release_first.set()
 
@@ -820,7 +823,7 @@ def test_two_checks_at_once_wait_on_advisory_lock_and_second_fails_cleanly(
     assert set(first_result[0]) == {"platform", "vikunja"}
     assert _foreign_objects(scratch_target.env) == []
     assert _work_names(seeded_backup.work) == set()
-    # Second check received retryable LockTimeout (exit 75), so its plain files were preserved.
+    # Second check received a retryable connection error (exit 75), so its plain files were preserved.
     assert _work_names(second_work) == {"platform.dump", "vikunja.dump", "facts.json"}
     # Retrying the second check after the first finished succeeds and removes its plain files.
     with backup_set.Folder(second_work) as folder2:
@@ -1121,6 +1124,7 @@ def test_check_set_guard_paths_max_bytes_extra_table_foreign_comment_and_idle_ti
         privileges: bool,
         budget: Any = None,
         folder: Any = None,
+        client: Any = None,
     ) -> None:
         observed_load_timeouts.append(
             str(connection.exec_driver_sql("SHOW idle_session_timeout").scalar_one())
@@ -1132,6 +1136,7 @@ def test_check_set_guard_paths_max_bytes_extra_table_foreign_comment_and_idle_ti
             privileges=privileges,
             budget=budget,
             folder=folder,
+            client=client,
         )
 
     def spy_snapshot(connection: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1172,9 +1177,9 @@ def test_cleanup_scratch_respects_advisory_lock_and_refuses_live_db(
     finally:
         holder.dispose()
 
-    # Once the lock is free, cleanup_scratch empties the DB and revokes PUBLIC.
-    restore_load.cleanup_scratch(scratch_target.env)
-    assert _foreign_objects(scratch_target.env) == []
+    # A marker alone never authorizes cleanup, even with the lock.
+    assert not restore_load.cleanup_scratch(scratch_target.env)
+    assert _foreign_objects(scratch_target.env) != []
 
     # Refuses live DB without raising or dropping anything.
     restore_load.cleanup_scratch(seeded_backup.platform_owner)
@@ -1184,7 +1189,7 @@ def test_cleanup_scratch_respects_advisory_lock_and_refuses_live_db(
     restore_load.cleanup_scratch({**scratch_target.env, "PGPORT": "1"})
 
 
-def test_check_set_falls_back_to_cleanup_scratch_when_active_conn_fails(
+def test_lost_session_leaves_objects_for_manual_inspection(
     seeded_backup: SeededBackup,
     scratch_target: ScratchEnv,
     monkeypatch: pytest.MonkeyPatch,
@@ -1202,8 +1207,8 @@ def test_check_set_falls_back_to_cleanup_scratch_when_active_conn_fails(
     ):
         restore_load.check_set(scratch_target.env, folder)
 
-    # Even though active_conn was invalidated, cleanup_scratch emptied the scratch DB.
-    assert _foreign_objects(scratch_target.env) == []
+    assert _foreign_objects(scratch_target.env) != []
+    assert not restore_load.cleanup_scratch(scratch_target.env)
     assert _work_names(seeded_backup.work) == set()
     monkeypatch.setattr(digests, "snapshot_digests", real_snapshot)
 
@@ -1223,12 +1228,14 @@ def test_hostile_dump_cannot_forge_ok_comment_or_public_grant_on_failure(
         privileges: bool,
         budget: Any = None,
         folder: Any = None,
+        client: Any = None,
     ) -> None:
         # The first load must already have a durable marker if the process dies.
-        with connect(scratch_target.env) as observer:
+        with connect(seeded_backup.platform_owner) as observer:
             assert observer.execute(
                 "SELECT shobj_description(oid, 'pg_database') "
-                "FROM pg_database WHERE datname = current_database()"
+                "FROM pg_database WHERE datname = %s",
+                (scratch_target.database,),
             ).fetchone() == (restore_load.SCRATCH_MARKER,)
         real_load(
             archive,
@@ -1237,6 +1244,7 @@ def test_hostile_dump_cannot_forge_ok_comment_or_public_grant_on_failure(
             privileges=privileges,
             budget=budget,
             folder=folder,
+            client=client,
         )
         # Simulate SQL executed during pg_restore as scratch owner forging status=ok
         # and re-granting PUBLIC CONNECT.
@@ -1303,6 +1311,7 @@ def test_in_session_cleanup_reverts_non_record_comment_without_falling_back(
         privileges: bool,
         budget: Any = None,
         folder: Any = None,
+        client: Any = None,
     ) -> None:
         real_load(
             archive,
@@ -1311,6 +1320,7 @@ def test_in_session_cleanup_reverts_non_record_comment_without_falling_back(
             privileges=privileges,
             budget=budget,
             folder=folder,
+            client=client,
         )
         digests.run_sql(
             connection,
@@ -1421,76 +1431,19 @@ def test_readme_rollback_grep_filter_is_anchored_and_preserves_tables() -> None:
         assert not any(line.startswith("4215;") for line in kept), rel
 
 
-def test_waiting_check_that_fails_does_not_overwrite_newer_ok_record(
-    seeded_backup: SeededBackup,
-    scratch_target: ScratchEnv,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_later_failure_preserves_success_record(
+    seeded_backup: SeededBackup, scratch_target: ScratchEnv, tmp_path: Path
 ) -> None:
     from datetime import UTC, datetime
 
     second_work = tmp_path / "work_waiting"
     shutil.copytree(seeded_backup.work, second_work)
-    second_work.chmod(0o700)
-
-    first_holding = threading.Event()
-    release_first = threading.Event()
-    second_waiting = threading.Event()
-    real_snapshot = digests.snapshot_digests
-    real_acquire = restore_load.acquire_restore_check_lock
-
-    def pause_first(*args: Any, **kwargs: Any) -> Any:
-        if not first_holding.is_set():
-            first_holding.set()
-            assert release_first.wait(timeout=30)
-        return real_snapshot(*args, **kwargs)
-
-    def tracked_acquire(conn: Any, **kwargs: Any) -> None:
-        if first_holding.is_set() and not second_waiting.is_set():
-            second_waiting.set()
-        real_acquire(conn, **kwargs)
-
-    monkeypatch.setattr(digests, "snapshot_digests", pause_first)
-    monkeypatch.setattr(restore_load, "acquire_restore_check_lock", tracked_acquire)
-
     t1 = datetime(2026, 12, 30, 12, 0, 0, 111111, tzinfo=UTC)
-    first_errors: list[BaseException] = []
-
-    def run_first() -> None:
-        try:
-            with backup_set.Folder(seeded_backup.work) as folder:
-                restore_load.check_set(
-                    scratch_target.env,
-                    folder,
-                    lock_timeout_s=30.0,
-                    clock=lambda: t1,
-                )
-        except BaseException as exc:  # noqa: BLE001
-            first_errors.append(exc)
-            first_holding.set()
-
-    # Corrupt second_work so the waiting check fails AFTER acquiring the lock.
+    with backup_set.Folder(seeded_backup.work) as folder:
+        restore_load.check_set(scratch_target.env, folder, clock=lambda: t1)
     (second_work / "vikunja.dump").write_bytes(b"corrupted")
-
-    second_errors: list[BaseException] = []
-
-    def run_second() -> None:
-        try:
-            with backup_set.Folder(second_work) as folder2:
-                restore_load.check_set(scratch_target.env, folder2, lock_timeout_s=30.0)
-        except BaseException as exc:  # noqa: BLE001
-            second_errors.append(exc)
-
-    with background(run_first) as th1, background(run_second) as th2:
-        th1.start()
-        assert first_holding.wait(timeout=30)
-        th2.start()
-        assert second_waiting.wait(timeout=30)
-        release_first.set()
-
-    assert not first_errors, first_errors
-    assert len(second_errors) == 1
-    assert isinstance(second_errors[0], RestoreLoadError)
+    with backup_set.Folder(second_work) as folder, pytest.raises(RestoreLoadError):
+        restore_load.check_set(scratch_target.env, folder)
 
     # Check 1's status=ok record at t1 must still be intact (not overwritten with None).
     plat_engine = create_sync(seeded_backup.platform_owner)
@@ -1542,7 +1495,6 @@ def test_transient_db_error_preserves_plain_files_for_retry(
     seeded_backup: SeededBackup,
     scratch_target: ScratchEnv,
 ) -> None:
-    from sqlalchemy.exc import OperationalError
 
     unreachable = {**scratch_target.env, "PGPORT": "1"}
     with (
@@ -1603,33 +1555,7 @@ def test_cleanup_scratch_returns_bool_and_gates_on_scratch_cleaned(
             scratch_target.env, folder, on_scratch_cleaned=mark_cleaned
         )
     assert not cleaned_called
-    # Clean up the leftover objects from our mocked fallback.
-    monkeypatch.undo()
-    assert restore_load.cleanup_scratch(scratch_target.env) is True
-
-
-def test_check_set_terminates_orphaned_pg_restore_backend(
-    seeded_backup: SeededBackup,
-    scratch_target: ScratchEnv,
-) -> None:
-    orphan_env = {**scratch_target.env, "PGAPPNAME": "pg_restore"}
-    orphan = psycopg.connect(
-        host=orphan_env["PGHOST"],
-        port=int(orphan_env["PGPORT"]),
-        dbname=orphan_env["PGDATABASE"],
-        user=orphan_env["PGUSER"],
-        password=orphan_env.get("PGPASSWORD"),
-        application_name="pg_restore",
-        autocommit=True,
-    )
-    try:
-        with backup_set.Folder(seeded_backup.work) as folder:
-            checked = restore_load.check_set(scratch_target.env, folder)
-        assert set(checked) == {"platform", "vikunja"}
-        with pytest.raises(psycopg.OperationalError):
-            orphan.execute("SELECT 1")
-    finally:
-        orphan.close()
+    assert _foreign_objects(scratch_target.env) != []
 
 
 def test_db_error_recording_success_after_clear_raises_non_retryable_error(
@@ -1637,7 +1563,6 @@ def test_db_error_recording_success_after_clear_raises_non_retryable_error(
     scratch_target: ScratchEnv,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from sqlalchemy.exc import OperationalError
 
     def fail_record(*_: object, **__: object) -> str:
         raise OperationalError("COMMENT ON DATABASE", {}, OSError("connection lost"))
@@ -1649,3 +1574,92 @@ def test_db_error_recording_success_after_clear_raises_non_retryable_error(
     ):
         restore_load.check_set(scratch_target.env, folder)
     assert _work_names(seeded_backup.work) == set()
+
+
+def test_completed_check_refuses_new_customer_data(
+    seeded_backup: SeededBackup, scratch_target: ScratchEnv, tmp_path: Path
+) -> None:
+    work = tmp_path / "again"
+    shutil.copytree(seeded_backup.work, work)
+    with backup_set.Folder(seeded_backup.work) as folder:
+        restore_load.check_set(scratch_target.env, folder)
+    with connect(scratch_target.env) as conn:
+        run_sql(
+            conn,
+            "CREATE SCHEMA customer; CREATE TABLE customer.orders AS SELECT 42 AS id",
+        )
+    with (
+        backup_set.Folder(work) as folder,
+        pytest.raises(RestorePreflightError, match="not empty"),
+    ):
+        restore_load.check_set(scratch_target.env, folder)
+    with connect(scratch_target.env) as conn:
+        assert conn.execute("SELECT id FROM customer.orders").fetchone() == (42,)
+
+
+def test_writer_cannot_commit_between_inspection_and_claim(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = restore_load._set_database_comment
+    committed = False
+
+    def race(*args: Any) -> None:
+        nonlocal committed
+        if not committed:
+            try:
+                with connect(scratch_target.env) as writer:
+                    run_sql(writer, "CREATE TABLE public.orders AS SELECT 42 AS id")
+                committed = True
+            except psycopg.OperationalError:
+                pass
+        original(*args)
+
+    monkeypatch.setattr(restore_load, "_set_database_comment", race)
+    with backup_set.Folder(seeded_backup.work) as folder:
+        restore_load.check_set(scratch_target.env, folder)
+    assert not committed
+
+
+def test_existing_writer_blocks_restore(
+    seeded_backup: SeededBackup, scratch_target: ScratchEnv
+) -> None:
+    with (
+        connect(scratch_target.env) as writer,
+        backup_set.Folder(seeded_backup.work) as folder,
+    ):
+        run_sql(writer, "SET application_name = 'pg_restore'")
+        with pytest.raises(RestorePreflightError, match="session"):
+            restore_load.check_set(scratch_target.env, folder)
+        assert writer.execute("SELECT 1").fetchone() == (1,)
+    assert_unclaimed(scratch_target)
+
+
+def test_cleanup_refuses_if_exclusivity_is_lost(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def reopen(*args: Any, **kwargs: Any) -> None:
+        with connect({**scratch_target.env, "PGDATABASE": "postgres"}) as control:
+            control.execute(
+                sql.SQL("ALTER DATABASE {} ALLOW_CONNECTIONS true").format(
+                    sql.Identifier(scratch_target.database)
+                )
+            )
+        with connect(scratch_target.env) as writer:
+            run_sql(
+                writer,
+                "CREATE SCHEMA customer; CREATE TABLE customer.orders AS SELECT 42 AS id",
+            )
+        raise RuntimeError("restore interrupted")
+
+    monkeypatch.setattr(digests, "snapshot_digests", reopen)
+    with (
+        backup_set.Folder(seeded_backup.work) as folder,
+        pytest.raises(RuntimeError, match="restore interrupted"),
+    ):
+        restore_load.check_set(scratch_target.env, folder)
+    with connect(scratch_target.env) as conn:
+        assert conn.execute("SELECT id FROM customer.orders").fetchone() == (42,)

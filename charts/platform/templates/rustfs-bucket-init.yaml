@@ -9,8 +9,8 @@ metadata:
   labels:
     {{- include "platform.selectorLabels" (dict "root" . "component" "rustfs-bucket-init") | nindent 4 }}
 data:
-  # Exactly s3:PutObject on the backup bucket's objects: no read, list, delete or multipart abort.
-  policy.json: {{ printf `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::%s/*"]}]}` .Values.rustfs.dbBackupBucket | quote }}
+  # Exactly s3:PutObject under the migration backup prefix: no read, list, delete or multipart abort.
+  policy.json: {{ printf `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::%s/migration-backups/*"]}]}` .Values.rustfs.dbBackupBucket | quote }}
 ---
 {{- end }}
 apiVersion: batch/v1
@@ -48,11 +48,34 @@ spec:
       # reaches rc only through RC_HOST_rfs, and the writer secret reaches rc-user-add only through
       # --secret-from-env, so neither secret appears in argv.
       initContainers:
-        {{- $steps := list (dict "name" "rc-snapshot-create") (dict "name" "rc-snapshot-clear-expiry") }}
+        {{- $steps := list }}
+        {{- range $name := list "snapshot" "backup" }}
+        {{- $bucket := ternary $.Values.rustfs.snapshotBucket $.Values.rustfs.dbBackupBucket (eq $name "snapshot") }}
+        {{- $steps = append $steps (dict "name" (printf "rc-%s-create" $name) "bucket" $bucket "create" true) }}
+        {{- $steps = append $steps (dict "name" (printf "rc-%s-clear-expiry" $name) "bucket" $bucket) }}
+        {{- end }}
+        {{- $steps = append $steps (dict "name" "verify-expiry") }}
         {{- if $migrator }}
         {{- $steps = concat $steps (list (dict "name" "rc-user-add" "user" true) (dict "name" "rc-policy-create") (dict "name" "rc-policy-attach" "user" true)) }}
         {{- end }}
         {{- range $step := $steps }}
+        {{- if eq $step.name "verify-expiry" }}
+        - name: verify-expiry
+          {{- include "platform.bucketClient" $ | nindent 10 }}
+          args:
+            - |
+              set -e
+              for bucket in "$BUCKET" "$DB_BACKUP_BUCKET"; do
+                if result=$(aws s3api get-bucket-lifecycle-configuration --bucket="$bucket" --cli-connect-timeout 5 --cli-read-timeout 10 2>&1); then
+                  echo "Expiry may still be active on $bucket. Remove lifecycle rules and retry the upgrade." >&2
+                  exit 1
+                fi
+                case "$result" in
+                  *"(NoSuchLifecycleConfiguration)"*) ;;
+                  *) echo "Cannot verify expiry on $bucket. Check bucket access and remove lifecycle rules before retrying." >&2; exit 1 ;;
+                esac
+              done
+        {{- else }}
         - name: {{ $step.name }}
           image: {{ $.Values.rustfs.bucketInit.adminImage | quote }}
           imagePullPolicy: {{ $.Values.rustfs.bucketInit.image.pullPolicy }}
@@ -68,10 +91,10 @@ spec:
             limits:
               cpu: 200m
               memory: 128Mi
-          {{- if eq $step.name "rc-snapshot-create" }}
-          args: [bucket, create, --ignore-existing, {{ printf "rfs/%s" $.Values.rustfs.snapshotBucket | quote }}]
-          {{- else if eq $step.name "rc-snapshot-clear-expiry" }}
-          args: [bucket, lifecycle, rule, remove, --all, {{ printf "rfs/%s" $.Values.rustfs.snapshotBucket | quote }}]
+          {{- if $step.create }}
+          args: [bucket, create, --ignore-existing, {{ printf "rfs/%s" $step.bucket | quote }}]
+          {{- else if $step.bucket }}
+          args: [bucket, lifecycle, rule, remove, --all, {{ printf "rfs/%s" $step.bucket | quote }}]
           {{- else if eq $step.name "rc-user-add" }}
           args: [admin, user, add, rfs, "$(WRITER_ACCESS_KEY)", --secret-from-env, WRITER_SECRET_KEY]
           {{- else if eq $step.name "rc-policy-create" }}
@@ -122,103 +145,20 @@ spec:
               readOnly: true
             {{- end }}
         {{- end }}
+        {{- end }}
       containers:
         - name: create-bucket
-          image: "{{ .Values.rustfs.bucketInit.image.repository }}:{{ .Values.rustfs.bucketInit.image.tag }}"
-          imagePullPolicy: {{ .Values.rustfs.bucketInit.image.pullPolicy }}
-          securityContext:
-            readOnlyRootFilesystem: true
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: [ALL]
-          resources:
-            requests:
-              cpu: 50m
-              memory: 64Mi
-            limits:
-              cpu: 200m
-              memory: 128Mi
-          command: ["/bin/sh", "-c"]
+          {{- include "platform.bucketClient" . | nindent 10 }}
           args:
             - |
-              set -e
-              ensure_bucket() {
-                err=""
-                for i in $(seq 1 60); do
-                  aws s3api head-bucket --bucket="$1" --cli-connect-timeout 5 --cli-read-timeout 10 2>/dev/null && return 0
-                  err=$(aws s3api create-bucket --bucket="$1" --cli-connect-timeout 5 --cli-read-timeout 10 2>&1) && return 0
-                  sleep 2
-                done
-                printf '%s\n' "$err" >&2
-                return 1
-              }
-              ensure_bucket "$BUCKET"
               {{- if $migrator }}
-              ensure_bucket "$DB_BACKUP_BUCKET"
-              # Use the complete, auto-paginated JSON listing so embedded newlines stay inside keys.
-              aws s3api list-objects-v2 --bucket="$DB_BACKUP_BUCKET" --query 'Contents[].Key || `[]`' --output json --cli-connect-timeout 5 --cli-read-timeout 10 > "$HOME/keys.json"
-              python3 - "$HOME/keys.json" <<'PY'
-              import json, re, sys
-              from datetime import datetime
-
-              # Both migrators use the same timestamp and cipher digest suffix.
-              rev = r"[0-9]{4}_[a-z0-9]+(?:_[a-z0-9]+)*"
-              platform = re.compile(rf"platform/({rev})_to_({rev})")
-              vikunja = re.compile(r"vikunja/(?:none|[0-9]{14})_to_[0-9]{14}")
-              dump = re.compile(r"([0-9]{8}T[0-9]{6}Z)-[0-9a-f]{12}\.dump\.age")
-              refusal = "refusing backup expiry: bucket contains a non-backup key"
-              with open(sys.argv[1]) as listing:
-                  for key in json.load(listing):
-                      path, _, filename = key.rpartition("/")
-                      revisions = platform.fullmatch(path)
-                      if not vikunja.fullmatch(path) and (not revisions or max(map(len, revisions.groups())) > 32):
-                          sys.exit(refusal)
-                      match = dump.fullmatch(filename)
-                      if not match:
-                          sys.exit(refusal)
-                      try:
-                          datetime.strptime(match[1], "%Y%m%dT%H%M%SZ")
-                      except ValueError:
-                          sys.exit(refusal)
-              PY
-              aws s3api put-bucket-lifecycle-configuration --bucket="$DB_BACKUP_BUCKET" --lifecycle-configuration "$DB_BACKUP_LIFECYCLE" --cli-connect-timeout 5 --cli-read-timeout 10
+              aws s3api put-bucket-lifecycle-configuration --bucket="$DB_BACKUP_BUCKET" --lifecycle-configuration "$DB_BACKUP_LIFECYCLE" --cli-connect-timeout 5 --cli-read-timeout 10 || {
+                echo "Cannot set backup expiry on $DB_BACKUP_BUCKET. Check lifecycle permissions and retry the upgrade." >&2
+                exit 1
+              }
+              {{- else }}
+              exit 0
               {{- end }}
-          env:
-            - name: AWS_ACCESS_KEY_ID
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "platform.resourceName" (dict "root" . "component" "rustfs-auth") }}
-                  key: accessKey
-            - name: AWS_SECRET_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "platform.resourceName" (dict "root" . "component" "rustfs-auth") }}
-                  key: secretKey
-            - name: AWS_REGION
-              value: {{ .Values.rustfs.bucketInit.region | quote }}
-            - name: AWS_ENDPOINT_URL
-              value: {{ include "platform.rustfsURL" . | quote }}
-            - name: AWS_CA_BUNDLE
-              value: /etc/rustfs-ca/ca.crt
-            - name: AWS_EC2_METADATA_DISABLED
-              value: "true"
-            - name: HOME
-              value: "/tmp"
-            - name: BUCKET
-              value: {{ .Values.rustfs.snapshotBucket | quote }}
-            {{- if $migrator }}
-            - name: DB_BACKUP_BUCKET
-              value: {{ .Values.rustfs.dbBackupBucket | quote }}
-            # Expiry is evaluated by RustFS's background scanner; only the read-back of this rule was verified.
-            - name: DB_BACKUP_LIFECYCLE
-              value: {{ printf `{"Rules":[{"ID":"expire-dumps","Status":"Enabled","Filter":{"Prefix":""},"Expiration":{"Days":%d},"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":1}}]}` (int .Values.dbMigrator.backupRetentionDays) | quote }}
-            {{- end }}
-          volumeMounts:
-            - name: tmp
-              mountPath: /tmp
-            - name: rustfs-trust
-              mountPath: /etc/rustfs-ca
-              readOnly: true
       volumes:
         - name: tmp
           emptyDir:
@@ -252,4 +192,58 @@ spec:
       ports:
         - protocol: TCP
           port: {{ include "platform.port" (dict "root" . "component" "rustfs") }}
+{{- end }}
+
+{{- define "platform.bucketClient" -}}
+image: "{{ .Values.rustfs.bucketInit.image.repository }}:{{ .Values.rustfs.bucketInit.image.tag }}"
+imagePullPolicy: {{ .Values.rustfs.bucketInit.image.pullPolicy }}
+securityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+command: ["/bin/sh", "-c"]
+env:
+  - name: AWS_ACCESS_KEY_ID
+    valueFrom:
+      secretKeyRef:
+        name: {{ include "platform.resourceName" (dict "root" . "component" "rustfs-auth") }}
+        key: accessKey
+  - name: AWS_SECRET_ACCESS_KEY
+    valueFrom:
+      secretKeyRef:
+        name: {{ include "platform.resourceName" (dict "root" . "component" "rustfs-auth") }}
+        key: secretKey
+  - name: AWS_REGION
+    value: {{ .Values.rustfs.bucketInit.region | quote }}
+  - name: AWS_ENDPOINT_URL
+    value: {{ include "platform.rustfsURL" . | quote }}
+  - name: AWS_CA_BUNDLE
+    value: /etc/rustfs-ca/ca.crt
+  - name: AWS_EC2_METADATA_DISABLED
+    value: "true"
+  - name: HOME
+    value: "/tmp"
+  - name: BUCKET
+    value: {{ .Values.rustfs.snapshotBucket | quote }}
+  - name: DB_BACKUP_BUCKET
+    value: {{ .Values.rustfs.dbBackupBucket | quote }}
+  {{- if .Values.dbMigrator.enabled }}
+  # Expiry is evaluated by RustFS's background scanner; only the read-back of this rule was verified.
+  - name: DB_BACKUP_LIFECYCLE
+    value: {{ printf `{"Rules":[{"ID":"expire-dumps","Status":"Enabled","Filter":{"Prefix":"migration-backups/"},"Expiration":{"Days":%d},"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":1}}]}` (int .Values.dbMigrator.backupRetentionDays) | quote }}
+  {{- end }}
+volumeMounts:
+  - name: tmp
+    mountPath: /tmp
+  - name: rustfs-trust
+    mountPath: /etc/rustfs-ca
+    readOnly: true
 {{- end }}
