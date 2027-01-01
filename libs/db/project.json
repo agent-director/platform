@@ -16,7 +16,16 @@
       "command": "mise exec -- uv run --locked --no-sync pyrefly check --config pyproject.toml libs/db"
     },
     "test": {
-      "command": "mise exec -- uv run --locked --no-sync pytest libs/db/tests/unit --basetemp=.cache/pytest/tmp-db"
+      "command": "mise exec -- uv run --locked --no-sync pytest libs/db/tests/unit --basetemp=.cache/pytest/tmp-db",
+      "inputs": [
+        "default",
+        "^default",
+        "pythonWorkspace",
+        "{workspaceRoot}/conftest.py",
+        "{workspaceRoot}/libs/db/tests/pg_plugin.py",
+        "{workspaceRoot}/libs/db/postgres-test-image.txt",
+        "{workspaceRoot}/charts/platform/README.md"
+      ]
     }
   }
 }

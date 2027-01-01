@@ -16,6 +16,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import zipfile
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, NamedTuple, cast
@@ -171,22 +172,21 @@ def _stage_file(repo: Path, rel_path: str, content: str | bytes) -> None:
     )
 
 
+_TEMP_GIT_COMMIT_CONFIG = (
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.com",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+)
+
+
 def _commit_temp_git_repo(repo: Path, message: str) -> None:
     subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "commit",
-            "-m",
-            message,
-        ],
+        ["git", *_TEMP_GIT_COMMIT_CONFIG, "commit", "-m", message],
         cwd=repo,
         env=_isolated_git_env(repo),
         check=True,
@@ -596,6 +596,69 @@ def test_makefile_scan_secrets_on_shallow_clone(
     assert leaked.returncode == 2, leaked.stdout + leaked.stderr
     assert rc == "1"
     assert re.search(r"leaks found: 1(?:\D|$)", leaked.stdout + leaked.stderr)
+
+
+def test_makefile_scan_secrets_catches_added_then_removed_secret_in_pr_merge_commit(
+    tmp_path: Path, betterleaks_binary: str
+) -> None:
+    """A full-history checkout of a PR merge commit catches secrets removed in later commits."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_temp_git_repo(repo)
+    git_env = _isolated_git_env(repo)
+    shutil.copy2(ROOT / ".betterleaks.toml", repo / ".betterleaks.toml")
+    _stage_file(repo, "base.txt", "base\n")
+    _commit_temp_git_repo(repo, "base")
+
+    subprocess.run(
+        ["git", "switch", "-q", "-c", "pr"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    _stage_file(repo, "ephemeral.txt", "token = " + _synthetic_token() + "\n")
+    _commit_temp_git_repo(repo, "add canary")
+    (repo / "ephemeral.txt").unlink()
+    subprocess.run(
+        ["git", "add", "-u", "ephemeral.txt"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    _commit_temp_git_repo(repo, "remove canary")
+
+    # Simulate GitHub's pull_request synthetic merge commit (HEAD^1 = base, HEAD^2 = pr).
+    subprocess.run(
+        ["git", "switch", "-q", "-"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            *_TEMP_GIT_COMMIT_CONFIG,
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "Merge pr into main",
+            "pr",
+        ],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+
+    shim, status_file = _write_betterleaks_shim(tmp_path, betterleaks_binary)
+    proc, rc = _run_make_secret_scan(repo, shim, status_file, "scan-secrets")
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert rc == "1"
+    assert re.search(r"leaks found: 1(?:\D|$)", proc.stdout + proc.stderr)
 
 
 def _bare_version(version: str) -> str:
@@ -1522,9 +1585,13 @@ def test_hook_installation_and_parallel_priority_tiers() -> None:
     assert hooks["typecheck"]["types"] == ["python"]
     assert hooks["typecheck"].get("always_run") is not True
     assert hooks["betterleaks"]["entry"] == "make scan-secrets-staged"
-    assert hooks["pytest"]["entry"] == "make pytest-unit"
+    assert hooks["pytest"]["entry"] == "make pytest-unit-affected"
     assert hooks["pytest"]["stages"] == ["pre-push", "manual"]
     assert hooks["pytest"]["always_run"] is True
+    for name in ("trivy-fs", "trivy-ci-parity"):
+        assert hooks[name]["stages"] == ["pre-push", "manual"]
+        assert hooks[name]["always_run"] is True
+        assert "files" not in hooks[name]
     for name in (
         "betterleaks",
         "detect-private-key",
@@ -1573,9 +1640,8 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     assert "^default" in nx_cfg["targetDefaults"]["typecheck"]["inputs"]
     assert "^default" in nx_cfg["targetDefaults"]["test"]["inputs"]
     python_ws = nx_cfg["namedInputs"]["pythonWorkspace"]
-    assert python_ws.index("!{workspaceRoot}/libs/db/**/*.md") > python_ws.index(
-        "{workspaceRoot}/libs/db/**/*"
-    )
+    assert "{workspaceRoot}/libs/db/**/*" not in python_ws
+    assert "!{workspaceRoot}/libs/db/**/*.md" not in python_ws
     assert python_ws.index("!{workspaceRoot}/libs/contracts/**/*.md") > python_ws.index(
         "{workspaceRoot}/libs/contracts/**/*"
     )
@@ -1693,6 +1759,11 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
     assert "pnpm --filter platform-ui run contracts:types" in recipe
 
     repo_tests_proj = json.loads((ROOT / "tests/project.json").read_text())
+    for target_name in ("typecheck", "test"):
+        target_inputs = repo_tests_proj["targets"][target_name]["inputs"]
+        assert target_inputs.index(
+            "!{workspaceRoot}/libs/db/**/*.md"
+        ) > target_inputs.index("{workspaceRoot}/libs/db/**/*"), target_name
     assert {
         "{workspaceRoot}/Makefile",
         "{workspaceRoot}/prek.toml",
@@ -1705,19 +1776,40 @@ def test_nx_workspace_biome_and_project_graph_descriptors() -> None:
         "{workspaceRoot}/.dockerignore",
         "{workspaceRoot}/trivy.yaml",
         "{workspaceRoot}/trivy-image-secrets.yaml",
+        "{workspaceRoot}/trivy-secret.yaml",
+        "{workspaceRoot}/.trivyignore",
+        "{workspaceRoot}/.trivyignore.yaml",
         "{workspaceRoot}/.betterleaks.toml",
+        "{workspaceRoot}/.gitleaks.toml",
+        "{workspaceRoot}/.secrets.baseline",
         "{workspaceRoot}/.kube-linter.yaml",
+        "{workspaceRoot}/.kube-linter-operator.yaml",
+        "{workspaceRoot}/.graphifyignore",
         "{workspaceRoot}/.checkov.yaml",
         "{workspaceRoot}/images/**/*",
+        "{workspaceRoot}/scripts/**/*",
         "{workspaceRoot}/upgrades/**/*",
-        "{workspaceRoot}/.github/workflows/**/*",
+        "{workspaceRoot}/.github/**/*",
         "{workspaceRoot}/.schemas/**/*",
         "{workspaceRoot}/tools/contracts-codegen/**/*",
     } <= set(repo_tests_proj["targets"]["test"]["inputs"])
     assert (
-        "{workspaceRoot}/.trivyignore.yaml"
+        "{workspaceRoot}/.github/workflows/**/*"
         not in repo_tests_proj["targets"]["test"]["inputs"]
     )
+    db_proj = json.loads((ROOT / "libs/db/project.json").read_text())
+    assert (
+        "{workspaceRoot}/charts/platform/README.md"
+        in (db_proj["targets"]["test"]["inputs"])
+    )
+    shared_pytest_inputs = {
+        "{workspaceRoot}/conftest.py",
+        "{workspaceRoot}/libs/db/tests/pg_plugin.py",
+        "{workspaceRoot}/libs/db/postgres-test-image.txt",
+    }
+    assert shared_pytest_inputs <= set(nx_cfg["targetDefaults"]["test"]["inputs"])
+    contracts_proj = json.loads((ROOT / "libs/contracts/project.json").read_text())
+    assert shared_pytest_inputs <= set(contracts_proj["targets"]["test"]["inputs"])
 
 
 def test_nx_cache_directory_is_shared_locally_and_workspace_local_in_ci() -> None:
@@ -3637,6 +3729,7 @@ def test_scan_image_refuses_a_request_evidence_cannot_meet(
             {"env": {"TRIVY_SKIP_DIRS": "sentinel-value"}}, id="exported-skip-dirs"
         ),
         pytest.param({"root_file": ".trivyignore"}, id="ignore-file"),
+        pytest.param({"root_file": ".trivyignore.yaml"}, id="ignore-yaml-file"),
         pytest.param({"root_file": "trivy-secret.yaml"}, id="secret-config"),
     ],
 )
@@ -4928,6 +5021,63 @@ def _make_commands(target: str) -> list[list[str]]:
     return [shlex.split(line) for line in text.splitlines() if line.strip()]
 
 
+def test_scan_images_image_affected_covers_db_and_scanner_configs() -> None:
+    """Verify image_affected() in tools/scripts/scan-images.sh matches DB and scanner files."""
+    script_path = ROOT / "tools/scripts/scan-images.sh"
+    images = (
+        ("unified-api", "images/unified-api/Dockerfile"),
+        ("platform-worker", "images/platform-worker/Dockerfile"),
+        ("sandbox", "images/sandbox/Dockerfile"),
+        ("db-migrator", "images/db-migrator/Dockerfile"),
+        ("frontend", "images/frontend/Dockerfile"),
+    )
+    cases = (
+        ("trivy-secret.yaml", {name for name, _ in images}),
+        (".trivyignore", {name for name, _ in images}),
+        (".trivyignore.yaml", {name for name, _ in images}),
+        ("tools/scripts/scan-images.sh", {name for name, _ in images}),
+        ("tools/scripts/images.py", {name for name, _ in images}),
+        (
+            "libs/db/pyproject.toml",
+            {"unified-api", "platform-worker", "sandbox", "db-migrator"},
+        ),
+        (
+            "libs/db/agent_director_db/SCHEMA_HEAD",
+            {"platform-worker", "db-migrator"},
+        ),
+        (
+            "libs/db/agent_director_db/base.py",
+            {"platform-worker", "db-migrator"},
+        ),
+        ("docs/adr/009-release-and-promotion.md", set()),
+    )
+    probe_lines = [
+        f"source <(sed '/^cmd=/,$d' {shlex.quote(str(script_path))})",
+    ]
+    for diff_file, _ in cases:
+        for name, dockerfile in images:
+            probe_lines.append(
+                f"if image_affected {shlex.quote(name)} {shlex.quote(dockerfile)} {shlex.quote(diff_file)}; "
+                f"then printf '%s\\t%s\\n' {shlex.quote(diff_file)} {shlex.quote(name)}; fi"
+            )
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", "\n".join(probe_lines)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    actual: dict[str, set[str]] = {diff_file: set() for diff_file, _ in cases}
+    for line in result.stdout.splitlines():
+        if "\t" in line:
+            diff_file, name = line.split("\t", 1)
+            actual[diff_file].add(name)
+    for diff_file, expected in cases:
+        assert actual[diff_file] == expected, diff_file
+
+
 def _manifest_runs(target: str) -> list[list[str]]:
     return [
         command
@@ -5403,55 +5553,6 @@ CADDY_MODULE = "github.com/caddyserver/caddy/v2"
 CADDY_PLUGIN_MODULE = "github.com/tailscale/caddy-tailscale"
 
 
-@pytest.mark.parametrize(
-    ("ci", "xdg", "base"),
-    [
-        (None, "xdg", "xdg/agent-director-platform"),
-        (None, None, ".cache/agent-director-platform"),
-        (None, "", ".cache/agent-director-platform"),
-        ("false", "xdg", "xdg/agent-director-platform"),
-        ("true", "xdg", ".cache"),
-    ],
-)
-def test_go_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci(
-    tmp_path: Path, ci: str | None, xdg: str | None, base: str
-) -> None:
-    mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
-    config = tmp_path / "mise.toml"
-    names = ("GOMODCACHE", "GOCACHE")
-    config.write_text(
-        "[env]\n" + "".join(f"{k} = {json.dumps(mise['env'][k])}\n" for k in names),
-        encoding="utf-8",
-    )
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("MISE_", "__MISE_", "XDG_")) and k not in ("CI", *names)
-    }
-    env |= {
-        "HOME": str(tmp_path),
-        "MISE_TRUSTED_CONFIG_PATHS": str(tmp_path),
-        # Keeps mise from also reading the mise.toml of the checkout around this directory.
-        "MISE_CEILING_PATHS": str(tmp_path.parent),
-    }
-    if xdg is not None:
-        env["XDG_CACHE_HOME"] = str(tmp_path / xdg) if xdg else ""
-    if ci is not None:
-        env["CI"] = ci
-    result = subprocess.run(
-        ["mise", "env", "--json"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    found = json.loads(result.stdout)
-    root = tmp_path.resolve() if ci == "true" else tmp_path
-    assert Path(found["GOMODCACHE"]) == root / base / "go/mod"
-    assert Path(found["GOCACHE"]) == root / base / "go/build"
-
-
 def test_go_is_locked_for_every_platform() -> None:
     entry = _assert_mise_tool_locked("go")
     mise = tomllib.loads((ROOT / "mise.toml").read_text())
@@ -5606,9 +5707,9 @@ def test_infra_ci_checks_changed_third_party_images_on_pull_requests_only() -> N
         "run": "mise exec -- uv run --locked tools/scripts/image_inventory.py "
         "check --changed-since 'HEAD^1'",
     }
-    # The base is the first parent of the merge commit, which a depth of 1 leaves out.
+    # Full history gives HEAD^1 for the image check and every PR/queue/main commit for secret scanning.
     (checkout,) = _uses(_steps(workflow, "scan-and-lint"), "actions/checkout")
-    assert checkout["with"] == {"fetch-depth": 2, "persist-credentials": False}
+    assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
 
 
 EXCEPTIONS = "image-exceptions.yml"
@@ -5747,3 +5848,231 @@ def test_image_exceptions_changes_no_issue_without_a_full_report(
     assert not [
         c for c in commands if c.startswith("issue") and not c.startswith("issue list")
     ]
+
+
+def _mise_env_for_cache_vars(
+    tmp_path: Path, names: tuple[str, ...], ci: str | None, xdg: str | None
+) -> tuple[Path, dict[str, str]]:
+    mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
+    tables = {"vars": mise["vars"], "env": {k: mise["env"][k] for k in names}}
+    (tmp_path / "mise.toml").write_text(
+        "".join(
+            f"[{table}]\n"
+            + "".join(f"{k} = {json.dumps(v)}\n" for k, v in entries.items())
+            for table, entries in tables.items()
+        ),
+        encoding="utf-8",
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("MISE_", "__MISE_", "XDG_")) and k not in ("CI", *names)
+    }
+    env |= {
+        "HOME": str(tmp_path / "home"),
+        "MISE_TRUSTED_CONFIG_PATHS": str(tmp_path),
+        # Keeps mise from also reading the mise.toml of the checkout around this directory.
+        "MISE_CEILING_PATHS": str(tmp_path.parent),
+    }
+    if xdg is not None:
+        env["XDG_CACHE_HOME"] = str(tmp_path / xdg) if xdg else ""
+    if ci is not None:
+        env["CI"] = ci
+    result = subprocess.run(
+        ["mise", "env", "--json"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    root = tmp_path.resolve() if ci == "true" else tmp_path
+    return root, json.loads(result.stdout)
+
+
+@pytest.mark.parametrize(
+    ("ci", "xdg", "base"),
+    [
+        (None, "xdg", "xdg/agent-director-platform"),
+        (None, None, "home/.cache/agent-director-platform"),
+        (None, "", "home/.cache/agent-director-platform"),
+        ("", "xdg", "xdg/agent-director-platform"),
+        ("false", "xdg", "xdg/agent-director-platform"),
+        ("1", "xdg", "xdg/agent-director-platform"),
+        ("true", "xdg", ".cache"),
+    ],
+)
+def test_shared_caches_are_used_by_local_worktrees_and_stay_in_the_workspace_in_ci(
+    tmp_path: Path, ci: str | None, xdg: str | None, base: str
+) -> None:
+    root, found = _mise_env_for_cache_vars(
+        tmp_path,
+        (
+            "GOMODCACHE",
+            "GOCACHE",
+            "UV_CACHE_DIR",
+            "UV_LINK_MODE",
+            "pnpm_config_store_dir",
+            "pnpm_config_cache_dir",
+            "pnpm_config_state_dir",
+            "pnpm_config_package_import_method",
+        ),
+        ci,
+        xdg,
+    )
+    assert Path(found["GOMODCACHE"]) == root / base / "go/mod"
+    assert Path(found["GOCACHE"]) == root / base / "go/build"
+    assert Path(found["UV_CACHE_DIR"]) == root / base / "uv"
+    assert found["UV_LINK_MODE"] == (
+        "clone" if sys.platform == "darwin" or ci == "true" else "copy"
+    )
+    assert Path(found["pnpm_config_store_dir"]) == root / base / "pnpm/store"
+    assert Path(found["pnpm_config_cache_dir"]) == root / base / "pnpm/cache"
+    assert Path(found["pnpm_config_state_dir"]) == root / base / "pnpm/state"
+    assert found["pnpm_config_package_import_method"] == (
+        "auto" if ci == "true" else "clone-or-copy"
+    )
+
+
+def test_pyproject_does_not_pin_the_uv_cache_to_the_checkout() -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "cache-dir" not in pyproject["tool"]["uv"]
+
+
+def test_pytest_keeps_only_the_tmp_path_of_failed_tests() -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    options = pyproject["tool"]["pytest"]["ini_options"]
+    assert options["tmp_path_retention_policy"] == "failed"
+
+
+def test_ci_workflows_cache_uv_and_pnpm_under_workspace_cache() -> None:
+    expected = {
+        "infra-ci.yml": ("project-cache-", {"scan-and-lint", "kind-integration"}),
+        "update-schemas.yml": ("project-cache-", {"update-schemas"}),
+        "toolkit-template.yml": ("toolkit-template-cache-", {"e2e"}),
+    }
+    for workflow, (key_prefix, jobs) in expected.items():
+        shared = {
+            job: step["with"]["path"].splitlines()
+            for job, _, step in _cache_steps(workflow)
+            if step["with"]["key"].startswith(key_prefix)
+        }
+        assert set(shared) == jobs, f"{workflow}: unexpected cache jobs {set(shared)}"
+        for paths in shared.values():
+            assert {".cache/uv", ".cache/pnpm"} <= set(paths)
+
+
+def test_shared_uv_cache_isolates_venv_edits_across_worktrees(tmp_path: Path) -> None:
+    mise_dir = tmp_path / "mise"
+    mise_dir.mkdir()
+    _, found = _mise_env_for_cache_vars(mise_dir, ("UV_LINK_MODE",), None, None)
+
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    with zipfile.ZipFile(wheelhouse / "demo-0.1.0-py3-none-any.whl", "w") as wheel:
+        wheel.writestr("demo/__init__.py", "VALUE = 1\n")
+        wheel.writestr(
+            "demo-0.1.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: demo\nVersion: 0.1.0\n",
+        )
+        wheel.writestr(
+            "demo-0.1.0.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        wheel.writestr("demo-0.1.0.dist-info/RECORD", "")
+
+    env = {
+        k: v for k, v in os.environ.items() if not k.startswith(("UV_", "VIRTUAL_ENV"))
+    } | {
+        "UV_CACHE_DIR": str(tmp_path / "cache"),
+        "UV_LINK_MODE": found["UV_LINK_MODE"],
+        "UV_NO_CONFIG": "1",
+        "UV_PYTHON_DOWNLOADS": "never",
+    }
+
+    uv = _tool_binary("uv")
+    installed: list[Path] = []
+    for name in ("v1", "v2"):
+        venv = tmp_path / name
+        subprocess.run(
+            [uv, "venv", "--quiet", "--python", sys.executable, str(venv)],
+            env=env,
+            check=True,
+        )
+        python_bin = venv / "bin" / "python"
+        subprocess.run(
+            [
+                uv,
+                "pip",
+                "install",
+                "--quiet",
+                "--python",
+                str(python_bin),
+                "--no-deps",
+                "--no-index",
+                "--find-links",
+                str(wheelhouse),
+                "demo",
+            ],
+            env=env,
+            check=True,
+        )
+        (pkg_file,) = venv.glob("lib/python*/site-packages/demo/__init__.py")
+        installed.append(pkg_file)
+
+    first, second = installed
+    assert first.stat().st_nlink == 1
+    assert second.stat().st_nlink == 1
+    first.write_text("VALUE = 999\n", encoding="utf-8")
+    assert second.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_shared_pnpm_store_isolates_dependency_edits_across_worktrees(
+    tmp_path: Path,
+) -> None:
+    mise_dir = tmp_path / "mise"
+    mise_dir.mkdir()
+    method = "pnpm_config_package_import_method"
+    _, found = _mise_env_for_cache_vars(mise_dir, (method,), None, None)
+
+    (tmp_path / "demo.tgz").write_bytes(
+        _tar(
+            {
+                "package/package.json": b'{"name": "demo", "version": "0.1.0"}',
+                "package/index.js": b"module.exports = 1\n",
+            },
+            mode="w:gz",
+        )
+    )
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.lower().startswith(("pnpm_", "npm_config_", "xdg_"))
+    } | {
+        "HOME": str(tmp_path / "home"),
+        "pnpm_config_store_dir": str(tmp_path / "store"),
+        method: found[method],
+    }
+
+    pnpm = _tool_binary("pnpm")
+    installed: list[Path] = []
+    for name in ("p1", "p2"):
+        project = tmp_path / name
+        project.mkdir()
+        (project / "package.json").write_text(
+            '{"dependencies": {"demo": "file:../demo.tgz"}}', encoding="utf-8"
+        )
+        subprocess.run(
+            [pnpm, "install", "--offline", "--ignore-workspace"],
+            cwd=project,
+            env=env,
+            check=True,
+        )
+        installed.append(project / "node_modules/demo/index.js")
+
+    first, second = installed
+    assert first.stat().st_nlink == 1
+    assert second.stat().st_nlink == 1
+    first.write_text("module.exports = 999\n", encoding="utf-8")
+    assert second.read_text(encoding="utf-8") == "module.exports = 1\n"
