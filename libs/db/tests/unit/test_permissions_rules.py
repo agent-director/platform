@@ -310,6 +310,7 @@ class _FailingPolicy(_RecordingPolicy):
     [
         ({"tool_checker": _fail}, "tool_check_failed"),
         ({"tool_checker": None}, "tool_checker_missing"),
+        ({"policy_engine": None}, "policy_engine_not_configured"),
         (
             {"policy_engine": _FailingPolicy(PolicyDecision.allow)},
             "policy_engine_error",
@@ -397,12 +398,7 @@ def test_revoked_and_imported_grants_cannot_change(
         with pytest.raises(PermissionConflictError, match="already revoked"):
             _in_tx(w, lambda c, change=change: change(c, w, grant.id))
 
-    _replica_sql(
-        migrated_db,
-        "UPDATE public.permission_grants SET origin = 'import',"
-        " import_batch_id = %s, imported_at = now() WHERE id = %s",
-        [make_id("import"), grant.id],
-    )
+    _mark_imported(migrated_db, "permission_grants", grant.id)
     for change in (_widen, _revoke):
         with pytest.raises(PermissionConflictError, match="imported"):
             _in_tx(w, lambda c, change=change: change(c, w, grant.id))
@@ -973,11 +969,10 @@ def test_every_other_final_refusal_is_recorded(
         [Jsonb([{"bad": "shape"}]), grant.id],
     )
     refused("targets", "invalid_grant_targets")
-    area = [w.project_id, w.area_id]
     _replica_sql(
         migrated_db,
         "DELETE FROM public.project_areas WHERE project_id = %s AND area_id = %s",
-        [*area],
+        [w.project_id, w.area_id],
     )
     refused("area", "area_not_allowed")
     _revoke_credential(w, migrated_db)
@@ -1095,3 +1090,23 @@ def test_actors_that_are_not_verified_humans_cannot_revoke(
                 w,
                 partial(revoke_grant, actor=actor, grant_id=grant.id, reason="r"),
             )
+
+
+def test_a_binding_that_waits_for_its_account_or_credential_cannot_be_used(
+    store_world: StoreWorld, migrated_db: DbEnv
+) -> None:
+    w = store_world
+    _in_tx(w, lambda c: _create_default_grant(c, w))
+    for missing in ("credential_id = NULL", "account_id = NULL"):
+        _owner_sql(
+            migrated_db,
+            f"UPDATE public.project_integration_bindings SET {missing} WHERE id = %s",
+            [w.bot_binding_id],
+        )
+        result = _in_tx(w, lambda c: _authorize(c, w, "key"))
+        assert (result.verdict, result.reason) == (
+            PermissionVerdict.refuse,
+            "binding_account_missing",
+        )
+    with pytest.raises(PermissionValidationError, match="no outside account"):
+        _in_tx(w, lambda c: _create_default_grant(c, w))

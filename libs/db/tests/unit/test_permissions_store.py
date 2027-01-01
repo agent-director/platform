@@ -1766,16 +1766,8 @@ def test_authorize_policy_default_deny_and_ask_flow(
                 tool_checker=_tool_active,
             )
             assert r0.verdict == PermissionVerdict.refuse
-            assert r0.reason != ""
-            assert r0.outside_action_status == "refused"
-            assert r0.outside_action_id is not None
-            assert (
-                conn.execute(
-                    text("SELECT error_code FROM outside_actions WHERE id = :id"),
-                    {"id": r0.outside_action_id},
-                ).scalar_one()
-                == "policy_denied"
-            )
+            assert r0.reason == "policy_engine_not_configured"
+            assert r0.outside_action_id is None
 
         with engine.begin() as conn:
             p1, e1, h1, k1 = _make_pair(store_world, idempotency_key="pol-deny")

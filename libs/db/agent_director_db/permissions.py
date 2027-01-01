@@ -7,8 +7,9 @@ while an earlier one waited for a lock. Whoever may act is therefore read after 
 last wait. Timestamps come from the PostgreSQL clock. ``now()`` dates stored
 decisions, but it stands still while a transaction waits, so
 ``statement_timestamp()`` dates a grant use and a revocation and judges whether a grant, a request or
-an approval may still be used. Only the automatic revocation of an expired grant
-follows ``now()``, as its trigger does.
+an approval may still be used. Only the automatic revocations follow ``now()``, as
+their triggers do: for an expired grant and for a changed binding. A use can
+therefore carry a later time than a revocation for a changed binding.
 
 One global lock order matches the database triggers:
 
@@ -86,7 +87,6 @@ from contracts.identity import (
 from contracts.permissions import (
     ActionClass,
     ActionProposal,
-    DefaultDenyPolicyEngine,
     FrozenActionEnvelope,
     GrantLimits,
     PermissionVerdict,
@@ -431,10 +431,9 @@ def _revalidate_model(model_cls: type[_ModelT], value: object) -> _ModelT | None
         return None
 
 
-def _require_id(value: object, entity: str, label: str) -> str:
+def _require_id(value: object, entity: str, label: str) -> None:
     if not _is_id(value, entity):
         raise PermissionValidationError(f"invalid {label}")
-    return cast("str", value)
 
 
 def _validate_reason(reason: object) -> str:
@@ -2002,7 +2001,7 @@ def decide_permission_request(
         outcome=outcome,
         reason=validated_reason,
         verified=verified,
-        run_id=initial["run_id"],
+        run_id=run_id,
     )
     updated_req = (
         conn.execute(
@@ -2060,7 +2059,7 @@ def decide_permission_request(
         surface=verified.client_surface,
         subject_type="permission_requests",
         subject_id=request_id,
-        run_id=initial["run_id"],
+        run_id=run_id,
         details=req_details,
     )
     return DecisionOutcomeResult(
@@ -3067,10 +3066,11 @@ def _evaluate_policy(
     ctx: _GateContext,
     policy_engine: PolicyEngine | None,
 ) -> tuple[PolicyVerdict, Mapping[str, Any] | None] | AuthorizationResult:
-    engine = policy_engine if policy_engine is not None else DefaultDenyPolicyEngine()
+    if policy_engine is None:
+        return _refuse("policy_engine_not_configured")
     try:
         policy_request = PolicyEvaluationRequest.from_proposal(ctx.proposal)
-        raw_verdict = engine.evaluate(policy_request, tainted=ctx.run_tainted)
+        raw_verdict = policy_engine.evaluate(policy_request, tainted=ctx.run_tainted)
     except Exception as error:  # noqa: BLE001 - fail closed on any policy engine error
         _log_failure("policy_engine_error", error)
         return _refuse("policy_engine_error")

@@ -816,6 +816,7 @@ def test_nobody_acts_as_a_deactivated_person(
         PermissionVerdict.refuse,
         "represented_user_inactive",
     )
+    assert result.outside_action_status == "refused"
 
 
 def test_a_revocation_is_dated_after_earlier_uses(
