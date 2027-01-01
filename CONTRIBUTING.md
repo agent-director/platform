@@ -32,7 +32,7 @@ Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route
 - `dx`: Developer experience, Ripwire code intelligence, editor/MCP tooling
 - `core`: Control-plane Python package (`apps/core`: `unified_api`, `orchestrator`, `director`, `git_remote`, `repo_scan`, `temporal_access`)
 - `ui`: Next.js frontend application (`apps/ui`), Biome linting, MSW mocks, generated contract types (`tools/contracts-codegen`)
-- `sandbox-exec`: In-sandbox Robyn execution daemon (`apps/sandbox-exec`)
+- `sandbox-exec`: In-sandbox command helper (`apps/sandbox-exec`)
 - `contracts`: Shared Pydantic schemas (`libs/contracts`)
 - `db`: Database package (`libs/db`): models, migrations, backup, export and import, and the `db-migrator` image
 - `integration`: Kind integration tests (`tests/integration`)
@@ -74,7 +74,7 @@ Breaking changes: append `!` after type/scope — `feat(gateway)!: renames route
 The repository is structured as a **SOTA Hybrid Nx Modular Monorepo**:
 - `apps/core/`: Control-plane Python package (`agent-director-core`) containing `unified_api/`, `orchestrator/`, `director/`, `git_remote/`, `repo_scan/`, `temporal_access/`, and co-located unit tests (`apps/core/tests/unit/`).
 - `apps/ui/`: Next.js 16 frontend application (`platform-ui` in the root `pnpm` workspace) with Biome (`apps/ui/biome.json`) and MSW contract mocks & tests (`apps/ui/src/mocks/`), the contract recorded from them (`apps/ui/pacts/`), and types generated from the API contracts (`apps/ui/src/contracts/`).
-- `apps/sandbox-exec/`: Isolated Robyn in-sandbox execution daemon (`agent-director-sandbox-exec`) and unit tests (`apps/sandbox-exec/tests/unit/`).
+- `apps/sandbox-exec/`: Standard-library-only in-sandbox command helper (`agent-director-sandbox-exec`) and unit tests (`apps/sandbox-exec/tests/unit/`).
 - `libs/contracts/`: Shared Pydantic v2 contract schemas (`agent-director-contracts`) and unit tests (`libs/contracts/tests/unit/`).
 - `libs/db/`: Canonical PostgreSQL data model (`agent-director-db`): models, forward-only Alembic revisions, the migration runner, the pre-migration backup, backup sets, the YAML export and import, and the `director-db` CLI. Unit tests (`libs/db/tests/unit/`) run against a PostgreSQL 18 server that `mise` installs, or on macOS against one in a Docker container. See [Database Migrations](#database-migrations) and [`libs/db/README.md`](libs/db/README.md).
 - `tools/scripts/`: Operational and CI scripts (`deploy.sh`, `teardown.sh`, `test-integration.sh`, `scan-images.sh`, `check-token-rule.sh`, `images.py`, `release.py`, `upgrade_entries.py`, `update-crds.py`, `mock_tailnet.py`).

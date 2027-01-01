@@ -849,6 +849,11 @@ _REAL_NX_CASES: dict[str, set[str]] = {
     "libs/db/README.md": {"core", "db", "repo-tests"},
     "libs/db/tests/pg_plugin.py": _ALL_PYTEST_PROJECTS,
     "libs/db/postgres-test-image.txt": _ALL_PYTEST_PROJECTS,
+    "apps/sandbox-exec/tests/unit/fixtures/command_results.json": {
+        "contracts",
+        "sandbox-exec",
+        "repo-tests",
+    },
     "charts/platform/README.md": {"db", "repo-tests"},
     "charts/platform/values.yaml": {"repo-tests"},
     "charts/platform/files/litellm_config.yaml": {"core", "repo-tests"},

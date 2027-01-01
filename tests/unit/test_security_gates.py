@@ -5039,8 +5039,10 @@ def test_scan_images_image_affected_covers_db_and_scanner_configs() -> None:
         ("tools/scripts/images.py", {name for name, _ in images}),
         (
             "libs/db/pyproject.toml",
-            {"unified-api", "platform-worker", "sandbox", "db-migrator"},
+            {"unified-api", "platform-worker", "db-migrator"},
         ),
+        ("apps/sandbox-exec/sandbox_exec/runner.py", {"sandbox"}),
+        ("images/sandbox/sandbox-exec", {"sandbox"}),
         (
             "libs/db/agent_director_db/SCHEMA_HEAD",
             {"platform-worker", "db-migrator"},

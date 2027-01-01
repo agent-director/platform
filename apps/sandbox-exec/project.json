@@ -3,7 +3,7 @@
   "$schema": "../../node_modules/nx/schemas/project-schema.json",
   "projectType": "application",
   "sourceRoot": "apps/sandbox-exec/sandbox_exec",
-  "implicitDependencies": ["contracts"],
+  "implicitDependencies": [],
   "tags": ["scope:sandbox", "type:app"],
   "targets": {
     "lint": {

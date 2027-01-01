@@ -59,8 +59,8 @@ extend-select = ["TID251"]
 "repo_scan".msg = "Control-plane repo_scan cannot be imported outside apps/core."
 "run_state".msg = "Control-plane run_state cannot be imported outside apps/core."
 "temporal_access".msg = "Control-plane temporal_access cannot be imported outside apps/core."
-"sandbox_exec".msg = "Do not import in-sandbox daemon code outside apps/sandbox-exec."
-"agent_director_db".msg = "Database package agent_director_db cannot be imported by contracts or the sandbox daemon."
+"sandbox_exec".msg = "Do not import in-sandbox helper code outside apps/sandbox-exec."
+"agent_director_db".msg = "Database package agent_director_db cannot be imported by contracts or the sandbox helper."
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["TID251"]
