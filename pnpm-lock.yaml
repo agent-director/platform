@@ -35,7 +35,7 @@ importers:
     devDependencies:
       '@pactflow/pact-msw-adapter':
         specifier: 4.0.3
-        version: 4.0.3(msw@3.0.10(@types/node@26.6.12)(supports-color@10.2.2)(typescript@7.0.2))
+        version: 4.0.3(msw@3.0.11(@types/node@26.6.12)(supports-color@10.2.2)(typescript@7.0.2))
       '@types/node':
         specifier: 26.6.12
         version: 26.6.12
@@ -49,8 +49,8 @@ importers:
         specifier: 10.7.1
         version: 10.7.1(postcss@8.5.35)
       msw:
-        specifier: 3.0.10
-        version: 3.0.10(@types/node@26.6.12)(supports-color@10.2.2)(typescript@7.0.2)
+        specifier: 3.0.11
+        version: 3.0.11(@types/node@26.6.12)(supports-color@10.2.2)(typescript@7.0.2)
       postcss:
         specifier: 8.5.35
         version: 8.5.35
@@ -965,8 +965,8 @@ packages:
   ms@2.1.3:
     resolution: {integrity: sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==}
 
-  msw@3.0.10:
-    resolution: {integrity: sha512-g9n4FWOLqISC49sEYkqbeTEB+q8DTk4f7FPTyxryuyIgKtR3vDz/ZyEidB+MD8915LTxgsnbbQAXIajkN2iB3A==}
+  msw@3.0.11:
+    resolution: {integrity: sha512-+GcjqNEEo8Z1v6xtGI1+4b8zMmqBjb8najJKKfqXSRHn08uuwVrSdls3R/K9at0JGASzkahJ08n6b3irThS+BA==}
     engines: {node: '>=22.12.0'}
     hasBin: true
     peerDependencies:
@@ -1040,6 +1040,7 @@ packages:
 
   openapi-typescript@7.13.0:
     resolution: {integrity: sha512-EFP392gcqXS7ntPvbhBzbF8TyBA+baIYEm791Hy5YkjDYKTnk/Tn5OQeKm5BIZvJihpp8Zzr4hzx0Irde1LNGQ==}
+    deprecated: openapi-typescript is in maintenance mode, and will not be getting any new updates or security fixes. please move to an alternative package.
     hasBin: true
     peerDependencies:
       typescript: ^5.x
@@ -1620,9 +1621,9 @@ snapshots:
 
   '@open-draft/until@3.0.1': {}
 
-  '@pactflow/pact-msw-adapter@4.0.3(msw@3.0.10(@types/node@26.6.12)(supports-color@10.2.2)(typescript@7.0.2))':
+  '@pactflow/pact-msw-adapter@4.0.3(msw@3.0.11(@types/node@26.6.12)(supports-color@10.2.2)(typescript@7.0.2))':
     dependencies:
-      msw: 3.0.10(@types/node@26.6.12)(supports-color@10.2.2)(typescript@7.0.2)
+      msw: 3.0.11(@types/node@26.6.12)(supports-color@10.2.2)(typescript@7.0.2)
 
   '@redocly/ajv@8.11.2':
     dependencies:
@@ -1982,7 +1983,7 @@ snapshots:
 
   ms@2.1.3: {}
 
-  msw@3.0.10(@types/node@26.6.12)(supports-color@10.2.2)(typescript@7.0.2):
+  msw@3.0.11(@types/node@26.6.12)(supports-color@10.2.2)(typescript@7.0.2):
     dependencies:
       '@inquirer/confirm': 6.4.2(@types/node@26.6.12)
       '@msw/url': 0.1.3
