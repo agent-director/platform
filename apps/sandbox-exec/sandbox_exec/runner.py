@@ -140,10 +140,11 @@ def _descendant_pids(root_pid: int) -> list[int]:
         children_map.setdefault(ppid, []).append(pid)
 
     # A command that keeps replacing itself can be missed by every walk, which is slow on
-    # a busy machine. A process whose parent has ended is a child of the supervisor, so
-    # those children are read last. The supervisor has one thread, which makes this file
-    # the whole list, and the kernel skips none unless some are reaped meanwhile. A
-    # kernel without CONFIG_PROC_CHILDREN has no such file; then only the walk counts.
+    # a busy machine. A process whose parent has ended is a child of the supervisor,
+    # unless a process in between is a subreaper too, so those children are read last.
+    # The supervisor has one thread, which makes this file the whole list, and the kernel
+    # skips none unless some are reaped meanwhile. A kernel without CONFIG_PROC_CHILDREN
+    # has no such file; then only the walk counts.
     with suppress(OSError):
         children = Path(f"/proc/{root_pid}/task/{root_pid}/children").read_bytes()
         children_map.setdefault(root_pid, []).extend(map(int, children.split()))

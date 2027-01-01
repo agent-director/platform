@@ -2424,7 +2424,7 @@ try:
 finally:
     # Only after an error is something left, which would keep stderr open.
     for pid in real_scan(os.getpid()):
-        os.kill(pid, signal.SIGKILL)
+        runner._signal_pid(pid, signal.SIGKILL)
 assert tree.gone
 print(child.stdout.read())
 """
