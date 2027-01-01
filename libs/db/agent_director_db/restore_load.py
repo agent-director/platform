@@ -20,6 +20,7 @@ import os
 import re
 import select
 import subprocess
+import time
 import uuid
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
@@ -650,21 +651,28 @@ def _exclusive_scratch(
             with hold_signals():
                 digests.run_sql(admin, alter + sql.SQL("false"))
                 stack.callback(digests.run_sql, admin, alter + sql.SQL("true"))
-            closed = conn.exec_driver_sql(
-                "SELECT NOT datallowconn AND pg_stat_get_db_numbackends(oid) = %s "
-                "AND NOT EXISTS (SELECT FROM pg_prepared_xacts WHERE database = current_database()) "
-                "FROM pg_database WHERE datname = current_database()",
-                (len(pids),),
-            ).scalar_one()
-            active = set(
-                conn.exec_driver_sql(
-                    "SELECT pid FROM pg_stat_activity WHERE datname = current_database()"
-                ).scalars()
-            )
-            if not closed or active != pids:
-                raise RestorePreflightError(
-                    f"cannot isolate {database!r}: close other sessions and resolve prepared transactions before retrying"
+            # A disconnected client can still have a backend finishing its exit.
+            # Keep admission closed and inspect the catalog only after it has gone.
+            deadline = time.monotonic() + min(1.0, budget.remaining("session drain"))
+            while True:
+                closed = conn.exec_driver_sql(
+                    "SELECT NOT datallowconn AND pg_stat_get_db_numbackends(oid) = %s "
+                    "AND NOT EXISTS (SELECT FROM pg_prepared_xacts WHERE database = current_database()) "
+                    "FROM pg_database WHERE datname = current_database()",
+                    (len(pids),),
+                ).scalar_one()
+                active = set(
+                    conn.exec_driver_sql(
+                        "SELECT pid FROM pg_stat_activity WHERE datname = current_database()"
+                    ).scalars()
                 )
+                if closed and active == pids:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RestorePreflightError(
+                        f"cannot isolate {database!r}: close other sessions and resolve prepared transactions before retrying"
+                    )
+                time.sleep(0.05)
             yield clients
         finally:
             with hold_signals():

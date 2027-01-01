@@ -311,7 +311,7 @@ def test_prepare_behind_backs_up_once_with_expected_key_prefix(
     assert code == cli.EXIT_OK
     assert len(writer.puts) == 1
     assert writer.puts[0].key.startswith(
-        f"{fresh_db.database}/{_OLDER_HEAD}_to_{_EXPECTED_HEAD}/"
+        f"migration-backups/{fresh_db.database}/{_OLDER_HEAD}_to_{_EXPECTED_HEAD}/"
     )
     out = capsys.readouterr().out
     assert "status=BEHIND" in out
@@ -351,7 +351,7 @@ def test_prepare_behind_without_numeric_ids_uses_none_in_key(
     assert code == cli.EXIT_OK
     assert len(writer.puts) == 1
     assert writer.puts[0].key.startswith(
-        f"{fresh_db.database}/none_to_{_EXPECTED_HEAD}/"
+        f"migration-backups/{fresh_db.database}/none_to_{_EXPECTED_HEAD}/"
     )
 
 
