@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import textwrap
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -2069,6 +2070,39 @@ def test_ended_orphans_do_not_pile_up_while_the_command_runs(tmp_path: Path) -> 
 
 
 @_LINUX_TREES
+def test_scan_finds_a_child_that_starts_after_the_proc_listing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_listdir = os.listdir
+    late: list[subprocess.Popen[bytes]] = []
+
+    def listing_before_the_child(path: str) -> list[str]:
+        entries = real_listdir(path)
+        late.append(subprocess.Popen(["cat"], stdin=subprocess.PIPE))
+        return entries
+
+    monkeypatch.setattr(os, "listdir", listing_before_the_child)
+    try:
+        found = runner._descendant_pids(os.getpid())
+        assert late[0].pid in found
+    finally:
+        for child in late:
+            child.communicate()
+
+
+@_LINUX_TREES
+def test_scan_works_on_a_kernel_without_the_children_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_such_file(path: Path) -> bytes:
+        raise FileNotFoundError(path)
+
+    with subprocess.Popen(["cat"], stdin=subprocess.PIPE) as child:
+        monkeypatch.setattr(Path, "read_bytes", no_such_file)
+        assert child.pid in runner._descendant_pids(os.getpid())
+
+
+@_LINUX_TREES
 def test_cancel_outlasts_a_command_that_keeps_forking(tmp_path: Path) -> None:
     """Each process replaces itself, in a new session, so no list of PIDs stays right."""
     runs_dir = tmp_path / "runs"
@@ -2356,44 +2390,43 @@ def test_a_process_left_behind_gets_the_grace_period(tmp_path: Path) -> None:
     assert cleaned.exists()
 
 
-@_LINUX_TREES
-@pytest.mark.parametrize(
-    ("on_sigterm", "missed_scans", "grace", "ended_by"),
-    [
-        ("lambda *_: (print('SIGTERM', flush=True), sys.exit())", 1, 10.0, "SIGTERM"),
-        # Both scans for SIGTERM, and the first one for SIGKILL.
-        ("signal.SIG_IGN", 3, 0.0, "SIGKILL"),
-    ],
-    ids=["SIGTERM", "SIGKILL"],
-)
-def test_signals_are_repeated_for_a_process_that_a_scan_missed(
-    on_sigterm: str, missed_scans: int, grace: float, ended_by: str
-) -> None:
-    """In a process of its own, because it becomes the reaper of everything below it."""
-    grandchild = (
-        "import signal, sys, time; "
-        f"signal.signal(signal.SIGTERM, {on_sigterm}); "
-        "print('ready', flush=True); time.sleep(60)"
-    )
-    child = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {grandchild!r}])"
+def _terminate_with_scan(child: str, scan: str, grace: float) -> str:
+    """End child with terminate() and return what its tree printed after the first line.
+
+    scan is the body of a function that replaces the scan for PIDs. Lines that it reads
+    from child are not returned. All of this happens in a process of its own, because that
+    becomes the reaper of everything below it.
+    """
     driver = f"""
-import subprocess, sys
+import os, signal, subprocess, sys, time
 sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
 from sandbox_exec import runner
 runner._set_child_subreaper()
-child = subprocess.Popen([sys.executable, "-c", {child!r}], stdout=subprocess.PIPE, text=True)
+pipe = subprocess.PIPE
+child = subprocess.Popen(
+    [sys.executable, "-c", {child!r}], stdin=pipe, stdout=pipe, text=True
+)
 child.stdout.readline()
 real_scan = runner._descendant_pids
 scans = 0
 def scan(pid):
     global scans
     scans += 1
-    return [] if scans <= {missed_scans} else real_scan(pid)
+{textwrap.indent(scan, "    ")}
 runner._descendant_pids = scan
+def wait(seconds):
+    # Called first after both SIGTERM passes. Ends a `read` from stdin in the tree.
+    child.stdin.close()
+    time.sleep(seconds)
 tree = runner._ProcessTree(child.pid)
-tree.terminate({grace})
+try:
+    tree.terminate({grace}, wait)
+finally:
+    # Only after an error is something left, which would keep stderr open.
+    for pid in real_scan(os.getpid()):
+        runner._signal_pid(pid, signal.SIGKILL)
 assert tree.gone
-print(child.stdout.read().strip() or "SIGKILL")
+print(child.stdout.read())
 """
     proc = subprocess.run(
         [sys.executable, "-c", driver],
@@ -2402,7 +2435,81 @@ print(child.stdout.read().strip() or "SIGKILL")
         check=False,
         timeout=30,
     )
-    assert proc.stdout.strip() == ended_by, proc.stderr
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout.strip()
+
+
+@_LINUX_TREES
+def test_a_process_forked_during_the_first_scan_gets_sigterm() -> None:
+    grandchild = (
+        "import os, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, lambda *_: (os.write(1, b'SIGTERM'), sys.exit())); "
+        "os.write(1, b'ready\\n'); time.sleep(60)"
+    )
+    child = (
+        "import subprocess, sys\n"
+        "print('ready', flush=True)\n"
+        "sys.stdin.readline()\n"
+        f"subprocess.run([sys.executable, '-c', {grandchild!r}])\n"
+    )
+    scan = """
+pids = real_scan(pid)
+if scans == 1:
+    child.stdin.write("fork\\n")
+    child.stdin.flush()
+    child.stdout.readline()
+return pids
+"""
+    assert _terminate_with_scan(child, scan, grace=10.0) == "SIGTERM"
+
+
+@_LINUX_TREES
+def test_the_second_sigterm_pass_spares_a_clean_up_command() -> None:
+    child = (
+        "import signal, subprocess, sys, time\n"
+        "def on_term(_s, _f):\n"
+        "    subprocess.run(['sh', '-c', 'echo started; read _; echo cleaned'])\n"
+        "    sys.exit()\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    # Waits for the clean-up command right after the first signals, before anything else
+    # in terminate() can look at /proc.
+    scan = """
+if scans == 1:
+    real_signal = runner._signal_pids
+    def signal_then_wait(pids, sig):
+        runner._signal_pids = real_signal
+        real_signal(pids, sig)
+        child.stdout.readline()
+    runner._signal_pids = signal_then_wait
+return real_scan(pid)
+"""
+    assert _terminate_with_scan(child, scan, grace=10.0) == "cleaned"
+
+
+@_LINUX_TREES
+@pytest.mark.parametrize(
+    ("on_sigterm", "missed_scans", "grace", "ended_by"),
+    [
+        ("lambda *_: (os.write(1, b'SIGTERM\\n'), sys.exit())", 1, 10.0, "SIGTERM"),
+        # Both scans for SIGTERM, and the first one for SIGKILL.
+        ("signal.SIG_IGN", 3, 0.0, "SIGKILL"),
+    ],
+    ids=["SIGTERM", "SIGKILL"],
+)
+def test_signals_are_repeated_for_a_process_that_a_scan_missed(
+    on_sigterm: str, missed_scans: int, grace: float, ended_by: str
+) -> None:
+    grandchild = (
+        "import os, signal, sys, time; "
+        f"signal.signal(signal.SIGTERM, {on_sigterm}); "
+        "os.write(1, b'ready\\n'); time.sleep(60)"
+    )
+    child = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {grandchild!r}])"
+    scan = f"return [] if scans <= {missed_scans} else real_scan(pid)"
+    assert (_terminate_with_scan(child, scan, grace) or "SIGKILL") == ended_by
 
 
 def test_a_dead_run_without_metadata_always_reports_the_same_start(

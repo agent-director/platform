@@ -101,6 +101,11 @@ def _signal_pid(pid: int, sig: int) -> None:
         pass
 
 
+def _signal_pids(pids: set[int], sig: int) -> None:
+    for pid in sorted(pids):
+        _signal_pid(pid, sig)
+
+
 def _set_child_subreaper() -> None:
     """Make orphaned descendants children of this process. Raises OSError."""
     if sys.platform != "linux":
@@ -112,27 +117,37 @@ def _set_child_subreaper() -> None:
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER failed")
 
 
+def _proc_pids() -> set[int]:
+    try:
+        return {int(entry) for entry in os.listdir("/proc") if entry.isdigit()}
+    except OSError:
+        return set()
+
+
 def _descendant_pids(root_pid: int) -> list[int]:
     """Return the PIDs of all descendants of root_pid by walking Linux /proc."""
     if sys.platform != "linux":
         return []
     children_map: dict[int, list[int]] = {}
-    entries: list[str] = []
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        pass
-    for entry in entries:
-        if not entry.isdigit():
-            continue
+    for pid in _proc_pids():
         try:
-            with open(f"/proc/{entry}/stat", "rb") as fh:
+            with open(f"/proc/{pid}/stat", "rb") as fh:
                 raw = fh.read()
             # The command name, in parentheses, may itself hold spaces and parentheses.
             ppid = int(raw[raw.rindex(b")") + 2 :].split()[1])
         except (OSError, ValueError, IndexError):
             continue
-        children_map.setdefault(ppid, []).append(int(entry))
+        children_map.setdefault(ppid, []).append(pid)
+
+    # A command that keeps replacing itself can be missed by every walk, which is slow on
+    # a busy machine. A process whose parent has ended is a child of the supervisor,
+    # unless a process in between is a subreaper too, so those children are read last.
+    # The supervisor has one thread, which makes this file the whole list, and the kernel
+    # skips none unless some are reaped meanwhile. A kernel without CONFIG_PROC_CHILDREN
+    # has no such file; then only the walk counts.
+    with suppress(OSError):
+        children = Path(f"/proc/{root_pid}/task/{root_pid}/children").read_bytes()
+        children_map.setdefault(root_pid, []).extend(map(int, children.split()))
 
     descendants: list[int] = []
     queue: deque[int] = deque(children_map.get(root_pid, ()))
@@ -745,17 +760,16 @@ class _ProcessTree:
             if pid == self._child_pid:
                 self.child_rc = os.waitstatus_to_exitcode(wait_status)
 
-    def _signal_all(
-        self, sig: int, skip: frozenset[int] = frozenset()
-    ) -> frozenset[int]:
-        """Signal every process but those in skip, one PID at a time; return the PIDs."""
-        # Always from a fresh scan: an older list may hold PIDs that are in use again.
-        targets = set(_descendant_pids(os.getpid()))
+    def _scan(self) -> set[int]:
+        """Find the PIDs to signal. Scan again each time: old PIDs may be in use again.
+
+        A child cannot lose its PID before reap(). A deeper descendant can, if its parent
+        reaps it between the scan and the signal, so little may happen in between.
+        """
+        pids = set(_descendant_pids(os.getpid()))
         if self.child_rc is None:
-            targets.add(self._child_pid)
-        for pid in sorted(targets - skip):
-            _signal_pid(pid, sig)
-        return frozenset(targets)
+            pids.add(self._child_pid)
+        return pids
 
     def terminate(
         self, grace_seconds: float, wait: Callable[[float], None] = time.sleep
@@ -767,10 +781,13 @@ class _ProcessTree:
         self.reap()
         if self.gone:
             return
-        # The second pass reaches what was forked during the first. Later processes may
-        # be clean-up commands of a SIGTERM handler, which get the grace period too.
-        first_pass = self._signal_all(signal.SIGTERM)
-        self._signal_all(signal.SIGTERM, skip=first_pass)
+        first_pass = self._scan()
+        # Listed before the first signal, so it holds no clean-up command of a SIGTERM
+        # handler. Those get the grace period, and the second pass must not hit them.
+        before_term = _proc_pids()
+        _signal_pids(first_pass, signal.SIGTERM)
+        # This pass reaches what the first scan missed, or what was forked during it.
+        _signal_pids((self._scan() & before_term) - first_pass, signal.SIGTERM)
         deadline = time.monotonic() + grace_seconds
         while not self.gone and time.monotonic() < deadline:
             wait(_POLL_SECONDS)
@@ -778,7 +795,7 @@ class _ProcessTree:
         next_pass = 0.0
         while not self.gone:
             if time.monotonic() >= next_pass:
-                self._signal_all(signal.SIGKILL)
+                _signal_pids(self._scan(), signal.SIGKILL)
                 next_pass = time.monotonic() + _SCAN_INTERVAL_SECONDS
             wait(_POLL_SECONDS)
             self.reap()
