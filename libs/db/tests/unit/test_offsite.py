@@ -10,6 +10,7 @@ import logging
 import os
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _fake_s3 import (
@@ -789,6 +790,24 @@ def test_an_upload_without_proof_is_not_sent_again(tmp_path: Path) -> None:
         ]
 
 
+def test_an_upload_tolerates_a_stall_up_to_the_connect_timeout_of_the_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """urllib3 applies the connect timeout to every write of the body."""
+    sealed, _ = _make_sealed_folder(tmp_path)
+    limits: set[float] = set()
+    original = backup.S3ObjectWriter._put_handle
+
+    def put(self: backup.S3ObjectWriter, client: Any, *args: Any) -> None:
+        limits.add(client._client_config.connect_timeout)
+        original(self, client, *args)
+
+    monkeypatch.setattr(backup.S3ObjectWriter, "_put_handle", put)
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        _run_upload(sealed, _config(server))
+    assert limits == {60.0}
+
+
 def _record_connections(
     monkeypatch: pytest.MonkeyPatch,
 ) -> list[backup.S3Target]:
@@ -930,6 +949,8 @@ def test_probe_target_b2_like_server_with_read_key_passes_and_recommends_etag_md
     assert report.read_key_get_v1 is not None
     assert report.read_key_get_v1.status == "ok"
     assert report.bad_md5_put.status == "refused"
+    assert report.checksum_sha256_put.status == "refused"
+    assert report.if_none_match.status == "overwrote"
     assert report.write_key_list.status == "denied"
     assert report.write_key_get.status == "denied"
     assert report.write_key_delete_version.status == "denied"
@@ -1352,6 +1373,7 @@ def test_probe_target_unversioned_and_content_md5_only_and_list_scoping(
     assert report.read_key_list_versions is not None
     assert report.read_key_list_versions.status == "missing_version"
     assert report.object_lock == "not_measured"
+    assert report.checksum_sha256_put.status == "ignored"
     assert report.recommended_proof == "content-md5-only"
     assert report.if_none_match.status == "refused"
     assert list_reqs

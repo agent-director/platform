@@ -264,9 +264,12 @@ def build_s3_client(
     """A path-style S3 client with explicit credentials and verified TLS.
 
     Without ``timeout_s`` the client retries up to three times with generous
-    timeouts. With it the client makes exactly one attempt and both its connect
-    and read timeouts (each one socket operation) stay within ``timeout_s``, so
-    the caller owns the retries and the deadline. Without ``ca_bundle`` botocore
+    timeouts. With it the client makes one attempt and both its connect and read
+    timeouts (each one socket operation) stay within ``timeout_s``, so the caller
+    owns the retries and the deadline. Only after a wrong-region reply does
+    botocore itself send the request once more, and it may ask for the region with
+    ``HeadBucket`` first. The connect timeout also limits each write of a request
+    body, the read timeout only the wait for the answer. Without ``ca_bundle`` botocore
     trusts the public authorities it ships with (certifi), not the operating
     system's store.
     """
@@ -421,7 +424,8 @@ class S3ObjectWriter:
       MD5 digest (multipart ETags with ``-`` are refused).
     - ``CONTENT_MD5_ONLY``: sends ``Content-MD5`` only and accepts any 2xx response.
 
-    The writer never lists, heads or reads.
+    The writer itself never lists, heads or reads (see ``build_s3_client`` for
+    what botocore does after a wrong-region reply).
     """
 
     def __init__(
@@ -486,8 +490,9 @@ class S3ObjectWriter:
     ) -> None:
         """One attempt that the caller stops waiting for after ``timeout_s`` seconds.
 
-        ``stall_s`` bounds each socket operation, so an attempt that makes no
-        progress fails after ``stall_s`` and leaves time for another one. The
+        An attempt that makes no progress fails early and leaves time for another
+        one: after the connect timeout when the server takes no more of the body,
+        and after ``stall_s`` when its answer does not come. The
         local file is opened and validated synchronously before starting the
         worker thread so ``dir_fd`` is never accessed after the caller unwinds.
         The S3 upload itself (including client construction when no client was
@@ -618,10 +623,11 @@ def upload_with_retries(
 
     A writer that offers ``put_within`` gets, for each attempt, what is left
     of the budget as a hard limit and an equal share of it (``left`` over the
-    attempts still to make) as the limit on a stall. An attempt that stalls
-    therefore fails with time left for the next one, and an attempt that is
-    still sending when the budget ends is abandoned. An attempt that has
-    sent its whole body by then can still be stored (see ``put_within``).
+    attempts still to make) as the limit on the wait for an answer; while it
+    sends, the shorter connect timeout applies. An attempt that stalls therefore
+    fails with time left for the next one, and an attempt that is still sending
+    when the budget ends is abandoned. An attempt that has sent its whole body by
+    then can still be stored (see ``put_within``).
 
     Without ``retry_unconfirmed`` an upload that the server took but did not
     prove ends the run at once. In a bucket with Object Lock each further try

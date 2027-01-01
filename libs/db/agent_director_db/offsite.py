@@ -59,8 +59,9 @@ class OffsiteProfile:
     max_single_put_bytes: int = backup.MAX_SINGLE_PUT_BYTES
     # not measured yet: overall deadline shared by all uploads in a run
     timeout_s: float = DEFAULT_UPLOAD_TIMEOUT_S
-    # not measured yet: per-socket connect timeout
-    connect_timeout_s: float = backup.DEFAULT_CONNECT_TIMEOUT_S
+    # not measured yet: limits the connect and each write of the body, so it must
+    # outlast a short stall of a slow uplink
+    connect_timeout_s: float = 60.0
     upload_attempts: int = backup.UPLOAD_ATTEMPTS
     upload_backoff_s: float = backup.UPLOAD_BACKOFF_S
     storage_class: str | None = None
@@ -704,10 +705,10 @@ def probe_target(
     """Measure an S3 target's checksum, conditional-put, and lock behaviour.
 
     Run ONLY against a throwaway bucket (e.g. 1-day Object Lock): the few small
-    objects it writes stay there. All list calls are scoped to
-    ``Prefix=probe-<UTC>-<8 hex>/`` with ``MaxKeys=10``, and the returned report
-    never contains credentials, raw responses, ``str(exc)``, or object payload
-    bytes.
+    objects it writes stay there, except what the write key can delete. All list
+    calls are scoped to ``Prefix=probe-<UTC>-<8 hex>/`` with ``MaxKeys=10``, and
+    the returned report never contains credentials, raw responses, ``str(exc)``,
+    or object payload bytes.
 
     Without ``read_credentials`` the lock cannot be read, so ``object_lock`` is
     ``not_measured`` and ``passed`` is false. ``timeout_s`` is checked before each
