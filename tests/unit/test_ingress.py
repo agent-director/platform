@@ -289,7 +289,6 @@ def test_network_policies(manifests: list[Manifest]) -> None:
     callers = api["spec"]["ingress"][0]["from"]
     assert [caller["podSelector"]["matchLabels"] for caller in callers] == [
         {"app": "caddy-tailscale", "app.kubernetes.io/instance": "test-release"},
-        {"app": "workers", "app.kubernetes.io/instance": "test-release"},
     ]
 
 

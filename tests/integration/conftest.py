@@ -27,6 +27,13 @@ REPO_ROOT = Path(__file__).absolute().parents[2]
 Resource = dict[str, Any]
 
 
+def pod_ready(pod: Resource) -> bool:
+    return any(
+        condition.get("type") == "Ready" and condition.get("status") == "True"
+        for condition in (pod.get("status") or {}).get("conditions") or []
+    )
+
+
 def run_tool(
     *arguments: str,
     check: bool = True,

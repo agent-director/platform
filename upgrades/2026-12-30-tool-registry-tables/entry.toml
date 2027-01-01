@@ -1,0 +1,29 @@
+title = "Adds tool registry tables and four ID prefixes to the baseline schema"
+breaks = "Existing pre-release databases built from an earlier 0001_baseline edit report UP_TO_DATE without creating the four new tables until recreated; records bundles exported from an earlier pre-release 0001_baseline edit cannot be imported into the updated baseline; and any slug, user login, binding or requirement name, workflow node key, or integration/outside-account provider matching integrev-, tool-, toolact-, or toolok- followed by a 24-character id body stops validating."
+steps = [
+  "Rename any slug, user login, binding or requirement name, workflow node key, or integration/outside-account provider matching integrev-<id body>, tool-<id body>, toolact-<id body>, or toolok-<id body> before upgrading.",
+  "Export any definitions you want to keep before dropping the pre-release database (use pg_dump if you need a raw backup of records; pre-release records bundles from an earlier 0001_baseline edit are not carried).",
+  "Recreate the platform database so db-migrate applies the updated 0001_baseline revision.",
+  "Deploy the new version and re-import definitions if needed.",
+]
+data = "not-carried"
+
+[[expected_changes]]
+kind = "table"
+name = "integration_revisions"
+reason = "Stores staged integration releases with provenance, image digest, and scan timestamps."
+
+[[expected_changes]]
+kind = "table"
+name = "integration_tools"
+reason = "Stores tools discovered in each staged integration revision with their fingerprints."
+
+[[expected_changes]]
+kind = "table"
+name = "integration_tool_approvals"
+reason = "Append-only approval, rejection, and revocation history bound to each tool fingerprint."
+
+[[expected_changes]]
+kind = "table"
+name = "integration_activations"
+reason = "Append-only sequence of active revision selections per integration."

@@ -1,0 +1,8 @@
+title = "director-db backup seal needs space for two sets when it replaces one"
+breaks = "backup seal over a finished set exits 1 when the output volume or DB_BACKUP_SCRATCH_LIMIT_BYTES has room for only one encrypted set; the earlier set and the plain dumps stay."
+steps = [
+  "If you run director-db backup seal into a folder that already holds a set, give that volume space for two encrypted sets, plus the plain dumps if the work folder is on the same volume.",
+  "If you set DB_BACKUP_SCRATCH_LIMIT_BYTES for backup seal, raise it to at least the size of two encrypted sets. Otherwise move the earlier set elsewhere before each run.",
+  "Run backup dump and backup seal of one set from the same image: let a run that has begun finish before you deploy the new version.",
+]
+data = "kept"
