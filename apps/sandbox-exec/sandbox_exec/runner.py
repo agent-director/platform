@@ -763,7 +763,7 @@ class _ProcessTree:
         """Find the PIDs to signal. Scan again each time: old PIDs may be in use again.
 
         A child cannot lose its PID before reap(). A deeper descendant can, if its parent
-        reaps it between the scan and the signal, so signal at once.
+        reaps it between the scan and the signal, so little may happen in between.
         """
         pids = set(_descendant_pids(os.getpid()))
         if self.child_rc is None:
