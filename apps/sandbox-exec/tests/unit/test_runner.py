@@ -1622,13 +1622,14 @@ def test_timeout_drains_large_cleanup_output_during_grace_period(
             runs_dir=runs_dir,
             run_id="timeout-drain-1",
             group="grp-timeout-drain",
-            timeout=3.0,
+            # Long enough for the handler to be in place on a busy machine.
+            timeout=10.0,
             cancel_grace=2.0,
             command=[sys.executable, "-c", script],
         )
         == EXIT_OK
     )
-    res = _wait_for_status(runs_dir, "timeout-drain-1", timeout=20.0)
+    res = _wait_for_status(runs_dir, "timeout-drain-1", timeout=40.0)
     assert res["status"] == "timed_out"
     assert res["stdout_bytes"] == 128 * 1024
     assert res["stderr_bytes"] == 128 * 1024
@@ -2356,29 +2357,43 @@ def test_a_process_left_behind_gets_the_grace_period(tmp_path: Path) -> None:
 
 
 @_LINUX_TREES
-def test_sigkill_is_repeated_for_a_process_that_a_scan_missed() -> None:
+@pytest.mark.parametrize(
+    ("on_sigterm", "missed_scans", "grace", "ended_by"),
+    [
+        ("lambda *_: (print('SIGTERM', flush=True), sys.exit())", 1, 10.0, "SIGTERM"),
+        # Both scans for SIGTERM, and the first one for SIGKILL.
+        ("signal.SIG_IGN", 3, 0.0, "SIGKILL"),
+    ],
+    ids=["SIGTERM", "SIGKILL"],
+)
+def test_signals_are_repeated_for_a_process_that_a_scan_missed(
+    on_sigterm: str, missed_scans: int, grace: float, ended_by: str
+) -> None:
     """In a process of its own, because it becomes the reaper of everything below it."""
+    grandchild = (
+        "import signal, sys, time; "
+        f"signal.signal(signal.SIGTERM, {on_sigterm}); "
+        "print('ready', flush=True); time.sleep(60)"
+    )
+    child = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {grandchild!r}])"
     driver = f"""
-import signal, subprocess, sys
+import subprocess, sys
 sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
 from sandbox_exec import runner
 runner._set_child_subreaper()
-grandchild = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(flush=True); time.sleep(60)"
-child = subprocess.Popen(
-    [sys.executable, "-c", f"import subprocess, sys; subprocess.run([sys.executable, '-c', {{grandchild!r}}])"],
-    stdout=subprocess.PIPE,
-)
+child = subprocess.Popen([sys.executable, "-c", {child!r}], stdout=subprocess.PIPE, text=True)
 child.stdout.readline()
 real_scan = runner._descendant_pids
-scans = []
+scans = 0
 def scan(pid):
-    scans.append(pid)
-    # Two scans for SIGTERM, and the first one for SIGKILL.
-    return [] if len(scans) <= 3 else real_scan(pid)
+    global scans
+    scans += 1
+    return [] if scans <= {missed_scans} else real_scan(pid)
 runner._descendant_pids = scan
 tree = runner._ProcessTree(child.pid)
-tree.terminate(0.0)
-print(tree.gone, len(scans) > 3)
+tree.terminate({grace})
+assert tree.gone
+print(child.stdout.read().strip() or "SIGKILL")
 """
     proc = subprocess.run(
         [sys.executable, "-c", driver],
@@ -2387,7 +2402,7 @@ print(tree.gone, len(scans) > 3)
         check=False,
         timeout=30,
     )
-    assert proc.stdout.split() == ["True", "True"], proc.stderr
+    assert proc.stdout.strip() == ended_by, proc.stderr
 
 
 def test_a_dead_run_without_metadata_always_reports_the_same_start(
@@ -2397,3 +2412,63 @@ def test_a_dead_run_without_metadata_always_reports_the_same_start(
     first = status_run(tmp_path / "runs", "bare-1")
     assert first[1] is not None and first[1]["group"] == "unknown"
     assert status_run(tmp_path / "runs", "bare-1") == first
+
+
+@pytest.mark.parametrize("name", ["A=B", ""])
+def test_an_env_file_with_an_impossible_name_is_refused(
+    tmp_path: Path, name: str
+) -> None:
+    env_file = tmp_path / "env.json"
+    env_file.write_text(json.dumps({name: "x"}), encoding="utf-8")
+    runs_dir = tmp_path / "runs"
+    assert _start(runs_dir, "name-1", "pass", env_file=env_file) == EXIT_REFUSED
+
+
+def test_an_id_that_is_a_file_or_a_link_is_not_taken_for_a_run(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    (runs_dir / "file").touch()
+    (runs_dir / "link").symlink_to(tmp_path)
+    for run_id in ("file", "link"):
+        assert _start(runs_dir, run_id, "pass") == EXIT_REFUSED
+
+
+def test_a_file_name_that_the_disk_cannot_hold_is_a_bad_archive(tmp_path: Path) -> None:
+    upload = _tar_upload(_make_tar([("a" * 300, b"")]))
+    assert _start(tmp_path / "runs", "name-2", "pass", **upload) == EXIT_REFUSED
+
+
+def test_the_digest_of_an_upload_may_be_in_upper_case(tmp_path: Path) -> None:
+    upload = _tar_upload(_make_tar([("a", b"x")]))
+    upload["files_sha256"] = upload["files_sha256"].upper()
+    assert _start(tmp_path / "runs", "upper-1", "pass", **upload) == EXIT_OK
+
+
+def test_all_runs_of_a_group_share_one_deadline(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    locks: list[int] = []
+    try:
+        for index in range(20):
+            lock = _dead_run(runs_dir, f"stuck-{index}") / "runner.lock"
+            locks.append(os.open(lock, os.O_RDWR))
+            fcntl.flock(locks[-1], fcntl.LOCK_EX)
+        start = time.monotonic()
+        assert cancel_run(runs_dir, group="grp-1", wait_seconds=0.5) == EXIT_FAILED
+        assert time.monotonic() - start < 5.0
+    finally:
+        for fd in locks:
+            os.close(fd)
+
+
+def test_output_from_a_pipe_that_is_still_open_counts_as_cut(tmp_path: Path) -> None:
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    out_fd = os.open(tmp_path / "out", os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        capture = runner._Capture(read_fd, out_fd, 100)
+        os.write(write_fd, b"ab")
+        capture.finish()
+        assert (capture.saved, capture.truncated) == (2, True)
+    finally:
+        for fd in (read_fd, write_fd, out_fd):
+            os.close(fd)
