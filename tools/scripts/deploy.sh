@@ -47,7 +47,6 @@ IMAGE_POLICY_VALUES=${IMAGE_POLICY_VALUES:-}
 IMAGE_POLICY_ALLOW_TAGS=${IMAGE_POLICY_ALLOW_TAGS:-}
 MOCK_NAMESPACE=mock-tailnet
 
-PRIVATE_VALUES_FILE=
 SUBSTRATE_VALUES_FILE=
 KIND_VERIFY_CONFIG=
 IMAGE_POLICY_DIRECTORY=
@@ -64,7 +63,6 @@ IMAGE_POLICY_NOTE=
 TOKEN_RULE_BROKEN_BEFORE=false
 TOKEN_RULE_ERR_FILE=
 remove_private_files() {
-    if [[ -n "$PRIVATE_VALUES_FILE" ]]; then rm -f "$PRIVATE_VALUES_FILE"; fi
     if [[ -n "$SUBSTRATE_VALUES_FILE" ]]; then rm -f "$SUBSTRATE_VALUES_FILE"; fi
     if [[ -n "$KIND_VERIFY_CONFIG" ]]; then rm -f "$KIND_VERIFY_CONFIG"; fi
     if [[ -n "$IMAGE_POLICY_DIRECTORY" ]]; then rm -rf "$IMAGE_POLICY_DIRECTORY"; fi
@@ -114,7 +112,7 @@ load_application_settings() {
     # and cannot replace the caller's already-established lifecycle destination.
     APPLICATION_SETTINGS=$(run uv run --no-project python -c '
 import json, os, pathlib, shlex, sys
-allowed = ("GH_USER", "GH_PAT", "TAILSCALE_AUTH_KEY", "TAILSCALE_DOMAIN", "LANGFUSE_NEXTAUTH_SECRET", "LANGFUSE_SALT")
+allowed = ("GH_USER", "GH_PAT", "TAILSCALE_AUTH_KEY", "TAILSCALE_DOMAIN")
 protected = {"CLUSTER_NAME", "KUBE_CONTEXT", "KUBECONFIG", "NAMESPACE", "RELEASE_NAME", "SUBSTRATE_NAMESPACE", "SUBSTRATE_RELEASE_NAME", "PROVIDER_NAMESPACE", "PROVIDER_RELEASE_NAME", "PROFILE", "KUBE_API_URL", "MOCK_TAILNET", "IMAGE_POLICY_VALUES", "IMAGE_POLICY_ALLOW_TAGS"}
 values = {}
 path = pathlib.Path(sys.argv[1])
@@ -717,11 +715,6 @@ build_platform_options() {
         fi
     fi
     if [[ -n "${DEPLOY_VALUES:-}" ]]; then platform_args+=(-f "$DEPLOY_VALUES"); fi
-    mkdir -p "$ROOT/.cache/deploy"
-    PRIVATE_VALUES_FILE=$(umask 077; mktemp "$ROOT/.cache/deploy/private-values.XXXXXXXX")
-    run jq '{secrets:({langfuseNextauthSecret:.LANGFUSE_NEXTAUTH_SECRET,langfuseSalt:.LANGFUSE_SALT}|with_entries(select(.value|length>0)))}' \
-        <<< "$APPLICATION_SETTINGS" > "$PRIVATE_VALUES_FILE"
-    platform_args+=(-f "$PRIVATE_VALUES_FILE")
     local tailnet
     tailnet=$(run jq -r '.TAILSCALE_DOMAIN' <<< "$APPLICATION_SETTINGS")
     if [[ -n "$tailnet" ]]; then platform_args+=(--set-string "caddyTailscale.tailnet=$tailnet"); fi

@@ -49,11 +49,11 @@ REQUIRED_VALUES: dict[str, dict[str, Setting]] = {
     },
 }
 # Values files that deploy.sh generates in this directory and deletes again. The renders that are
-# compared here do without the ones listed. The first two hold only generated names and secrets.
-# The third holds the list and the namespaces of the image policy, which have tests of their own
+# compared here do without the ones listed. The first holds only generated names and secrets.
+# The second holds the list and the namespaces of the image policy, which have tests of their own
 # below.
 GENERATED_DIRECTORY = ".cache/deploy/"
-GENERATED_VALUES = ("private-values.", "substrate-values.", "image-policy.")
+GENERATED_VALUES = ("substrate-values.", "image-policy.")
 # The charts whose required values the deploy generates. Their integration render gets them too.
 GENERATED_REQUIREMENTS = ("image-policy",)
 VALUE_OPTIONS = {
@@ -786,10 +786,10 @@ BINDING = f"{ADMISSION_BINDING}/image-policy-approved-images"
         ),
         # A changed tag of a third-party image, and another repository of our own.
         (
-            "Deployment/platform-langfuse",
+            "Deployment/platform-rustfs",
             f"{CONTAINER}.image",
-            "docker.io/langfuse/langfuse:other",
-            "container langfuse image",
+            "docker.io/rustfs/rustfs:other",
+            "container rustfs image",
         ),
         (
             CADDY,

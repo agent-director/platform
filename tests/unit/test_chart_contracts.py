@@ -159,7 +159,6 @@ def test_default_profile_renders_backing_and_full_temporal(chart_dir: str) -> No
     assert set(trust["data"]) == {"ca.crt"}
     assert "PRIVATE KEY" not in trust["data"]["ca.crt"]
     resource(documents, "Deployment", "raven-platform-workers")
-    resource(documents, "Deployment", "raven-platform-langfuse")
     resource(documents, "Deployment", TEMPORAL_FRONTEND)
 
 
@@ -176,7 +175,6 @@ def test_nondefault_names_ports_and_consumers(chart_dir: str) -> None:
             "litellm.enabled": True,
             "litellm.service.port": 4149,
             "rustfs.service.port": 9199,
-            "langfuse.service.port": 3439,
             "temporalDev.service.port": 7339,
             "workers.health.port": 8099,
             "workers.temporalNamespace": "tenant-one",
@@ -188,7 +186,6 @@ def test_nondefault_names_ports_and_consumers(chart_dir: str) -> None:
         ("frontend", 3339),
         ("litellm", 4149),
         ("rustfs", 9199),
-        ("langfuse", 3439),
         ("temporal-dev", 7339),
     ):
         service = resource(documents, "Service", f"control-plane-{component}")
@@ -204,14 +201,6 @@ def test_nondefault_names_ports_and_consumers(chart_dir: str) -> None:
         "template"
     ]["spec"]["containers"][0]
     assert environment(rustfs)["RUSTFS_ADDRESS"] == ":9199"
-    langfuse = resource(documents, "Deployment", "control-plane-langfuse")["spec"][
-        "template"
-    ]["spec"]["containers"][0]
-    assert environment(langfuse)["PORT"] == "3439"
-    assert (
-        environment(langfuse)["NEXTAUTH_URL"]
-        == "http://control-plane-langfuse.lab-two.svc.cluster.local:3439"
-    )
     api = resource(documents, "Deployment", "control-plane-unified-api")["spec"][
         "template"
     ]["spec"]["containers"][0]
@@ -1373,7 +1362,7 @@ def test_network_policies_are_scoped_to_real_pods(chart_dir: str, profile: str) 
 def test_service_network_policy_contracts(chart_dir: str) -> None:
     documents = render(Path(chart_dir), {"litellm.enabled": True})
     api, workers = workload("unified-api"), workload("workers")
-    litellm, langfuse = workload("litellm"), workload("langfuse")
+    litellm = workload("litellm")
 
     def policy(component: str) -> Manifest:
         return resource(documents, "NetworkPolicy", workload(component))
@@ -1385,30 +1374,13 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
         api,
         workers,
     }
-    assert allowed_workloads(documents, litellm_policy, "egress", 3000) == {langfuse}
     assert allowed_namespaces(litellm_policy, "egress", 53) == {"kube-system"}
     assert allowed_namespaces(litellm_policy, "egress", 5353) == {"openshift-dns"}
     assert public_egress_ports(litellm_policy) == {443}
     assert egress_ports_to(litellm_policy, DATABASE_SELECTOR) == set()
     assert policy_ports(litellm_policy, "ingress") == {("TCP", 4000)}
     assert policy_ports(litellm_policy, "egress") == default_dns_ports | {
-        ("TCP", 3000),
         ("TCP", 443),
-    }
-
-    langfuse_policy = policy("langfuse-netpol")
-    assert allowed_workloads(documents, langfuse_policy, "ingress", 3000) == {
-        litellm,
-        workers,
-        api,
-    }
-    assert egress_ports_to(langfuse_policy, DATABASE_SELECTOR) == {5432}
-    assert allowed_namespaces(langfuse_policy, "egress", 53) == {"kube-system"}
-    assert allowed_namespaces(langfuse_policy, "egress", 5353) == {"openshift-dns"}
-    assert public_egress_ports(langfuse_policy) == set()
-    assert policy_ports(langfuse_policy, "ingress") == {("TCP", 3000)}
-    assert policy_ports(langfuse_policy, "egress") == default_dns_ports | {
-        ("TCP", 5432),
     }
 
     api_policy = policy("unified-api-ingress")
@@ -1416,7 +1388,6 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
         workload("caddy-tailscale"),
     }
     assert allowed_workloads(documents, api_policy, "egress", 4000) == {litellm}
-    assert allowed_workloads(documents, api_policy, "egress", 3000) == {langfuse}
     assert not rules_for_port(api_policy, "egress", 7233)
     assert egress_ports_to(api_policy, DATABASE_SELECTOR) == {5432}
     assert allowed_namespaces(api_policy, "egress", 53) == {"kube-system"}
@@ -1426,7 +1397,6 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
 
     workers_policy = policy("workers-netpol")
     assert workers_policy["spec"]["ingress"] == []
-    assert allowed_workloads(documents, workers_policy, "egress", 3000) == {langfuse}
     assert allowed_workloads(documents, workers_policy, "egress", 4000) == {litellm}
     assert not rules_for_port(workers_policy, "egress", 8000)
     assert allowed_workloads(documents, workers_policy, "egress", 7233) == {
@@ -1506,7 +1476,6 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
         "tailscale-egress",
         "unified-api-ingress",
         "litellm-netpol",
-        "langfuse-netpol",
         "workers-netpol",
         "temporal-netpol",
         "temporal-schema-netpol",
@@ -1869,36 +1838,26 @@ def test_temporal_frontend_port_is_refused_only_when_the_frontend_already_uses_i
 
 
 def test_network_policies_omit_disabled_components(chart_dir: str) -> None:
-    documents = render(
-        Path(chart_dir), {"litellm.enabled": False, "langfuse.enabled": False}
-    )
+    documents = render(Path(chart_dir), {"litellm.enabled": False})
     names = names_of(documents, "NetworkPolicy")
-    assert not {workload("litellm-netpol"), workload("langfuse-netpol")} & names
+    assert workload("litellm-netpol") not in names
     for component in ("unified-api-ingress", "workers-netpol"):
         policy = resource(documents, "NetworkPolicy", workload(component))
-        for port in (4000, 3000):
-            assert not rules_for_port(policy, "egress", port), component
+        assert not rules_for_port(policy, "egress", 4000), component
 
 
 @pytest.mark.parametrize("litellm", [False, True])
-@pytest.mark.parametrize("langfuse", [False, True])
 def test_egress_names_exactly_the_enabled_components(
-    chart_dir: str, litellm: bool, langfuse: bool
+    chart_dir: str, litellm: bool
 ) -> None:
-    documents = render(
-        Path(chart_dir), {"litellm.enabled": litellm, "langfuse.enabled": langfuse}
-    )
+    documents = render(Path(chart_dir), {"litellm.enabled": litellm})
     api, workers = (
         resource(documents, "NetworkPolicy", workload(name))
         for name in ("unified-api-ingress", "workers-netpol")
     )
     for policy in (api, workers):
-        for component, port, enabled in (
-            ("litellm", 4000, litellm),
-            ("langfuse", 3000, langfuse),
-        ):
-            expected = {workload(component)} if enabled else set()
-            assert allowed_workloads(documents, policy, "egress", port) == expected
+        expected = {workload("litellm")} if litellm else set()
+        assert allowed_workloads(documents, policy, "egress", 4000) == expected
 
 
 def test_workers_cannot_reach_unified_api(chart_dir: str) -> None:
@@ -1948,9 +1907,6 @@ def test_runtime_environment_and_pull_policy_are_rendered(chart_dir: str) -> Non
 
     rustfs = container(default, "rustfs")
     assert environment(rustfs)["RUSTFS_OBS_LOG_DIRECTORY"] == ""
-    langfuse = container(default, "langfuse")
-    assert environment(langfuse)["HOME"] == "/tmp"
-    assert "/tmp" in {mount["mountPath"] for mount in langfuse["volumeMounts"]}
     temporal_dev = container(kind, "temporal-dev")
     assert environment(temporal_dev)["USER"] == "temporal"
     assert environment(temporal_dev)["HOME"] in {
@@ -1979,7 +1935,6 @@ PLATFORM_PORTS = (
     "workers.health.port",
     "workers.substratePort",
     "litellm.service.port",
-    "langfuse.service.port",
     "temporalDev.service.port",
     "temporal.server.frontend.service.port",
 )
@@ -2033,7 +1988,6 @@ INVALID_VALUE_CASES: list[tuple[str, str, Setting]] = [
         "database.substrateUser",
         "postgres",
         "platform",
-        "langfuse",
         "temporal",
         "vikunja",
         "admin",
@@ -2050,7 +2004,6 @@ INVALID_VALUE_CASES: list[tuple[str, str, Setting]] = [
         "template0",
         "template1",
         "platform",
-        "langfuse",
         "temporal",
         "temporal_visibility",
         "vikunja",
@@ -2289,6 +2242,33 @@ def test_values_schema_rejects_unknown_properties(
     stderr = render_error(chart_path(chart_dir, chart), {key: True})
     assert SCHEMA_ERROR in stderr
     assert "additional properties 'unknownKey' not allowed" in stderr
+
+
+@pytest.mark.parametrize("profile", ["default", "kind", "temporal-dev", "litellm"])
+def test_langfuse_is_not_rendered(chart_dir: str, profile: str) -> None:
+    documents = render_profile(chart_dir, profile)
+    mentioning = [
+        f"{document['kind']} {document['metadata']['name']}"
+        for document in documents
+        if "langfuse" in json.dumps(document).lower()
+    ]
+    assert mentioning == []
+
+
+@pytest.mark.parametrize(
+    "key,refused",
+    [
+        ("langfuse.enabled", "langfuse"),
+        ("secrets.langfuseNextauthSecret", "langfuseNextauthSecret"),
+        ("secrets.langfuseSalt", "langfuseSalt"),
+    ],
+)
+def test_values_schema_rejects_langfuse(chart_dir: str, key: str, refused: str) -> None:
+    # A valid value of the removed settings, so that only their names can be refused.
+    value = False if key == "langfuse.enabled" else "text"
+    stderr = render_error(Path(chart_dir), {key: value})
+    assert SCHEMA_ERROR in stderr
+    assert f"additional properties '{refused}' not allowed" in stderr
 
 
 @pytest.mark.parametrize(
@@ -3773,7 +3753,6 @@ def test_database_runtime_and_probe_roles_are_flagless_and_never_the_substrate_u
     assert users["platform_worker"] == []
     known = {
         "platform",
-        "langfuse",
         "temporal",
         "vikunja",
         "platform_app",
@@ -6683,7 +6662,7 @@ def test_only_the_callers_policies_open_the_vikunja_port(chart_dir: str) -> None
             VIKUNJA
         }, name
         assert policy_ports(policy, "egress") >= {("TCP", VIKUNJA_PORT)}
-    # Every other policy, among them Caddy, the frontend, LiteLLM, Langfuse and Temporal, never mentions it.
+    # Every other policy, among them Caddy, the frontend, LiteLLM and Temporal, never mentions it.
     opening = {
         policy["metadata"]["name"]
         for policy in documents

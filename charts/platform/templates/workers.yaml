@@ -154,16 +154,14 @@ spec:
       ports:
         - protocol: TCP
           port: {{ include "platform.temporalPort" . }}
-    {{- range $component := list "litellm" "langfuse" }}
-    {{- if (index $.Values $component).enabled }}
+    {{- if .Values.litellm.enabled }}
     - to:
         - podSelector:
             matchLabels:
-              {{- include "platform.selectorLabels" (dict "root" $ "component" $component) | nindent 14 }}
+              {{- include "platform.selectorLabels" (dict "root" . "component" "litellm") | nindent 14 }}
       ports:
         - protocol: TCP
-          port: {{ include "platform.port" (dict "root" $ "component" $component) }}
-    {{- end }}
+          port: {{ include "platform.port" (dict "root" . "component" "litellm") }}
     {{- end }}
     {{- if .Values.vikunja.enabled }}
     - to:

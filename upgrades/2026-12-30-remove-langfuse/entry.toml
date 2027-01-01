@@ -1,0 +1,15 @@
+title = "Removes Langfuse from the platform chart and its values"
+breaks = "Helm refuses values that still set langfuse, secrets.langfuseNextauthSecret or secrets.langfuseSalt. The upgrade removes the Langfuse Deployment, Service, NetworkPolicy and Secret, so its web interface and API stop."
+steps = [
+  "Export any Langfuse traces you want to keep while Langfuse still runs.",
+  "Remove the langfuse section, secrets.langfuseNextauthSecret and secrets.langfuseSalt from your Helm values. Upgrade with --reset-values and your cleaned values file (do not use --reuse-values or --reset-then-reuse-values, which carry forward saved Langfuse keys).",
+  "Remove LANGFUSE_NEXTAUTH_SECRET and LANGFUSE_SALT from .env and the environment of deploy.sh, which now ignores them.",
+  "Deploy the new version.",
+  "The database langfuse and the role langfuse stay in PostgreSQL. When you no longer need the traces, drop the database, then the role, and delete the Secret langfuse.<release>-db.credentials.postgresql.acid.zalan.do if it still exists.",
+]
+data = "kept"
+
+[[expected_changes]]
+kind = "secret"
+name = "platform-langfuse-secret"
+reason = "Held the session secret and the salt of Langfuse, which the chart no longer installs."

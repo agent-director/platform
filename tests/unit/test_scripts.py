@@ -570,8 +570,6 @@ class ScriptHarness:
             "TAILSCALE_AUTH_KEY",
             "TAILSCALE_DOMAIN",
             "MOCK_TAILNET",
-            "LANGFUSE_SALT",
-            "LANGFUSE_NEXTAUTH_SECRET",
             "KUBE_API_URL",
             "DEPLOY_VALUES",
             "SUBSTRATE_VALUES",
@@ -618,7 +616,6 @@ class ScriptHarness:
                 "spec": {
                     "users": {
                         "platform": (),
-                        "langfuse": (),
                         "temporal": (),
                         # Listed before the substrate user, so that picking a user by position gives a wrong one.
                         "platform_app": (),
@@ -629,7 +626,6 @@ class ScriptHarness:
                     },
                     "databases": {
                         "platform": "platform",
-                        "langfuse": "langfuse",
                         "temporal": "temporal",
                         "temporal_visibility": "temporal",
                         "vikunja": "vikunja",
@@ -2215,7 +2211,7 @@ def tool_commands(harness: ScriptHarness) -> list[str]:
     """The commands that reach a cluster or read a chart, without what differs between runs."""
     text = "\n".join(harness.commands).replace(str(harness.root), "ROOT")
     text = re.sub(
-        r"(verify|private-values|substrate-values|image-policy)\.\w{8}",
+        r"(verify|substrate-values|image-policy)\.\w{8}",
         r"\1.TEMP",
         text,
     )
@@ -2269,7 +2265,6 @@ def normal_deploy_commands() -> list[str]:
             ),
             '--set-json dbMigrator.backupEncryption.recipients=["RECIPIENT"]',
             '--set-json networkPolicy.kubeApiServer.cidrs=["172.18.0.2/32"]',
-            "-f ROOT/.cache/deploy/private-values.TEMP",
             "--set-string caddyTailscale.tailnet=real.example.ts.net",
             "--set workers.substratePort=50051 --set temporal.enabled=true",
             "--set temporalDev.enabled=false --set workers.enabled=true",

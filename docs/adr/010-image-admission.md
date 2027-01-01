@@ -4,7 +4,7 @@
 Accepted. Implemented and unit-tested across the build pipeline, release verification, third-party inventory, `charts/image-policy`, `charts/postgres-operator-rbac`, kind integration enforcement tests, and `tools/scripts/image_policy.py approve`. Behaviour on the production single-node OpenShift cluster has not been run yet and will be confirmed at first install time.
 
 ## Context
-The platform builds and signs its own images on `main` (ADR 009) and deploys third-party infrastructure images (PostgreSQL/Spilo, Temporal, RustFS, Langfuse, aws-cli, minio-client). Without cluster-side admission enforcement, any pod spec or controller in a covered namespace can start an unsigned, unverified, or mutated image.
+The platform builds and signs its own images on `main` (ADR 009) and deploys third-party infrastructure images (PostgreSQL/Spilo, Temporal, RustFS, aws-cli, minio-client). Without cluster-side admission enforcement, any pod spec or controller in a covered namespace can start an unsigned, unverified, or mutated image.
 
 Constraints that shape the design:
 - Production runs on a single-node OpenShift cluster (Kubernetes 1.35) and CI runs on kind (Kubernetes 1.37). An admission webhook that runs as a pod introduces a single-node outage mode and extra CVE surface.

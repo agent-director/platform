@@ -21,7 +21,6 @@ spec:
   # Separate database owners; no application receives superuser/createdb.
   users:
     platform: []
-    langfuse: []
     temporal: []
     vikunja: []
     # No flags: LOGIN only, no superuser/createdb/memberships. Privileges come from the migrator's role baseline.
@@ -31,7 +30,6 @@ spec:
     {{ .Values.database.substrateUser | quote }}: []
   databases:
     platform: platform
-    langfuse: langfuse
     temporal: temporal
     temporal_visibility: temporal
     vikunja: vikunja

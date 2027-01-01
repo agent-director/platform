@@ -560,12 +560,6 @@ def test_renovate_reads_the_postgresql_test_image() -> None:
     assert settings["groupName"] == binaries["groupName"]
 
 
-def test_renovate_offers_langfuse_updates_within_the_pinned_major() -> None:
-    values = yaml.safe_load((ROOT / "charts/platform/values.yaml").read_text())
-    settings = _renovate_settings(values["langfuse"]["image"]["repository"])
-    assert settings["separateMajorMinor"] is True
-
-
 def test_update_crds_pep723_metadata_and_lockfile_stay_in_sync() -> None:
     script_path = ROOT / "tools/scripts/update-crds.py"
     script = script_path.read_text()

@@ -19,7 +19,6 @@
             "enum": [
               "postgres",
               "platform",
-              "langfuse",
               "temporal",
               "vikunja",
               "admin"
@@ -104,7 +103,6 @@
     "frontend",
     "workers",
     "litellm",
-    "langfuse",
     "temporalDev",
     "temporal",
     "sandboxedContainers",
@@ -202,7 +200,6 @@
                 "enum": [
                   "postgres",
                   "platform",
-                  "langfuse",
                   "temporal",
                   "vikunja",
                   "admin"
@@ -223,7 +220,6 @@
               "template0",
               "template1",
               "platform",
-              "langfuse",
               "temporal",
               "temporal_visibility",
               "vikunja"
@@ -329,13 +325,9 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "langfuseNextauthSecret",
-        "langfuseSalt",
         "litellmMasterKey"
       ],
       "properties": {
-        "langfuseNextauthSecret": { "type": "string" },
-        "langfuseSalt": { "type": "string" },
         "litellmMasterKey": { "type": "string" }
       }
     },
@@ -587,23 +579,6 @@
       }
     },
     "litellm": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["enabled", "image", "service"],
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "image": { "$ref": "#/definitions/imageRepoTag" },
-        "service": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["port"],
-          "properties": {
-            "port": { "$ref": "#/definitions/port" }
-          }
-        }
-      }
-    },
-    "langfuse": {
       "type": "object",
       "additionalProperties": false,
       "required": ["enabled", "image", "service"],

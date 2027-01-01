@@ -542,6 +542,19 @@ def test_an_entry_covers_only_the_live_stores_of_its_kind_and_name(
     assert not claim.covers(Store("volume", "data-new", "platform"))
 
 
+def test_the_database_that_an_upgrade_leaves_behind_has_a_decided_fate() -> None:
+    """The chart no longer declares it, but an upgraded cluster keeps it until it is dropped."""
+    left_behind = {
+        Store("database", "langfuse"),
+        Store(
+            "secret",
+            "langfuse.platform-db.credentials.postgresql.acid.zalan.do",
+            "platform",
+        ),
+    }
+    assert runtime_stores_without_entry(left_behind, read_stores()) == set()
+
+
 def test_a_live_store_without_an_entry_is_reported_as_a_runtime_store() -> None:
     listed = Store("secret", "platform-secrets", "platform")
     elsewhere, unknown = replace(listed, namespace="new"), Store("bucket", "unknown")
