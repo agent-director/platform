@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 FROM ghcr.io/astral-sh/uv:0.13.10-trixie-slim@sha256:8b48445a9a356d395bc87d0cc15d6a65e91e67424562f6de9fdcd6205ac3f040 AS builder
 # renovate: datasource=python-version depName=python
-ARG PYTHON_VERSION=3.14.10
+ARG PYTHON_VERSION=3.14.11
 ENV UV_PYTHON_INSTALL_DIR=/opt/python
 COPY apps/sandbox-exec/sandbox_exec /opt/agent-director/lib/sandbox_exec
 COPY apps/sandbox-exec/pyproject.toml /opt/agent-director/lib/pyproject.toml
