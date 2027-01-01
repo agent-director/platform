@@ -22,7 +22,8 @@ import tarfile
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
@@ -30,8 +31,9 @@ DEFAULT_RUNS_DIR = Path("/workspace/.scratch/runs")
 DEFAULT_ENV_FILE = Path("/opt/agent-director/env.json")
 DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_UPLOAD_BYTES = 64 * 1024 * 1024
-DEFAULT_MAX_UPLOAD_FILES = 1000
+MAX_UPLOAD_ENTRIES = 1000
 DEFAULT_CANCEL_GRACE_SECONDS = 10.0
+DEFAULT_CANCEL_WAIT_SECONDS = 30.0
 ABANDONED_STAGING_MAX_AGE_SECONDS = 3600.0
 
 EXIT_OK = 0
@@ -40,14 +42,35 @@ EXIT_REFUSED = 4
 EXIT_UNKNOWN = 5
 EXIT_UPLOAD_INCOMPLETE = 6
 EXIT_STILL_RUNNING = 7
+EXIT_FAILED = 8
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$", re.ASCII)
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$", re.ASCII)
 _PR_SET_CHILD_SUBREAPER = 36
 _COPY_CHUNK_SIZE = 65536
 _MAX_SEEK_OFFSET = (1 << 63) - 1
-_MAX_DRAIN_CHUNKS_PER_TICK = 8
-_PROC_RESCAN_INTERVAL_SECONDS = 0.1
+_MAX_CHUNKS_PER_TURN = 8
+_MAX_FINAL_DRAIN_CHUNKS = 64
+_MAX_JSON_BYTES = 1024 * 1024
+_POLL_SECONDS = 0.02
+_SCAN_INTERVAL_SECONDS = 0.1
+_TAR_BLOCK = 512
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# The entry is gone, or is not the kind of file the helper creates.
+_ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
+# An archive whose own names or types clash fails with one of these.
+_BAD_ARCHIVE_ERRNOS = frozenset(
+    {
+        errno.EEXIST,
+        errno.ENOTDIR,
+        errno.EISDIR,
+        errno.ENAMETOOLONG,
+        errno.EINVAL,
+        errno.EILSEQ,
+        errno.ELOOP,
+    }
+)
 
 
 def is_valid_token(value: str) -> bool:
@@ -63,37 +86,29 @@ def _utc_now_iso() -> str:
     )
 
 
-def _signal_pid(pid: int, sig: int) -> bool:
+def _signal_pid(pid: int, sig: int) -> None:
     """Send a signal to a single positive PID. Never uses killpg or pid <= 0."""
     if pid <= 0:
         raise ValueError(f"Refusing to signal non-positive pid {pid}")
     try:
         os.kill(pid, sig)
-        return True
     except (ProcessLookupError, PermissionError):
-        return False
-
-
-def _set_child_subreaper() -> None:
-    if sys.platform != "linux":
-        return
-    try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        libc.prctl.argtypes = [
-            ctypes.c_int,
-            ctypes.c_ulong,
-            ctypes.c_ulong,
-            ctypes.c_ulong,
-            ctypes.c_ulong,
-        ]
-        libc.prctl.restype = ctypes.c_int
-        libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
-    except OSError:
         pass
 
 
+def _set_child_subreaper() -> None:
+    """Make orphaned descendants children of this process. Raises OSError."""
+    if sys.platform != "linux":
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [ctypes.c_int, *([ctypes.c_ulong] * 4)]
+    libc.prctl.restype = ctypes.c_int
+    if libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER failed")
+
+
 def _descendant_pids(root_pid: int) -> list[int]:
-    """Return all descendant PIDs of root_pid by walking Linux /proc."""
+    """Return the PIDs of all descendants of root_pid by walking Linux /proc."""
     if sys.platform != "linux":
         return []
     children_map: dict[int, list[int]] = {}
@@ -101,27 +116,18 @@ def _descendant_pids(root_pid: int) -> list[int]:
     try:
         entries = os.listdir("/proc")
     except OSError:
-        return []
+        pass
     for entry in entries:
         if not entry.isdigit():
             continue
-        pid = int(entry)
         try:
-            with open(f"/proc/{pid}/stat", "rb") as fh:
+            with open(f"/proc/{entry}/stat", "rb") as fh:
                 raw = fh.read()
-        except OSError:
+            # The command name, in parentheses, may itself hold spaces and parentheses.
+            ppid = int(raw[raw.rindex(b")") + 2 :].split()[1])
+        except (OSError, ValueError, IndexError):
             continue
-        rparen = raw.rfind(b")")
-        if rparen < 0:
-            continue
-        rest = raw[rparen + 2 :].split()
-        if len(rest) < 2:
-            continue
-        try:
-            ppid = int(rest[1])
-        except ValueError:
-            continue
-        children_map.setdefault(ppid, []).append(pid)
+        children_map.setdefault(ppid, []).append(int(entry))
 
     descendants: list[int] = []
     queue: deque[int] = deque(children_map.get(root_pid, ()))
@@ -136,65 +142,69 @@ def _descendant_pids(root_pid: int) -> list[int]:
     return descendants
 
 
-def _open_dir_nofollow(path: Path) -> int | None:
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+def _open_dir_or_none(path: str | Path, *, dir_fd: int | None = None) -> int | None:
+    """Open a directory without following a link, or None if there is none."""
     try:
-        return os.open(path, flags)
-    except OSError:
-        return None
-
-
-def _open_child_dir_or_none(parent_fd: int, name: str) -> int | None:
-    """Open a child directory without following symlinks, ignoring benign races."""
-    try:
-        return os.open(
-            name,
-            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-            dir_fd=parent_fd,
-        )
+        return os.open(path, _DIR_FLAGS, dir_fd=dir_fd)
     except OSError as exc:
-        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+        if exc.errno in _ABSENT_ERRNOS:
             return None
         raise
 
 
-def _has_cancel_flag(dir_fd: int) -> bool:
-    try:
-        os.stat("cancel.flag", dir_fd=dir_fd, follow_symlinks=False)
-        return True
-    except OSError:
-        return False
+def _has_linked_parent(runs_dir: Path) -> bool:
+    """Return True if any component of the runs folder is a symbolic link."""
+    return os.path.realpath(runs_dir) != os.path.abspath(runs_dir)
 
 
-def _open_run_dir_fd(runs_dir: Path, run_id: str) -> int | None:
-    if not is_valid_token(run_id):
-        return None
-    parent_fd = _open_dir_nofollow(runs_dir)
+def _open_runs_dir(runs_dir: Path) -> int | None:
+    return None if _has_linked_parent(runs_dir) else _open_dir_or_none(runs_dir)
+
+
+def _open_run_dir(runs_dir: Path, run_id: str) -> int | None:
+    parent_fd = _open_runs_dir(runs_dir)
     if parent_fd is None:
         return None
     try:
-        return os.open(
-            run_id,
-            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-            dir_fd=parent_fd,
-        )
-    except OSError:
-        return None
+        return _open_dir_or_none(run_id, dir_fd=parent_fd)
     finally:
         os.close(parent_fd)
 
 
-def _read_json_in_dir(dir_fd: int, filename: str) -> dict[str, Any] | None:
+def _open_regular(dir_fd: int, name: str, flags: int) -> int:
+    """Open an existing regular file without following a link or blocking on a FIFO."""
+    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(errno.EINVAL, f"{name} is not a regular file")
+    return fd
+
+
+def _exists_in_dir(dir_fd: int, name: str) -> bool:
     try:
-        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
-    except OSError:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _read_json_in_dir(dir_fd: int, name: str) -> dict[str, Any] | None:
+    """Read a small JSON object; None if it is absent or not one the helper wrote."""
+    try:
+        fd = _open_regular(dir_fd, name, os.O_RDONLY)
+    except OSError as exc:
+        if exc.errno in _ABSENT_ERRNOS | {errno.EINVAL, errno.EACCES}:
+            return None
+        raise
+    with os.fdopen(fd, "rb") as fh:
+        raw = fh.read(_MAX_JSON_BYTES + 1)
+    if len(raw) > _MAX_JSON_BYTES:
         return None
     try:
-        with os.fdopen(fd, "rb") as fh:
-            data = json.loads(fh.read().decode("utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
         return None
+    return data if isinstance(data, dict) else None
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -204,34 +214,24 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
-def _write_json_atomic(dir_fd: int, filename: str, payload: Mapping[str, Any]) -> None:
-    tmp_name = f".{filename}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    encoded = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(
-        tmp_name,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+def _create_file(dir_fd: int, name: str) -> int:
+    return os.open(
+        name,
+        os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
         0o600,
         dir_fd=dir_fd,
     )
+
+
+def _write_json_atomic(dir_fd: int, filename: str, payload: Mapping[str, Any]) -> None:
+    tmp_name = f".{filename}.tmp.{uuid.uuid4().hex}"
+    fd = _create_file(dir_fd, tmp_name)
     try:
-        _write_all(fd, encoded)
+        _write_all(fd, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
         os.fsync(fd)
     finally:
         os.close(fd)
     os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-
-
-def _write_pid_file(dir_fd: int, filename: str, pid: int) -> None:
-    fd = os.open(
-        filename,
-        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-        0o600,
-        dir_fd=dir_fd,
-    )
-    try:
-        _write_all(fd, f"{pid}\n".encode("ascii"))
-    finally:
-        os.close(fd)
 
 
 def _build_result(
@@ -239,12 +239,12 @@ def _build_result(
     run_id: str,
     group: str,
     status: str,
-    exit_code: int | None,
-    term_signal: int | None,
+    exit_code: int | None = None,
+    term_signal: int | None = None,
     started_at: str,
     ended_at: str | None,
-    stdout_bytes: int,
-    stderr_bytes: int,
+    stdout_bytes: int = 0,
+    stderr_bytes: int = 0,
     stdout_truncated: bool = False,
     stderr_truncated: bool = False,
 ) -> dict[str, Any]:
@@ -264,40 +264,32 @@ def _build_result(
     }
 
 
-def _is_run_finished(dir_fd: int) -> bool:
-    try:
-        os.stat("result.json", dir_fd=dir_fd, follow_symlinks=False)
-        return True
-    except OSError:
-        return not _is_runner_alive(dir_fd)
-
-
 def _is_runner_alive(dir_fd: int) -> bool:
-    """Return True iff runner.lock is currently held by a live process."""
+    """Return True iff the supervisor holds runner.lock. Raises OSError if unsure."""
     try:
-        fd = os.open("runner.lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=dir_fd)
-    except OSError:
+        fd = _open_regular(dir_fd, "runner.lock", os.O_RDONLY)
+    except FileNotFoundError:
         return False
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        except OSError as exc:
-            return exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
-        else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
+        # A shared lock, so that two probes of a dead run don't see each other.
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
     finally:
         os.close(fd)
+    return False
+
+
+def _is_run_finished(dir_fd: int) -> bool:
+    return _exists_in_dir(dir_fd, "result.json") or not _is_runner_alive(dir_fd)
 
 
 def _file_size_in_dir(dir_fd: int, filename: str) -> int:
     try:
         st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
-        return st.st_size if stat.S_ISREG(st.st_mode) else 0
-    except OSError:
+    except FileNotFoundError:
         return 0
+    return st.st_size if stat.S_ISREG(st.st_mode) else 0
 
 
 def build_command_env(
@@ -312,7 +304,7 @@ def build_command_env(
     try:
         fd = os.open(target_env_file, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError as exc:
-        if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+        if exc.errno not in _ABSENT_ERRNOS:
             raise
     else:
         try:
@@ -335,35 +327,26 @@ def cleanup_abandoned_staging(
     *,
     max_age_seconds: float = ABANDONED_STAGING_MAX_AGE_SECONDS,
 ) -> None:
-    """Remove abandoned .staging-* directories older than max_age_seconds."""
-    if not runs_dir.is_dir() or runs_dir.is_symlink():
-        return
+    """Remove .staging-* folders older than max_age_seconds that no `run` still holds."""
     cutoff = time.time() - max_age_seconds
-    try:
-        scanner = os.scandir(runs_dir)
-    except OSError:
-        return
-    with scanner as entries:
+    with os.scandir(runs_dir) as entries:
         for entry in entries:
             if not entry.name.startswith(".staging-"):
                 continue
             try:
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if not stat.S_ISDIR(st.st_mode):
-                continue
-            if st.st_mtime >= cutoff:
-                continue
-            # Skip if actively locked by a concurrent run.
-            stage_fd = _open_dir_nofollow(Path(entry.path))
-            if stage_fd is not None:
+                if entry.stat(follow_symlinks=False).st_mtime >= cutoff:
+                    continue
+                stage_fd = _open_dir_or_none(entry.path)
+                if stage_fd is None:
+                    continue
                 try:
-                    if _is_runner_alive(stage_fd):
-                        continue
+                    in_use = _is_runner_alive(stage_fd)
                 finally:
                     os.close(stage_fd)
-            shutil.rmtree(entry.path, ignore_errors=True)
+            except OSError:
+                continue
+            if not in_use:
+                shutil.rmtree(entry.path, ignore_errors=True)
 
 
 def _resolve_tar_member_target(
@@ -382,94 +365,94 @@ def _resolve_tar_member_target(
         or raw_name.startswith("/")
     ):
         return (False, None)
-    posix = PurePosixPath(raw_name)
-    if posix.is_absolute():
-        return (False, None)
-    parts = [p for p in posix.parts if p != "."]
-    if any(p == ".." for p in parts):
+    parts = PurePosixPath(raw_name).parts
+    if ".." in parts:
         return (False, None)
     if not parts:
         return (True, None) if member.isdir() else (False, None)
 
     target = files_dir / Path(*parts)
-    resolved = target.resolve(strict=False)
-    if resolved != files_root and files_root not in resolved.parents:
+    if files_root not in target.resolve(strict=False).parents:
         return (False, None)
     return (True, target)
 
 
 def _extract_regular_member(
-    tf: tarfile.TarFile,
-    member: tarfile.TarInfo,
-    target: Path,
-    *,
-    max_bytes: int,
-    total_bytes: int,
-) -> int | None:
-    """Extract one regular tar member into target; return new total_bytes or None."""
-    if member.size < 0 or total_bytes + member.size > max_bytes:
-        return None
+    tf: tarfile.TarFile, member: tarfile.TarInfo, target: Path
+) -> bool:
+    """Write one regular member to target. Returns False if its data is cut short."""
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     extracted = tf.extractfile(member)
     if extracted is None:
-        return None
+        return False
     file_mode = 0o700 if (member.mode & 0o100) else 0o600
+    copied = 0
     with extracted:
         out_fd = os.open(
             target,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
             file_mode,
         )
-        file_bytes = 0
         try:
-            while True:
-                chunk = extracted.read(_COPY_CHUNK_SIZE)
-                if not chunk:
-                    break
-                file_bytes += len(chunk)
-                total_bytes += len(chunk)
-                if total_bytes > max_bytes:
-                    return None
+            while chunk := extracted.read(_COPY_CHUNK_SIZE):
+                copied += len(chunk)
                 _write_all(out_fd, chunk)
         finally:
             os.close(out_fd)
-    return total_bytes if file_bytes == member.size else None
+    return copied == member.size
+
+
+def _ends_with_zero_blocks(tar_path: Path, offset: int) -> bool:
+    """Return True if only the end-of-archive marker follows offset.
+
+    tarfile takes a damaged header after the first member for the end of the archive,
+    which would leave out every later file without an error.
+    """
+    with open(tar_path, "rb") as fh:
+        fh.seek(offset)
+        remaining = 0
+        while chunk := fh.read(_COPY_CHUNK_SIZE):
+            if chunk.strip(b"\0"):
+                return False
+            remaining += len(chunk)
+    return remaining >= 2 * _TAR_BLOCK
 
 
 def _validate_and_extract_tar(
-    tar_path: Path,
-    files_dir: Path,
-    *,
-    max_bytes: int,
-    max_files: int,
+    tar_path: Path, files_dir: Path, *, max_bytes: int
 ) -> bool:
-    """Validate and extract an uncompressed tar archive into files_dir without following links."""
+    """Extract an uncompressed tar archive into files_dir, or return False if it is bad."""
     files_root = files_dir.resolve()
     total_members = 0
     total_bytes = 0
     try:
         with tarfile.open(tar_path, mode="r:") as tf:
+            end_offset = tf.offset
             for member in tf:
                 total_members += 1
-                if total_members > max_files:
+                total_bytes += member.size
+                if (
+                    member.size < 0
+                    or total_members > MAX_UPLOAD_ENTRIES
+                    or total_bytes > max_bytes
+                ):
                     return False
                 ok, target = _resolve_tar_member_target(member, files_dir, files_root)
                 if not ok:
                     return False
-                if target is None:
-                    continue
-                if member.isdir():
-                    target.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    continue
-                updated_bytes = _extract_regular_member(
-                    tf, member, target, max_bytes=max_bytes, total_bytes=total_bytes
-                )
-                if updated_bytes is None:
-                    return False
-                total_bytes = updated_bytes
-    except (tarfile.TarError, OSError, ValueError, EOFError):
+                if target is not None:
+                    if member.isdir():
+                        target.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    elif not _extract_regular_member(tf, member, target):
+                        return False
+                end_offset = tf.offset
+        return _ends_with_zero_blocks(tar_path, end_offset)
+    except (tarfile.TarError, ValueError, EOFError, RecursionError):
         return False
-    return True
+    except OSError as exc:
+        if exc.errno in _BAD_ARCHIVE_ERRNOS:
+            return False
+        raise
 
 
 def _receive_upload(
@@ -480,52 +463,26 @@ def _receive_upload(
     files_sha256: str,
     stdin_stream: BinaryIO,
     max_upload_bytes: int,
-    max_upload_files: int,
 ) -> int:
-    if files_bytes < 0 or files_bytes > max_upload_bytes:
-        return EXIT_REFUSED
-    if not _SHA256_RE.fullmatch(files_sha256):
-        return EXIT_REFUSED
-
     tar_path = staging_dir / ".upload.tar"
     hasher = hashlib.sha256()
     received = 0
-    fd = os.open(
-        tar_path,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-        0o600,
-    )
-    try:
+    with open(tar_path, "xb") as tar_file:
         while received < files_bytes:
-            to_read = min(_COPY_CHUNK_SIZE, files_bytes - received)
-            chunk = stdin_stream.read(to_read)
+            chunk = stdin_stream.read(min(_COPY_CHUNK_SIZE, files_bytes - received))
             if not chunk:
                 return EXIT_UPLOAD_INCOMPLETE
             received += len(chunk)
             hasher.update(chunk)
-            _write_all(fd, chunk)
-        # Check for trailing bytes beyond declared files_bytes.
-        extra = stdin_stream.read(1)
-        if extra:
+            tar_file.write(chunk)
+        if stdin_stream.read(1):
             return EXIT_UPLOAD_INCOMPLETE
-    finally:
-        os.close(fd)
 
     if not hmac.compare_digest(hasher.hexdigest(), files_sha256.lower()):
         return EXIT_UPLOAD_INCOMPLETE
-
-    if not _validate_and_extract_tar(
-        tar_path,
-        files_dir,
-        max_bytes=max_upload_bytes,
-        max_files=max_upload_files,
-    ):
+    if not _validate_and_extract_tar(tar_path, files_dir, max_bytes=max_upload_bytes):
         return EXIT_REFUSED
-
-    try:
-        tar_path.unlink()
-    except OSError:
-        pass
+    tar_path.unlink()
     return EXIT_OK
 
 
@@ -540,6 +497,7 @@ def _validate_run_inputs(
     max_output: int,
     files_bytes: int | None,
     files_sha256: str | None,
+    max_upload_bytes: int,
     env_file: Path | None,
 ) -> dict[str, str] | None:
     """Validate run arguments and return merged command env, or None if refused."""
@@ -553,9 +511,13 @@ def _validate_run_inputs(
         return None
     if (files_bytes is None) != (files_sha256 is None):
         return None
+    if files_bytes is not None and not 0 <= files_bytes <= max_upload_bytes:
+        return None
+    if files_sha256 is not None and not _SHA256_RE.fullmatch(files_sha256):
+        return None
     try:
         merged_env = build_command_env(env, env_file=env_file)
-    except (OSError, TypeError, ValueError):
+    except (TypeError, ValueError):
         return None
     if any(
         not key or "=" in key or "\x00" in key or "\x00" in value
@@ -565,58 +527,55 @@ def _validate_run_inputs(
     return merged_env
 
 
-def _spawn_supervisor(final_dir: Path, lock_fd: int, spec_bytes: bytes) -> int:
-    """Spawn the detached supervisor process and wait for its ready handshake."""
-    spec_r: int | None = None
-    spec_w: int | None = None
-    ready_r: int | None = None
-    ready_w: int | None = None
-    try:
-        try:
-            spec_r, spec_w = os.pipe()
-            ready_r, ready_w = os.pipe()
-            pkg_parent = str(Path(__file__).resolve().parents[1])
-            bootstrap = (
-                f"import sys; sys.path.insert(0, {pkg_parent!r}); "
-                "from sandbox_exec.runner import supervise_main; "
-                "raise SystemExit(supervise_main())"
-            )
-            subprocess.Popen(
-                [
-                    sys.executable,
-                    "-I",
-                    "-c",
-                    bootstrap,
-                    str(final_dir),
-                    str(lock_fd),
-                    str(spec_r),
-                    str(ready_w),
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                close_fds=True,
-                pass_fds=(lock_fd, spec_r, ready_w),
-            )
-            os.close(spec_r)
-            spec_r = None
-            os.close(ready_w)
-            ready_w = None
+def _spawn_supervisor(final_dir: Path, lock_fd: int, spec_bytes: bytes) -> bool:
+    """Spawn the detached supervisor; True once it is ready to start the command.
 
-            _write_all(spec_w, spec_bytes)
-            os.close(spec_w)
-            spec_w = None
-            ready = os.read(ready_r, 1)
-            os.close(ready_r)
-            ready_r = None
-        except OSError:
-            return EXIT_REFUSED
-        return EXIT_OK if ready == b"1" else EXIT_REFUSED
+    False or OSError means that it never starts the command: it gives up when it
+    cannot report that it is ready.
+    """
+    pkg_parent = str(Path(__file__).resolve().parents[1])
+    bootstrap = (
+        f"import sys; sys.path.insert(0, {pkg_parent!r}); "
+        "from sandbox_exec.runner import supervise_main; "
+        "raise SystemExit(supervise_main())"
+    )
+    open_fds: set[int] = set()
+
+    def close(fd: int) -> None:
+        open_fds.discard(fd)
+        os.close(fd)
+
+    try:
+        spec_r, spec_w = os.pipe()
+        open_fds |= {spec_r, spec_w}
+        ready_r, ready_w = os.pipe()
+        open_fds |= {ready_r, ready_w}
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                bootstrap,
+                str(final_dir),
+                str(lock_fd),
+                str(spec_r),
+                str(ready_w),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            pass_fds=(lock_fd, spec_r, ready_w),
+        )
+        close(spec_r)
+        close(ready_w)
+        _write_all(spec_w, spec_bytes)
+        close(spec_w)
+        return os.read(ready_r, 1) == b"1"
     finally:
-        for fd in (spec_r, spec_w, ready_r, ready_w):
-            if fd is not None:
-                os.close(fd)
+        for fd in tuple(open_fds):
+            close(fd)
 
 
 def run_command(
@@ -635,9 +594,12 @@ def run_command(
     env_file: Path | None = None,
     cancel_grace: float = DEFAULT_CANCEL_GRACE_SECONDS,
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
-    max_upload_files: int = DEFAULT_MAX_UPLOAD_FILES,
 ) -> int:
-    """Start command once for run_id and return immediately."""
+    """Start command once for run_id and return immediately.
+
+    Any result other than EXIT_OK and EXIT_ALREADY_EXISTS leaves the id free, and so
+    does an OSError, for example for a full disk.
+    """
     merged_env = _validate_run_inputs(
         run_id=run_id,
         group=group,
@@ -648,386 +610,263 @@ def run_command(
         max_output=max_output,
         files_bytes=files_bytes,
         files_sha256=files_sha256,
+        max_upload_bytes=max_upload_bytes,
         env_file=env_file,
     )
-    if merged_env is None or runs_dir.is_symlink():
+    if merged_env is None or _has_linked_parent(runs_dir):
         return EXIT_REFUSED
     try:
         runs_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
+    except (FileExistsError, NotADirectoryError):
         return EXIT_REFUSED
+    final_dir = runs_dir / run_id
+    if os.path.lexists(final_dir):
+        is_run = final_dir.is_dir() and not final_dir.is_symlink()
+        return EXIT_ALREADY_EXISTS if is_run else EXIT_REFUSED
     cleanup_abandoned_staging(runs_dir)
 
-    staging_dir = runs_dir / f".staging-{run_id}-{uuid.uuid4().hex[:12]}"
-    try:
-        os.mkdir(staging_dir, 0o700)
-        os.chmod(staging_dir, 0o700)
-    except OSError:
-        return EXIT_REFUSED
-
-    lock_fd: int | None = None
-    claimed = False
-    try:
+    with _staging_dir(runs_dir, run_id) as (staging_dir, lock_fd):
         files_dir = staging_dir / "files"
-        os.mkdir(files_dir, 0o700)
-
+        files_dir.mkdir(mode=0o700)
         if files_bytes is not None and files_sha256 is not None:
-            stream = sys.stdin.buffer if stdin_stream is None else stdin_stream
             upload_rc = _receive_upload(
                 staging_dir,
                 files_dir,
                 files_bytes=files_bytes,
                 files_sha256=files_sha256,
-                stdin_stream=stream,
+                stdin_stream=(
+                    sys.stdin.buffer if stdin_stream is None else stdin_stream
+                ),
                 max_upload_bytes=max_upload_bytes,
-                max_upload_files=max_upload_files,
             )
             if upload_rc != EXIT_OK:
                 return upload_rc
 
-        started_at = _utc_now_iso()
-        stage_fd = _open_dir_nofollow(staging_dir)
-        if stage_fd is None:
-            return EXIT_REFUSED
+        meta = {
+            "id": run_id,
+            "group": group,
+            "started_at": _utc_now_iso(),
+            "timeout": timeout,
+            "max_output": max_output,
+        }
+        stage_fd = os.open(staging_dir, _DIR_FLAGS)
         try:
-            for stream_name in ("stdout", "stderr"):
-                sfd = os.open(
-                    stream_name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    0o600,
-                    dir_fd=stage_fd,
-                )
-                os.close(sfd)
-
-            meta = {
-                "id": run_id,
-                "group": group,
-                "started_at": started_at,
-                "timeout": timeout,
-                "max_output": max_output,
-            }
+            for name in ("stdout", "stderr", "cancel.armed"):
+                os.close(_create_file(stage_fd, name))
             _write_json_atomic(stage_fd, "meta.json", meta)
-
-            lock_fd = os.open(
-                "runner.lock",
-                os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o600,
-                dir_fd=stage_fd,
-            )
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             os.close(stage_fd)
 
-        final_dir = runs_dir / run_id
         try:
             os.rename(staging_dir, final_dir)
         except OSError as exc:
             if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
                 return EXIT_ALREADY_EXISTS
-            if exc.errno in (errno.ENOTDIR, errno.EACCES, errno.EPERM, errno.EROFS):
-                return EXIT_REFUSED
             raise
-        claimed = True
+        spec = {
+            **meta,
+            "cancel_grace": cancel_grace,
+            "command": list(command),
+            "cwd": cwd,
+            "env": merged_env,
+        }
+        try:
+            started = _spawn_supervisor(
+                final_dir, lock_fd, json.dumps(spec).encode("utf-8")
+            )
+        except OSError:
+            os.rename(final_dir, staging_dir)
+            raise
+        if not started:
+            os.rename(final_dir, staging_dir)
+            return EXIT_FAILED
+        return EXIT_OK
 
-        spec_bytes = json.dumps(
-            {
-                "id": run_id,
-                "group": group,
-                "started_at": started_at,
-                "timeout": timeout,
-                "max_output": max_output,
-                "cancel_grace": cancel_grace,
-                "command": list(command),
-                "cwd": cwd,
-                "env": merged_env,
-            }
-        ).encode("utf-8")
-        return _spawn_supervisor(final_dir, lock_fd, spec_bytes)
+
+@contextmanager
+def _staging_dir(
+    runs_dir: Path, run_id: str
+) -> Generator[tuple[Path, int], None, None]:
+    """Yield a private folder and its held lock; remove it unless it was renamed away."""
+    staging_dir = runs_dir / f".staging-{run_id}-{uuid.uuid4().hex[:12]}"
+    staging_dir.mkdir(mode=0o700)
+    lock_fd: int | None = None
+    try:
+        staging_dir.chmod(0o700)
+        lock_fd = os.open(
+            staging_dir / "runner.lock",
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield (staging_dir, lock_fd)
     finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
         if lock_fd is not None:
             os.close(lock_fd)
-        if not claimed:
-            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
-def _terminate_tree(
-    runner_pid: int,
-    child_pid: int | None,
-    grace_seconds: float,
-    *,
-    on_tick: Callable[[], None] | None = None,
-) -> None:
-    """Terminate all descendant processes one PID at a time: SIGTERM then SIGKILL."""
-    live_child_pid = child_pid
+class _ProcessTree:
+    """The command and everything it started, as children of this process.
 
-    def collect_targets() -> list[int]:
-        pids = set(_descendant_pids(runner_pid))
-        if live_child_pid is not None and live_child_pid > 0:
-            pids.add(live_child_pid)
-        pids.discard(runner_pid)
-        return sorted(pids)
+    This process is a child subreaper, so a live descendant always means that it still
+    has a child. Only "no child left" from the kernel counts as gone: a walk through
+    /proc can miss a process that changes its parent at that moment.
+    """
 
-    def reap_all() -> None:
-        nonlocal live_child_pid
-        while True:
+    def __init__(self, child_pid: int) -> None:
+        self._child_pid = child_pid
+        self.child_rc: int | None = None
+        self.gone = False
+
+    def reap(self) -> None:
+        """Collect every ended child, also orphans that were handed to this process."""
+        while not self.gone:
             try:
-                waited_pid, _ = os.waitpid(-1, os.WNOHANG)
-                if waited_pid == 0:
-                    break
-                if waited_pid == live_child_pid:
-                    live_child_pid = None
+                pid, wait_status = os.waitpid(-1, os.WNOHANG)
             except ChildProcessError:
-                live_child_pid = None
-                break
-
-    def tick() -> None:
-        if on_tick is not None:
-            try:
-                on_tick()
-            except OSError:
-                pass
-
-    known_targets = collect_targets()
-    for pid in known_targets:
-        _signal_pid(pid, signal.SIGTERM)
-
-    deadline = time.monotonic() + max(0.0, grace_seconds)
-    next_rescan = time.monotonic() + _PROC_RESCAN_INTERVAL_SECONDS
-    while time.monotonic() < deadline:
-        tick()
-        reap_all()
-        now = time.monotonic()
-        if now >= next_rescan:
-            known_targets = collect_targets()
-            next_rescan = now + _PROC_RESCAN_INTERVAL_SECONDS
-        alive = [pid for pid in known_targets if _signal_pid(pid, 0)]
-        if not alive:
-            # Confirm via one final /proc scan before returning early.
-            known_targets = collect_targets()
-            alive = [pid for pid in known_targets if _signal_pid(pid, 0)]
-            if not alive:
-                tick()
+                self.gone = True
                 return
-        time.sleep(0.02)
+            if pid == 0:
+                return
+            if pid == self._child_pid:
+                self.child_rc = os.waitstatus_to_exitcode(wait_status)
 
-    # Escalate to SIGKILL one PID at a time.
-    kill_deadline = time.monotonic() + 2.0
-    next_rescan = 0.0
-    while time.monotonic() < kill_deadline:
-        tick()
-        reap_all()
-        now = time.monotonic()
-        if now >= next_rescan:
-            known_targets = collect_targets()
-            next_rescan = now + _PROC_RESCAN_INTERVAL_SECONDS
-        if not known_targets:
-            tick()
+    def _signal_all(
+        self, sig: int, skip: frozenset[int] = frozenset()
+    ) -> frozenset[int]:
+        """Signal every process but those in skip, one PID at a time; return the PIDs."""
+        # Always from a fresh scan: an older list may hold PIDs that are in use again.
+        targets = set(_descendant_pids(os.getpid()))
+        if self.child_rc is None:
+            targets.add(self._child_pid)
+        for pid in sorted(targets - skip):
+            _signal_pid(pid, sig)
+        return frozenset(targets)
+
+    def terminate(self, grace_seconds: float, on_tick: Callable[[], None]) -> None:
+        """SIGTERM, then SIGKILL until nothing is left. Returns only when all is gone."""
+        self.reap()
+        if self.gone:
             return
-        any_alive = False
-        for pid in known_targets:
-            if _signal_pid(pid, signal.SIGKILL):
-                any_alive = True
-        if not any_alive:
-            reap_all()
-            known_targets = collect_targets()
-            if not known_targets:
-                tick()
-                return
-        time.sleep(0.02)
-    reap_all()
-    tick()
+        # The second pass reaches what was forked during the first. Later processes may
+        # be clean-up commands of a SIGTERM handler, which get the grace period too.
+        self._signal_all(signal.SIGTERM, skip=self._signal_all(signal.SIGTERM))
+        deadline = time.monotonic() + max(0.0, grace_seconds)
+        while not self.gone and time.monotonic() < deadline:
+            on_tick()
+            time.sleep(_POLL_SECONDS)
+            self.reap()
+        next_pass = 0.0
+        while not self.gone:
+            if time.monotonic() >= next_pass:
+                self._signal_all(signal.SIGKILL)
+                next_pass = time.monotonic() + _SCAN_INTERVAL_SECONDS
+            on_tick()
+            time.sleep(_POLL_SECONDS)
+            self.reap()
 
 
 def _read_spec_fd(spec_r: int) -> dict[str, Any]:
-    chunks: list[bytes] = []
-    try:
-        while True:
-            data = os.read(spec_r, _COPY_CHUNK_SIZE)
-            if not data:
-                break
-            chunks.append(data)
-    finally:
-        os.close(spec_r)
-    return dict(json.loads(b"".join(chunks).decode("utf-8")))
+    with os.fdopen(spec_r, "rb") as fh:
+        return dict(json.loads(fh.read()))
 
 
-class _PipeDrainer:
-    """Bounded non-blocking pipe drainer with truncation and write-error capture."""
+class _Capture:
+    """Copies one pipe of the command into its file, up to max_output bytes."""
 
-    def __init__(
-        self,
-        sel: selectors.BaseSelector,
-        out_pipe_fd: int,
-        err_pipe_fd: int,
-        stdout_fd: int,
-        stderr_fd: int,
-        max_output: int,
-    ) -> None:
-        self._sel = sel
-        self._out_pipe_fd = out_pipe_fd
-        self._err_pipe_fd = err_pipe_fd
-        self._stdout_fd = stdout_fd
-        self._stderr_fd = stderr_fd
+    def __init__(self, pipe_fd: int, out_fd: int, max_output: int) -> None:
+        self.pipe_fd = pipe_fd
+        self._out_fd = out_fd
         self._max_output = max_output
-        self.open_pipes: set[int] = {out_pipe_fd, err_pipe_fd}
-        self.stdout_bytes = 0
-        self.stderr_bytes = 0
-        self.stdout_truncated = False
-        self.stderr_truncated = False
+        self.open = True
+        self.saved = 0
+        self.truncated = False
         self.write_error: OSError | None = None
 
-    def _append_chunk(
-        self, out_fd: int, chunk: bytes, count: int, truncated: bool
-    ) -> tuple[int, bool]:
-        remaining = self._max_output - count
-        if remaining <= 0:
-            return (count, True)
-        to_write = chunk[:remaining]
-        _write_all(out_fd, to_write)
-        return (count + len(to_write), truncated or len(chunk) > remaining)
+    def drain(self, max_chunks: int = _MAX_CHUNKS_PER_TURN) -> None:
+        """Read what is there, at most max_chunks, so that no writer can hold the loop.
 
-    def drain_pipe(
-        self,
-        pipe_fd: int,
-        kind: str,
-        *,
-        max_chunks: int | None = _MAX_DRAIN_CHUNKS_PER_TICK,
-    ) -> None:
-        chunks_read = 0
-        while max_chunks is None or chunks_read < max_chunks:
+        A write error is kept, and the pipe is still emptied, so that the command does
+        not block on it while it is being ended.
+        """
+        for _ in range(max_chunks):
+            if not self.open:
+                return
             try:
-                chunk = os.read(pipe_fd, _COPY_CHUNK_SIZE)
+                chunk = os.read(self.pipe_fd, _COPY_CHUNK_SIZE)
             except BlockingIOError:
                 return
-            except OSError:
-                chunk = b""
             if not chunk:
-                self._sel.unregister(pipe_fd)
-                self.open_pipes.discard(pipe_fd)
+                self.open = False
                 return
-            chunks_read += 1
-            if self.write_error is not None:
-                continue
-            if kind == "stdout":
-                self.stdout_bytes, self.stdout_truncated = self._append_chunk(
-                    self._stdout_fd, chunk, self.stdout_bytes, self.stdout_truncated
-                )
-            else:
-                self.stderr_bytes, self.stderr_truncated = self._append_chunk(
-                    self._stderr_fd, chunk, self.stderr_bytes, self.stderr_truncated
-                )
+            keep = chunk[: self._max_output - self.saved]
+            if len(keep) < len(chunk):
+                self.truncated = True
+            if keep and self.write_error is None:
+                try:
+                    _write_all(self._out_fd, keep)
+                except OSError as exc:
+                    self.write_error = exc
+                else:
+                    self.saved += len(keep)
 
-    def drain_ready(
-        self, *, max_chunks: int | None = _MAX_DRAIN_CHUNKS_PER_TICK
-    ) -> None:
-        for pipe_fd in tuple(self.open_pipes):
-            kind = "stdout" if pipe_fd == self._out_pipe_fd else "stderr"
-            self.drain_pipe(pipe_fd, kind, max_chunks=max_chunks)
-
-    def drain_ready_capturing_error(self) -> None:
-        try:
-            self.drain_ready()
-        except OSError as exc:
-            if self.write_error is None:
-                self.write_error = exc
-
-
-def _classify_exit_status(
-    *, cancelled: bool, timed_out: bool, child_rc: int | None
-) -> tuple[str, int | None, int | None]:
-    if cancelled:
-        return ("cancelled", None, None)
-    if timed_out:
-        return ("timed_out", None, None)
-    if child_rc is not None and child_rc < 0:
-        return ("signalled", None, -child_rc)
-    if child_rc is None:
-        return ("lost", None, None)
-    return ("exited", child_rc, None)
+    def finish(self) -> None:
+        """Take what is left; a pipe that is still open then may have held more."""
+        self.drain(_MAX_FINAL_DRAIN_CHUNKS)
+        if self.open:
+            self.truncated = True
 
 
 def _supervise_child(
     *,
-    child: subprocess.Popen[bytes],
-    dir_fd: int,
-    wake_r: int,
-    stdout_fd: int,
-    stderr_fd: int,
+    tree: _ProcessTree,
+    captures: Sequence[_Capture],
     timeout_s: float,
-    max_output: int,
     cancel_grace: float,
     is_cancelled: Callable[[], bool],
-) -> tuple[_PipeDrainer, bool, bool, int | None, bool]:
-    """Run the select/poll/cancel/timeout loop for a spawned child."""
-    assert child.stdout is not None and child.stderr is not None
-    out_pipe_fd = child.stdout.fileno()
-    err_pipe_fd = child.stderr.fileno()
-    os.set_blocking(out_pipe_fd, False)
-    os.set_blocking(err_pipe_fd, False)
+) -> str | None:
+    """Capture output until the command ends. Returns "cancelled", "timed_out" or None.
 
-    sel = selectors.DefaultSelector()
-    sel.register(out_pipe_fd, selectors.EVENT_READ, "stdout")
-    sel.register(err_pipe_fd, selectors.EVENT_READ, "stderr")
-    sel.register(wake_r, selectors.EVENT_READ, "wake")
+    When it returns, no process of the command is left.
+    """
 
-    drainer = _PipeDrainer(
-        sel, out_pipe_fd, err_pipe_fd, stdout_fd, stderr_fd, max_output
-    )
+    def drain_all() -> None:
+        for capture in captures:
+            capture.drain()
+
+    stopped: str | None = None
     deadline = time.monotonic() + timeout_s
-    cancelled = False
-    timed_out = False
-    tree_cleaned = False
-    child_rc: int | None = None
-    child_exited_drained = False
-
-    try:
+    with selectors.DefaultSelector() as sel:
+        for capture in captures:
+            os.set_blocking(capture.pipe_fd, False)
+            sel.register(capture.pipe_fd, selectors.EVENT_READ, capture)
         while True:
-            if not cancelled and (is_cancelled() or _has_cancel_flag(dir_fd)):
-                cancelled = True
-
-            if not cancelled:
-                if child_rc is None:
-                    child_rc = child.poll()
-                if child_rc is not None:
-                    if not child_exited_drained:
-                        drainer.drain_ready()
-                        child_exited_drained = True
-                    if not drainer.open_pipes:
-                        break
-                if time.monotonic() >= deadline:
-                    timed_out = True
-
-            if cancelled or timed_out:
-                _terminate_tree(
-                    os.getpid(),
-                    child.pid if child_rc is None else None,
-                    cancel_grace,
-                    on_tick=drainer.drain_ready_capturing_error,
-                )
-                tree_cleaned = True
-                if child_rc is None:
-                    child_rc = child.poll()
-                if drainer.write_error is not None:
-                    raise drainer.write_error
+            if is_cancelled():
+                stopped = "cancelled"
                 break
-
+            tree.reap()
+            if tree.child_rc is not None:
+                drain_all()
+                if not any(capture.open for capture in captures):
+                    break
+            if time.monotonic() >= deadline:
+                stopped = "timed_out"
+                break
+            if any(capture.write_error for capture in captures):
+                break
             wait_for = min(0.05, max(0.0, deadline - time.monotonic()))
             for key, _ in sel.select(timeout=wait_for):
-                if key.data == "wake":
-                    try:
-                        os.read(wake_r, 1024)
-                    except OSError:
-                        pass
-                else:
-                    drainer.drain_pipe(key.fd, str(key.data))
+                key.data.drain()
+                if not key.data.open:
+                    sel.unregister(key.fd)
 
-        drainer.drain_ready(max_chunks=_MAX_DRAIN_CHUNKS_PER_TICK * 2)
-    finally:
-        sel.close()
-        child.stdout.close()
-        child.stderr.close()
-
-    return (drainer, cancelled, timed_out, child_rc, tree_cleaned)
+    tree.terminate(cancel_grace, drain_all)
+    for capture in captures:
+        capture.finish()
+        if capture.write_error is not None:
+            raise capture.write_error
+    return stopped
 
 
 def supervise_main(argv: Sequence[str] | None = None) -> int:
@@ -1035,209 +874,148 @@ def supervise_main(argv: Sequence[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if len(args) != 4:
         return 2
-    run_dir = Path(args[0])
-    lock_fd = int(args[1])
-    spec_r = int(args[2])
-    ready_w = int(args[3])
+    run_dir = args[0]
+    # Held, and so shown as running, until this process ends.
+    _lock_fd, spec_r, ready_w = (int(arg) for arg in args[1:])
 
-    _set_child_subreaper()
-    spec = _read_spec_fd(spec_r)
-
-    dir_fd = _open_dir_nofollow(run_dir)
-    if dir_fd is None:
-        os.close(ready_w)
-        os.close(lock_fd)
-        return 2
-
-    wake_r, wake_w = os.pipe()
-    os.set_blocking(wake_r, False)
-    os.set_blocking(wake_w, False)
     sigterm_received = False
 
     def _handle_sigterm(_signum: int, _frame: Any) -> None:
         nonlocal sigterm_received
         sigterm_received = True
-        try:
-            os.write(wake_w, b"c")
-        except OSError:
-            pass
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
+    # If the caller ignored SIGCHLD, the kernel would drop the command's exit code.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    _set_child_subreaper()
+    spec = _read_spec_fd(spec_r)
+    dir_fd = os.open(run_dir, _DIR_FLAGS)
+    stdout_fd = _open_regular(dir_fd, "stdout", os.O_WRONLY)
+    stderr_fd = _open_regular(dir_fd, "stderr", os.O_WRONLY)
 
-    # Record runner PID and unblock parent `run` command only after SIGTERM is armed.
-    _write_pid_file(dir_fd, "runner.pid", os.getpid())
-    try:
-        os.write(ready_w, b"1")
-    except OSError:
-        pass
-    finally:
-        os.close(ready_w)
+    def is_cancelled() -> bool:
+        return sigterm_received or _exists_in_dir(dir_fd, "cancel.flag")
 
-    run_id: str = spec["id"]
-    group: str = spec["group"]
-    started_at: str = spec["started_at"]
-    timeout_s: float = float(spec["timeout"])
-    max_output: int = int(spec["max_output"])
-    cancel_grace: float = float(spec["cancel_grace"])
-    command: list[str] = list(spec["command"])
-    cwd: str | None = spec.get("cwd")
-    cmd_env: dict[str, str] = dict(spec["env"])
-
-    stdout_fd = os.open("stdout", os.O_WRONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
-    stderr_fd = os.open("stderr", os.O_WRONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
-    child_ref: subprocess.Popen[bytes] | None = None
-    tree_cleaned = False
-
-    try:
-        if sigterm_received or _has_cancel_flag(dir_fd):
-            _write_json_atomic(
-                dir_fd,
-                "result.json",
-                _build_result(
-                    run_id=run_id,
-                    group=group,
-                    status="cancelled",
-                    exit_code=None,
-                    term_signal=None,
-                    started_at=started_at,
-                    ended_at=_utc_now_iso(),
-                    stdout_bytes=0,
-                    stderr_bytes=0,
-                ),
-            )
-            return 0
-
-        try:
-            child = subprocess.Popen(
-                command,
-                cwd=cwd,
-                env=cmd_env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-                close_fds=True,
-            )
-        except OSError:
-            _write_json_atomic(
-                dir_fd,
-                "result.json",
-                _build_result(
-                    run_id=run_id,
-                    group=group,
-                    status="not_started",
-                    exit_code=None,
-                    term_signal=None,
-                    started_at=started_at,
-                    ended_at=_utc_now_iso(),
-                    stdout_bytes=0,
-                    stderr_bytes=0,
-                ),
-            )
-            return 0
-        child_ref = child
-        _write_pid_file(dir_fd, "child.pid", child.pid)
-
-        drainer, cancelled, timed_out, child_rc, tree_cleaned = _supervise_child(
-            child=child,
-            dir_fd=dir_fd,
-            wake_r=wake_r,
-            stdout_fd=stdout_fd,
-            stderr_fd=stderr_fd,
-            timeout_s=timeout_s,
-            max_output=max_output,
-            cancel_grace=cancel_grace,
-            is_cancelled=lambda: sigterm_received,
-        )
-
-        if child_rc is None:
-            try:
-                child_rc = child.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                child_rc = child.poll()
-
-        # Reap or terminate any lingering background descendants (e.g. with
-        # redirected stdio) before marking the run finished in result.json.
-        if not tree_cleaned:
-            if child_rc is None or _descendant_pids(os.getpid()):
-                _terminate_tree(
-                    os.getpid(),
-                    child.pid if child_rc is None else None,
-                    cancel_grace,
-                )
-            tree_cleaned = True
-
-        status, exit_code, term_signal = _classify_exit_status(
-            cancelled=cancelled, timed_out=timed_out, child_rc=child_rc
-        )
+    def write_result(status: str, **fields: Any) -> None:
         _write_json_atomic(
             dir_fd,
             "result.json",
             _build_result(
-                run_id=run_id,
-                group=group,
+                run_id=spec["id"],
+                group=spec["group"],
                 status=status,
-                exit_code=exit_code,
-                term_signal=term_signal,
-                started_at=started_at,
+                started_at=spec["started_at"],
                 ended_at=_utc_now_iso(),
-                stdout_bytes=drainer.stdout_bytes,
-                stderr_bytes=drainer.stderr_bytes,
-                stdout_truncated=drainer.stdout_truncated,
-                stderr_truncated=drainer.stderr_truncated,
+                **fields,
             ),
         )
+
+    # `run` frees the id when this fails, so the command must not start then.
+    os.write(ready_w, b"1")
+    os.close(ready_w)
+
+    if is_cancelled():
+        write_result("cancelled")
         return 0
+    try:
+        child = subprocess.Popen(
+            spec["command"],
+            cwd=spec["cwd"],
+            env=spec["env"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        write_result("not_started")
+        return 0
+
+    assert child.stdout is not None and child.stderr is not None
+    tree = _ProcessTree(child.pid)
+    out = _Capture(child.stdout.fileno(), stdout_fd, spec["max_output"])
+    err = _Capture(child.stderr.fileno(), stderr_fd, spec["max_output"])
+    try:
+        stopped = _supervise_child(
+            tree=tree,
+            captures=(out, err),
+            timeout_s=spec["timeout"],
+            cancel_grace=spec["cancel_grace"],
+            is_cancelled=is_cancelled,
+        )
     finally:
-        if child_ref is not None and not tree_cleaned:
-            _terminate_tree(
-                os.getpid(),
-                child_ref.pid if child_ref.poll() is None else None,
-                cancel_grace,
-            )
-        os.close(stdout_fd)
-        os.close(stderr_fd)
-        os.close(wake_r)
-        os.close(wake_w)
-        os.close(dir_fd)
-        os.close(lock_fd)
+        tree.terminate(spec["cancel_grace"], lambda: None)
+
+    child_rc = tree.child_rc
+    assert child_rc is not None
+    if stopped is not None:
+        status, exit_code, term_signal = (stopped, None, None)
+    elif child_rc < 0:
+        status, exit_code, term_signal = ("signalled", None, -child_rc)
+    else:
+        status, exit_code, term_signal = ("exited", child_rc, None)
+    write_result(
+        status,
+        exit_code=exit_code,
+        term_signal=term_signal,
+        stdout_bytes=out.saved,
+        stderr_bytes=err.saved,
+        stdout_truncated=out.truncated,
+        stderr_truncated=err.truncated,
+    )
+    return 0
 
 
 def status_run(runs_dir: Path, run_id: str) -> tuple[int, dict[str, Any] | None]:
     """Read the status of a run. Returns (exit_code, result_dict | None)."""
     if not is_valid_token(run_id):
         return (EXIT_REFUSED, None)
-    dir_fd = _open_run_dir_fd(runs_dir, run_id)
+    dir_fd = _open_run_dir(runs_dir, run_id)
     if dir_fd is None:
         return (EXIT_UNKNOWN, None)
     try:
+        # The lock is probed first: once it is free, result.json is final.
+        alive = _is_runner_alive(dir_fd)
         result = _read_json_in_dir(dir_fd, "result.json")
         if result is not None:
             return (EXIT_OK, result)
-
-        if _is_runner_alive(dir_fd):
+        if alive:
             return (EXIT_STILL_RUNNING, None)
-
-        # Re-check result.json in case the runner wrote it just before exiting.
-        result = _read_json_in_dir(dir_fd, "result.json")
-        if result is not None:
-            return (EXIT_OK, result)
 
         meta = _read_json_in_dir(dir_fd, "meta.json") or {}
         lost_result = _build_result(
-            run_id=str(meta.get("id", run_id)),
+            run_id=run_id,
             group=str(meta.get("group", "unknown")),
             status="lost",
-            exit_code=None,
-            term_signal=None,
             started_at=str(meta.get("started_at", _utc_now_iso())),
             ended_at=None,
             stdout_bytes=_file_size_in_dir(dir_fd, "stdout"),
             stderr_bytes=_file_size_in_dir(dir_fd, "stderr"),
+            # Nobody knows what the command wrote after the supervisor ended.
+            stdout_truncated=True,
+            stderr_truncated=True,
         )
         return (EXIT_OK, lost_result)
     finally:
         os.close(dir_fd)
+
+
+def _copy_available(fd: int, sink: BinaryIO, max_chunks: int | None) -> bool:
+    """Copy from fd to sink up to its current end. Returns True if it got that far."""
+    end = os.fstat(fd).st_size
+    chunks = 0
+    while (left := end - os.lseek(fd, 0, os.SEEK_CUR)) > 0:
+        if max_chunks is not None and chunks >= max_chunks:
+            return False
+        chunk = os.read(fd, min(_COPY_CHUNK_SIZE, left))
+        if not chunk:
+            break
+        sink.write(chunk)
+        chunks += 1
+    if chunks:
+        sink.flush()
+    return True
 
 
 def follow_run(
@@ -1250,97 +1028,56 @@ def follow_run(
     stderr_out: BinaryIO | None = None,
 ) -> int:
     """Stream saved and new output from byte offsets until the command ends."""
-    if (
-        not is_valid_token(run_id)
-        or stdout_from < 0
-        or stderr_from < 0
-        or stdout_from > _MAX_SEEK_OFFSET
-        or stderr_from > _MAX_SEEK_OFFSET
+    if not is_valid_token(run_id) or not (
+        0 <= stdout_from <= _MAX_SEEK_OFFSET and 0 <= stderr_from <= _MAX_SEEK_OFFSET
     ):
         return EXIT_REFUSED
-    dir_fd = _open_run_dir_fd(runs_dir, run_id)
+    dir_fd = _open_run_dir(runs_dir, run_id)
     if dir_fd is None:
         return EXIT_UNKNOWN
 
-    out_sink = sys.stdout.buffer if stdout_out is None else stdout_out
-    err_sink = sys.stderr.buffer if stderr_out is None else stderr_out
-    stream_fds: dict[str, int | None] = {"stdout": None, "stderr": None}
-    initial_offsets = {"stdout": stdout_from, "stderr": stderr_from}
-
-    def drain(filename: str, sink: BinaryIO) -> None:
-        fd = stream_fds[filename]
-        if fd is None:
-            try:
-                fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
-            except OSError:
-                return
-            try:
-                os.lseek(fd, initial_offsets[filename], os.SEEK_SET)
-            except (OSError, OverflowError):
-                os.close(fd)
-                return
-            stream_fds[filename] = fd
-
-        wrote = False
-        while True:
-            chunk = os.read(fd, _COPY_CHUNK_SIZE)
-            if not chunk:
-                break
-            sink.write(chunk)
-            wrote = True
-        if wrote:
-            sink.flush()
-
+    streams: list[tuple[int, BinaryIO]] = []
     try:
+        for name, offset, sink in (
+            ("stdout", stdout_from, stdout_out or sys.stdout.buffer),
+            ("stderr", stderr_from, stderr_out or sys.stderr.buffer),
+        ):
+            fd = _open_regular(dir_fd, name, os.O_RDONLY)
+            streams.append((fd, sink))
+            os.lseek(fd, offset, os.SEEK_SET)
+
         while True:
-            drain("stdout", out_sink)
-            drain("stderr", err_sink)
-
-            if _is_run_finished(dir_fd):
-                drain("stdout", out_sink)
-                drain("stderr", err_sink)
+            # Checked before the copy, so that the last turn sees all output.
+            finished = _is_run_finished(dir_fd)
+            max_chunks = None if finished else _MAX_CHUNKS_PER_TURN
+            caught_up = [_copy_available(fd, sink, max_chunks) for fd, sink in streams]
+            if finished:
                 return EXIT_OK
-
-            time.sleep(0.02)
+            if all(caught_up):
+                time.sleep(_POLL_SECONDS)
     finally:
-        for fd in stream_fds.values():
-            if fd is not None:
-                os.close(fd)
+        for fd, _ in streams:
+            os.close(fd)
         os.close(dir_fd)
 
 
 def _trigger_cancel(dir_fd: int) -> None:
-    if _is_run_finished(dir_fd):
-        return
+    """Create cancel.flag, which the supervisor polls. Raises OSError."""
     try:
-        fd = os.open(
-            "cancel.flag",
-            os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=dir_fd,
-        )
-        os.close(fd)
-    except OSError:
-        pass
-    if not _is_runner_alive(dir_fd):
-        return
-    try:
-        pfd = os.open("runner.pid", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
-    except OSError:
-        return
-    try:
-        with os.fdopen(pfd, "rb") as fh:
-            raw = fh.read().decode("ascii").strip()
-        pid = int(raw)
-    except (OSError, ValueError):
-        return
-    if pid > 0:
-        _signal_pid(pid, signal.SIGTERM)
+        # A rename of a file that `run` made also works when the disk is full.
+        os.rename("cancel.armed", "cancel.flag", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except FileNotFoundError:
+        if not _exists_in_dir(dir_fd, "cancel.flag"):
+            os.close(_create_file(dir_fd, "cancel.flag"))
 
 
-def _wait_for_gone(dir_fd: int) -> None:
+def _wait_for_result(dir_fd: int, deadline: float) -> bool:
+    """Wait for the end of a run. True only if its supervisor says that all is gone."""
     while not _is_run_finished(dir_fd):
-        time.sleep(0.02)
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_POLL_SECONDS)
+    return _exists_in_dir(dir_fd, "result.json")
 
 
 def cancel_run(
@@ -1348,121 +1085,104 @@ def cancel_run(
     *,
     run_id: str | None = None,
     group: str | None = None,
+    wait_seconds: float = DEFAULT_CANCEL_WAIT_SECONDS,
 ) -> int:
-    """Cancel a run by id or all runs in a group and wait until gone."""
+    """Cancel one run, or all runs of a group, and wait until they are gone.
+
+    EXIT_FAILED means that some process may be left: the supervisor died, did not
+    finish in time, or a folder could not be read.
+    """
     if (run_id is None) == (group is None):
         return EXIT_REFUSED
-
-    if run_id is not None:
-        if not is_valid_token(run_id):
-            return EXIT_REFUSED
-        dir_fd = _open_run_dir_fd(runs_dir, run_id)
-        if dir_fd is None:
-            return EXIT_UNKNOWN
-        try:
-            _trigger_cancel(dir_fd)
-            _wait_for_gone(dir_fd)
-            return EXIT_OK
-        finally:
-            os.close(dir_fd)
-
-    assert group is not None
-    if not is_valid_token(group):
+    token = run_id if run_id is not None else group
+    assert token is not None
+    if not is_valid_token(token):
         return EXIT_REFUSED
-    parent_fd = _open_dir_nofollow(runs_dir)
+    parent_fd = _open_runs_dir(runs_dir)
     if parent_fd is None:
         return EXIT_UNKNOWN
 
-    found_any = False
-    active_ids: list[str] = []
     try:
-        try:
-            names = os.listdir(parent_fd)
-        except OSError:
-            return EXIT_UNKNOWN
+        names = [run_id] if run_id is not None else os.listdir(parent_fd)
+        found = False
+        confirmed = True
+        pending: list[str] = []
         for name in names:
             if not is_valid_token(name):
                 continue
-            dfd = _open_child_dir_or_none(parent_fd, name)
-            if dfd is None:
-                continue
             try:
-                meta = _read_json_in_dir(dfd, "meta.json")
-                if meta is not None and meta.get("group") == group:
-                    found_any = True
-                    try:
-                        os.stat("result.json", dir_fd=dfd, follow_symlinks=False)
-                    except OSError:
-                        active_ids.append(name)
-            finally:
-                os.close(dfd)
+                dir_fd = _open_dir_or_none(name, dir_fd=parent_fd)
+                if dir_fd is None:
+                    continue
+                try:
+                    if group is not None:
+                        meta = _read_json_in_dir(dir_fd, "meta.json")
+                        if meta is None:
+                            # Of an unknown group; only a running one matters.
+                            confirmed &= not _is_runner_alive(dir_fd)
+                            continue
+                        if meta.get("group") != group:
+                            continue
+                    found = True
+                    if not _exists_in_dir(dir_fd, "result.json"):
+                        pending.append(name)
+                        _trigger_cancel(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                confirmed = False
 
-        if not found_any:
-            return EXIT_UNKNOWN
-
-        for rid in active_ids:
-            dfd = _open_child_dir_or_none(parent_fd, rid)
-            if dfd is None:
-                continue
+        deadline = time.monotonic() + wait_seconds
+        for name in pending:
             try:
-                _trigger_cancel(dfd)
-            finally:
-                os.close(dfd)
-
-        for rid in active_ids:
-            dfd = _open_child_dir_or_none(parent_fd, rid)
-            if dfd is None:
-                continue
-            try:
-                _wait_for_gone(dfd)
-            finally:
-                os.close(dfd)
-        return EXIT_OK
+                dir_fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+                try:
+                    confirmed &= _wait_for_result(dir_fd, deadline)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                confirmed = False
     finally:
         os.close(parent_fd)
+    if not confirmed:
+        return EXIT_FAILED
+    return EXIT_OK if found else EXIT_UNKNOWN
 
 
 def list_runs(runs_dir: Path) -> list[dict[str, str]]:
-    """Return currently active runs as [{"id", "group", "started_at"}, ...]."""
-    parent_fd = _open_dir_nofollow(runs_dir)
+    """Return active runs as [{"id", "group", "started_at"}, ...].
+
+    A run whose folder cannot be read may be active, so it is in the list, with an
+    empty group and start.
+    """
+    parent_fd = _open_runs_dir(runs_dir)
     if parent_fd is None:
         return []
     active: list[dict[str, str]] = []
     try:
-        try:
-            names = sorted(os.listdir(parent_fd))
-        except OSError:
-            return []
-        for name in names:
-            if not is_valid_token(name):
-                continue
-            dfd = _open_child_dir_or_none(parent_fd, name)
-            if dfd is None:
-                continue
+        for name in sorted(filter(is_valid_token, os.listdir(parent_fd))):
+            meta: dict[str, Any] | None = None
             try:
+                dir_fd = _open_dir_or_none(name, dir_fd=parent_fd)
+                if dir_fd is None:
+                    continue
                 try:
-                    os.stat("result.json", dir_fd=dfd, follow_symlinks=False)
-                    continue
-                except OSError:
-                    pass
-                if not _is_runner_alive(dfd):
-                    continue
-                meta = _read_json_in_dir(dfd, "meta.json")
-                if meta is None:
-                    continue
-                active.append(
-                    {
-                        "id": str(meta.get("id", name)),
-                        "group": str(meta.get("group", "")),
-                        "started_at": str(meta.get("started_at", "")),
-                    }
-                )
-            finally:
-                os.close(dfd)
+                    if _is_run_finished(dir_fd):
+                        continue
+                    meta = _read_json_in_dir(dir_fd, "meta.json")
+                finally:
+                    os.close(dir_fd)
+            except OSError as exc:
+                if exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM):
+                    raise
+            meta = meta or {}
+            active.append(
+                {
+                    "id": name,
+                    "group": str(meta.get("group", "")),
+                    "started_at": str(meta.get("started_at", "")),
+                }
+            )
     finally:
         os.close(parent_fd)
     return active
-
-
-if __name__ == "__main__":
-    raise SystemExit(supervise_main())

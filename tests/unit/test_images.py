@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -646,6 +647,10 @@ def test_sandbox_image_installs_isolated_helper_without_robyn() -> None:
         in builder
     )
     assert (
+        "COPY apps/sandbox-exec/pyproject.toml /opt/agent-director/lib/pyproject.toml"
+        in builder
+    )
+    assert (
         "COPY --chmod=0755 images/sandbox/sandbox-exec /opt/agent-director/bin/sandbox-exec"
         in builder
     )
@@ -677,3 +682,35 @@ def test_sandbox_exec_launcher_ignores_cwd_and_pythonpath(tmp_path: Path) -> Non
     parsed = json.loads(result.stdout)
     assert parsed["name"] == "sandbox-exec"
     assert "imported from" not in result.stderr
+
+
+def test_sandbox_exec_runs_a_command_with_only_the_files_of_the_image(
+    tmp_path: Path,
+) -> None:
+    """The supervisor starts Python again and has to find the package without the venv."""
+    root = Path(__file__).resolve().parents[2]
+    lib = tmp_path / "lib"
+    shutil.copytree(
+        root / "apps/sandbox-exec/sandbox_exec",
+        lib / "sandbox_exec",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    shutil.copy(root / "apps/sandbox-exec/pyproject.toml", lib)
+    python = Path(sys.base_prefix) / "bin/python3"
+    launcher = tmp_path / "sandbox-exec"
+    text = (root / "images/sandbox/sandbox-exec").read_text(encoding="utf-8")
+    text = text.replace("/opt/agent-director/bin/python3", str(python))
+    launcher.write_text(text.replace("/opt/agent-director/lib", str(lib)))
+    launcher.chmod(0o755)
+    runs = f"--runs={tmp_path / 'runs'}"
+
+    def call(*args: str) -> str:
+        result = subprocess.run(
+            [str(launcher), *args], capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    call("run", runs, "--id=a", "--group=g", "--timeout=30", "--", "echo", "hello")
+    assert call("follow", runs, "--id=a") == "hello\n"
+    assert json.loads(call("status", runs, "--id=a"))["status"] == "exited"

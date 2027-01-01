@@ -29,12 +29,12 @@ def test_command_result_parses_sandbox_exec_fixtures() -> None:
         (CommandStatus.TIMED_OUT, False),
         (CommandStatus.CANCELLED, False),
         (CommandStatus.NOT_STARTED, False),
-        (CommandStatus.LOST, False),
+        (CommandStatus.LOST, True),
     }
     assert by_key[(CommandStatus.EXITED, False)].exit_code == 0
     assert by_key[(CommandStatus.EXITED, True)].stdout_truncated is True
     assert by_key[(CommandStatus.SIGNALLED, False)].signal == 9
-    assert by_key[(CommandStatus.LOST, False)].ended_at is None
+    assert by_key[(CommandStatus.LOST, True)].ended_at is None
     for item in parsed:
         assert CommandResult.model_validate_json(item.model_dump_json()) == item
 

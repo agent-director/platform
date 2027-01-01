@@ -92,9 +92,9 @@
     "started_at": "2026-12-29T12:00:00.000000Z",
     "status": "lost",
     "stderr_bytes": 0,
-    "stderr_truncated": false,
+    "stderr_truncated": true,
     "stdout_bytes": 4,
-    "stdout_truncated": false,
-    "truncated": false
+    "stdout_truncated": true,
+    "truncated": true
   }
 ]

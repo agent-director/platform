@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import importlib.metadata
 import json
 import os
+import signal
 import sys
-from collections.abc import Sequence
+import tomllib
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NoReturn
 
@@ -15,6 +16,7 @@ from sandbox_exec.runner import (
     DEFAULT_ENV_FILE,
     DEFAULT_MAX_OUTPUT_BYTES,
     DEFAULT_RUNS_DIR,
+    EXIT_FAILED,
     EXIT_OK,
     EXIT_REFUSED,
     build_command_env,
@@ -38,20 +40,17 @@ class _StrictArgumentParser(argparse.ArgumentParser):
 
 
 def _package_version() -> str:
-    try:
-        return importlib.metadata.version("agent-director-sandbox-exec")
-    except importlib.metadata.PackageNotFoundError:
-        return "0.0.0"
+    # The image holds this file next to the package, as the repository does.
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    return str(tomllib.loads(pyproject.read_text("utf-8"))["project"]["version"])
 
 
 def _parse_env_pairs(raw_pairs: Sequence[str]) -> dict[str, str]:
     parsed: dict[str, str] = {}
     for item in raw_pairs:
-        if "=" not in item or "\x00" in item:
-            raise _RefusedError(f"Invalid --env value: {item!r}")
-        name, value = item.split("=", 1)
-        if not name:
-            raise _RefusedError("Empty environment variable name")
+        name, separator, value = item.partition("=")
+        if not name or not separator or "\x00" in item:
+            raise _RefusedError("Invalid --env")
         parsed[name] = value
     return parsed
 
@@ -106,6 +105,27 @@ def _build_parser() -> _StrictArgumentParser:
     return parser
 
 
+def _exec_command(
+    command: list[str],
+    *,
+    cwd: str | None,
+    env: Mapping[str, str],
+) -> NoReturn:
+    """Become command. Python ignores these signals, and exec would pass that on."""
+    if cwd is not None:
+        os.chdir(cwd)
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    os.execvpe(command[0], command, env)
+
+
+def _discard_output() -> None:
+    """Point both streams at /dev/null, so that the last flush finds no closed pipe."""
+    null_fd = os.open(os.devnull, os.O_WRONLY)
+    for stream in (sys.stdout, sys.stderr):
+        os.dup2(null_fd, stream.fileno())
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -129,6 +149,23 @@ def main(
     elif cmd_argv:
         return EXIT_REFUSED
 
+    try:
+        return _dispatch(ns, cmd_argv, resolved_env_file)
+    except _RefusedError:
+        return EXIT_REFUSED
+    except OSError as exc:
+        if subcommand == "follow":
+            # Its streams carry the command's own bytes and nothing else.
+            _discard_output()
+        else:
+            sys.stderr.write(f"sandbox-exec: {exc.strerror or 'I/O error'}\n")
+        return EXIT_FAILED
+
+
+def _dispatch(
+    ns: argparse.Namespace, cmd_argv: list[str], resolved_env_file: Path
+) -> int:
+    subcommand: str = ns.subcommand
     if subcommand == "version":
         payload = {
             "name": "sandbox-exec",
@@ -139,10 +176,6 @@ def main(
         return EXIT_OK
 
     if subcommand == "run":
-        try:
-            env_overrides = _parse_env_pairs(ns.env)
-        except _RefusedError:
-            return EXIT_REFUSED
         return run_command(
             runs_dir=ns.runs,
             run_id=ns.run_id,
@@ -150,7 +183,7 @@ def main(
             timeout=ns.timeout,
             command=cmd_argv,
             cwd=ns.cwd,
-            env=env_overrides,
+            env=_parse_env_pairs(ns.env),
             max_output=ns.max_output,
             files_bytes=ns.files_bytes,
             files_sha256=ns.files_sha256,
@@ -180,15 +213,14 @@ def main(
 
     if subcommand == "exec":
         try:
-            env_overrides = _parse_env_pairs(ns.env)
-            merged = build_command_env(env_overrides, env_file=resolved_env_file)
-            if ns.cwd is not None:
-                os.chdir(ns.cwd)
-            os.execvpe(cmd_argv[0], cmd_argv, merged)
-        except (_RefusedError, OSError, TypeError, ValueError):
+            merged = build_command_env(
+                _parse_env_pairs(ns.env), env_file=resolved_env_file
+            )
+            _exec_command(cmd_argv, cwd=ns.cwd, env=merged)
+        except (OSError, TypeError, ValueError):
             return EXIT_REFUSED
 
-    return EXIT_REFUSED
+    raise AssertionError(f"unhandled subcommand {subcommand}")
 
 
 if __name__ == "__main__":

@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import os
 import subprocess
 import sys
+import tarfile
+import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from sandbox_exec.cli import main
 from sandbox_exec.runner import (
     EXIT_ALREADY_EXISTS,
+    EXIT_FAILED,
     EXIT_OK,
     EXIT_REFUSED,
+    EXIT_STILL_RUNNING,
     EXIT_UNKNOWN,
 )
 
@@ -23,7 +31,9 @@ def test_version_outputs_json(capsys: pytest.CaptureFixture[str]) -> None:
     captured = capsys.readouterr()
     data = json.loads(captured.out)
     assert data["name"] == "sandbox-exec"
-    assert isinstance(data["version"], str) and data["version"]
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
+    assert data["version"] == project["version"]
     assert data["protocol"] == 1
     assert captured.err == ""
 
@@ -85,8 +95,103 @@ def test_version_outputs_json(capsys: pytest.CaptureFixture[str]) -> None:
         ["exec"],
     ],
 )
-def test_invalid_cli_arguments_return_refused(argv: list[str]) -> None:
+def test_invalid_cli_arguments_return_refused(
+    argv: list[str], tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    runs = tmp_path / "runs"
+    if argv[0] != "exec":
+        argv = [argv[0], "--runs", str(runs), *argv[1:]]
     assert main(argv) == EXIT_REFUSED
+    assert not runs.exists()
+    assert capfd.readouterr() == ("", "")
+
+
+def _cli(*argv: str, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        [sys.executable, "-m", "sandbox_exec.cli", *argv],
+        capture_output=True,
+        check=False,
+        **kwargs,
+    )
+
+
+def _run_args(runs: Path, run_id: str, *options: str) -> list[str]:
+    return [
+        *(
+            "run",
+            "--runs",
+            str(runs),
+            "--id",
+            run_id,
+            "--group",
+            "g",
+            "--timeout",
+            "30",
+        ),
+        *options,
+        "--",
+    ]
+
+
+def test_cli_upload_from_stdin(tmp_path: Path) -> None:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        info = tarfile.TarInfo("note.txt")
+        info.size = 5
+        tf.addfile(info, io.BytesIO(b"hello"))
+    data = buf.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
+    runs = tmp_path / "runs"
+    options = ("--files-bytes", str(len(data)), "--files-sha256", digest)
+    proc = _cli(*_run_args(runs, "up-1", *options), "true", input=data)
+    assert proc.returncode == EXIT_OK, proc.stderr
+    assert (runs / "up-1/files/note.txt").read_bytes() == b"hello"
+
+
+def test_cli_names_the_reason_of_a_failure_without_any_argument(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    runs.mkdir(mode=0o500)
+    if os.access(runs, os.W_OK):
+        pytest.skip("root may write to every folder")
+    args = _run_args(runs, "ro-1", "--env", "TOKEN=hunter2")
+    proc = _cli(*args, "true", "hunter2")
+    assert proc.returncode == EXIT_FAILED
+    assert proc.stderr == b"sandbox-exec: Permission denied\n"
+
+
+def test_cli_follow_stays_silent_when_its_reader_goes_away(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    assert main([*_run_args(runs, "gone-1"), "echo", "text"]) == EXIT_OK
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        proc = subprocess.run(
+            [
+                *(sys.executable, "-m", "sandbox_exec.cli", "follow"),
+                *("--runs", str(runs), "--id", "gone-1"),
+            ],
+            stdout=write_fd,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    finally:
+        os.close(write_fd)
+    assert proc.returncode == EXIT_FAILED
+    assert proc.stderr == b""
+
+
+def test_cli_exec_restores_the_signals_that_python_ignores() -> None:
+    # Without a reader left, only a default SIGPIPE ends the writer silently.
+    proc = _cli("exec", "--", "sh", "-c", "yes | head -n 1")
+    assert proc.stdout == b"y\n"
+    assert proc.stderr == b""
+
+
+def test_cli_accepts_an_id_that_starts_with_a_dash(tmp_path: Path) -> None:
+    runs = f"--runs={tmp_path / 'runs'}"
+    argv = ["run", runs, "--id=-a", "--group=-g", "--timeout=30", "--", "true"]
+    assert main(argv) == EXIT_OK
+    assert main(["follow", runs, "--id=-a"]) == EXIT_OK
 
 
 def test_unknown_ids_return_exit_5(tmp_path: Path) -> None:
@@ -350,7 +455,9 @@ def test_cli_list_returns_only_active_runs(
     )
     try:
         capsys.readouterr()
-        assert main(["status", "--runs", runs, "--id", "active-1"]) == 7
+        assert main(["status", "--runs", runs, "--id", "active-1"]) == (
+            EXIT_STILL_RUNNING
+        )
         assert capsys.readouterr().out == ""
 
         assert main(["list", "--runs", runs]) == EXIT_OK

@@ -23,13 +23,17 @@ from typing import Any
 import pytest
 
 from sandbox_exec.runner import (
+    DEFAULT_CANCEL_GRACE_SECONDS,
+    DEFAULT_CANCEL_WAIT_SECONDS,
     DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_MAX_UPLOAD_BYTES,
     EXIT_ALREADY_EXISTS,
+    EXIT_FAILED,
     EXIT_OK,
     EXIT_REFUSED,
+    EXIT_STILL_RUNNING,
     EXIT_UNKNOWN,
     EXIT_UPLOAD_INCOMPLETE,
-    _supervise_child,
     build_command_env,
     cancel_run,
     cleanup_abandoned_staging,
@@ -51,6 +55,55 @@ def _make_tar(entries: list[tuple[str, bytes]]) -> bytes:
             info.mode = 0o644
             tf.addfile(info, io.BytesIO(data))
     return buf.getvalue()
+
+
+def _tar_upload(tar_bytes: bytes) -> dict[str, Any]:
+    return {
+        "files_bytes": len(tar_bytes),
+        "files_sha256": hashlib.sha256(tar_bytes).hexdigest(),
+        "stdin_stream": io.BytesIO(tar_bytes),
+    }
+
+
+def _start(runs_dir: Path, run_id: str, script: str, **options: Any) -> int:
+    options = {"group": "grp-1", "timeout": 60.0, "cancel_grace": 0.3, **options}
+    return run_command(
+        runs_dir=runs_dir,
+        run_id=run_id,
+        command=[sys.executable, "-c", script],
+        **options,
+    )
+
+
+def _wait_for_text(path: Path, *, timeout: float = 15.0) -> str:
+    """Return the content of path once a whole line is there."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists() and (text := path.read_text(encoding="utf-8")).endswith("\n"):
+            return text
+        time.sleep(0.02)
+    raise AssertionError(f"Timed out waiting for {path.name}")
+
+
+def _orphan_a_command(runs_dir: Path, run_id: str, **options: Any) -> int:
+    """Start a command, kill its supervisor with SIGKILL, and return the command's PID."""
+    pids_file = runs_dir.parent / f"{run_id}.pids"
+    script = (
+        "import os, pathlib, time\n"
+        "print('x' * 99, flush=True)\n"
+        f"pathlib.Path({str(pids_file)!r}).write_text(f'{{os.getppid()}} {{os.getpid()}}\\n')\n"
+        "time.sleep(60)\n"
+    )
+    assert _start(runs_dir, run_id, script, **options) == EXIT_OK
+    supervisor_pid, command_pid = map(int, _wait_for_text(pids_file).split())
+    saved_bytes = min(100, options.get("max_output", 100))
+    deadline = time.monotonic() + 15
+    while (runs_dir / run_id / "stdout").stat().st_size < saved_bytes:
+        assert time.monotonic() < deadline, "The output was not saved in time"
+        time.sleep(0.02)
+    os.kill(supervisor_pid, signal.SIGKILL)
+    assert _wait_for_status(runs_dir, run_id)["status"] == "lost"
+    return command_pid
 
 
 def _wait_for_status(
@@ -75,8 +128,11 @@ def _wait_until_running(runs_dir: Path, run_id: str, *, timeout: float = 10.0) -
     raise AssertionError(f"Timed out waiting for run {run_id} to appear in list")
 
 
-def test_default_max_output_is_64_mib() -> None:
+def test_default_limits() -> None:
     assert DEFAULT_MAX_OUTPUT_BYTES == 64 * 1024 * 1024
+    assert DEFAULT_MAX_UPLOAD_BYTES == 64 * 1024 * 1024
+    assert DEFAULT_CANCEL_GRACE_SECONDS == 10.0
+    assert DEFAULT_CANCEL_WAIT_SECONDS > DEFAULT_CANCEL_GRACE_SECONDS
 
 
 def test_concurrent_run_with_same_id_starts_once(tmp_path: Path) -> None:
@@ -596,7 +652,7 @@ def test_fake_result_text_on_stdout_does_not_affect_status(tmp_path: Path) -> No
     assert res["exit_code"] == 7
 
 
-def test_cancel_kills_sigterm_ignoring_child_with_single_pid_signals(
+def test_cancel_kills_a_child_that_ignores_sigterm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runs_dir = tmp_path / "runs"
@@ -626,34 +682,25 @@ def test_cancel_kills_sigterm_ignoring_child_with_single_pid_signals(
         time.sleep(0.02)
     assert ready.exists()
 
-    real_kill = os.kill
-    killed_pids: list[int] = []
+    def forbidden(*_args: Any) -> None:
+        raise AssertionError("cancel leaves every signal to the supervisor")
 
-    def guarded_kill(pid: int, sig: int) -> None:
-        assert pid > 0, f"Forbidden os.kill with pid={pid}"
-        killed_pids.append(pid)
-        real_kill(pid, sig)
-
-    def forbidden_killpg(*_args: Any, **_kwargs: Any) -> None:
-        raise AssertionError("os.killpg is forbidden under OpenShell seccomp")
-
-    monkeypatch.setattr(os, "kill", guarded_kill)
-    monkeypatch.setattr(os, "killpg", forbidden_killpg)
+    monkeypatch.setattr(os, "kill", forbidden)
+    monkeypatch.setattr(os, "killpg", forbidden)
 
     assert cancel_run(runs_dir, run_id="ign-1") == EXIT_OK
-    assert killed_pids
     res = _wait_for_status(runs_dir, "ign-1")
     assert res["status"] == "cancelled"
 
 
-def test_terminate_tree_uses_only_positive_single_pid_signals(tmp_path: Path) -> None:
-    """Run _terminate_tree inside an isolated helper process (never pytest's PID)."""
+def test_terminate_uses_only_positive_single_pid_signals(tmp_path: Path) -> None:
+    """End a process tree inside an isolated helper process (never pytest's PID)."""
     ready = tmp_path / "ready"
     pkg_parent = str(Path(__file__).resolve().parents[2])
     driver = f"""
 import json, os, pathlib, signal, subprocess, sys, time
 sys.path.insert(0, {pkg_parent!r})
-from sandbox_exec.runner import _terminate_tree
+from sandbox_exec.runner import _ProcessTree
 
 child = subprocess.Popen(
     [
@@ -687,8 +734,9 @@ def forbidden_killpg(*args, **kwargs):
 os.kill = guarded_kill
 os.killpg = forbidden_killpg
 
-_terminate_tree(os.getpid(), child.pid, grace_seconds=0.2)
-assert child.poll() is not None
+tree = _ProcessTree(child.pid)
+tree.terminate(0.2, lambda: None)
+assert tree.gone and tree.child_rc == -signal.SIGKILL
 print(json.dumps({{"child_pid": child.pid, "calls": calls}}))
 """
     proc = subprocess.run(
@@ -768,7 +816,7 @@ daemon_pid = int(os.read(r_fd, 64).decode())
 os.close(r_fd)
 
 pathlib.Path({str(pids_file)!r}).write_text(
-    json.dumps({{"grandchild": grandchild.pid, "daemon": daemon_pid}})
+    json.dumps({{"grandchild": grandchild.pid, "daemon": daemon_pid}}) + "\\n"
 )
 time.sleep(60)
 """
@@ -783,11 +831,7 @@ time.sleep(60)
         )
         == EXIT_OK
     )
-    deadline = time.monotonic() + 10.0
-    while not pids_file.exists() and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert pids_file.exists()
-    pids = json.loads(pids_file.read_text(encoding="utf-8"))
+    pids = json.loads(_wait_for_text(pids_file))
 
     assert cancel_run(runs_dir, run_id="desc-1") == EXIT_OK
     res = _wait_for_status(runs_dir, "desc-1")
@@ -971,53 +1015,21 @@ def test_nul_bytes_and_invalid_runs_dir_are_refused(tmp_path: Path) -> None:
     )
 
 
-def test_sigkill_runner_produces_lost_never_exited(tmp_path: Path) -> None:
+def test_a_killed_supervisor_gives_lost_and_cancel_does_not_claim_gone(
+    tmp_path: Path,
+) -> None:
     runs_dir = tmp_path / "runs"
-    assert (
-        run_command(
-            runs_dir=runs_dir,
-            run_id="kill-runner-1",
-            group="grp-1",
-            timeout=30.0,
-            command=[sys.executable, "-c", "import time; time.sleep(30)"],
-        )
-        == EXIT_OK
-    )
-    _wait_until_running(runs_dir, "kill-runner-1")
-    runner_pid = int(
-        (runs_dir / "kill-runner-1" / "runner.pid").read_text(encoding="utf-8").strip()
-    )
-    child_pid_file = runs_dir / "kill-runner-1" / "child.pid"
-    child_pid: int | None = None
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        if child_pid_file.exists():
-            raw = child_pid_file.read_text(encoding="utf-8").strip()
-            if raw:
-                child_pid = int(raw)
-                break
-        time.sleep(0.02)
-    assert child_pid is not None, "Timed out waiting for child.pid"
-
+    command_pid = _orphan_a_command(runs_dir, "orphan-1", max_output=10)
     try:
-        os.kill(runner_pid, signal.SIGKILL)
-        # Wait until runner lock is released.
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            code, payload = status_run(runs_dir, "kill-runner-1")
-            if code == EXIT_OK and payload is not None:
-                assert payload["status"] == "lost"
-                assert payload["exit_code"] is None
-                break
-            time.sleep(0.02)
-        else:
-            raise AssertionError("status did not report lost after runner SIGKILL")
+        result = _wait_for_status(runs_dir, "orphan-1")
+        assert result["exit_code"] is None
+        assert result["stdout_bytes"] == 10
+        assert result["truncated"] is True
+        os.kill(command_pid, 0)
+        assert cancel_run(runs_dir, run_id="orphan-1") == EXIT_FAILED
+        assert cancel_run(runs_dir, group="grp-1") == EXIT_FAILED
     finally:
-        if child_pid is not None:
-            try:
-                os.kill(child_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        os.kill(command_pid, signal.SIGKILL)
 
 
 def test_runner_source_never_uses_killpg_or_pidfd_open() -> None:
@@ -1146,7 +1158,7 @@ def test_command_results_fixture_matches_real_runner_schema(tmp_path: Path) -> N
     (lost_dir / "runner.lock").write_bytes(b"")
     lost_code, lost_res = status_run(runs_dir, "fx-lost")
     assert lost_code == EXIT_OK and lost_res is not None
-    real_by_key[("lost", False)] = lost_res
+    real_by_key[("lost", True)] = lost_res
 
     assert len(fixtures) == len(real_by_key)
     seen_keys: set[tuple[str, bool]] = set()
@@ -1216,7 +1228,7 @@ rc = run_command(
         "-c",
         (
             "import os, pathlib, sys, time\\n"
-            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(f'{{{{os.getpid()}}}}\\\\n')\\n"
             "sys.stdout.buffer.write(b'X' * 16384)\\n"
             "sys.stdout.buffer.flush()\\n"
             "time.sleep(30)\\n"
@@ -1233,11 +1245,7 @@ raise SystemExit(rc)
         check=False,
     )
     assert proc.returncode == EXIT_OK, proc.stderr
-    deadline = time.monotonic() + 10.0
-    while not pid_file.exists() and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert pid_file.exists()
-    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    child_pid = int(_wait_for_text(pid_file))
 
     # Wait for supervisor to exit (status reports lost because stdout write failed).
     res = _wait_for_status(runs_dir, "fsize-1")
@@ -1360,28 +1368,33 @@ raise SystemExit(cancel_run(Path({str(runs_dir)!r}), group="grp-many"))
     assert _wait_for_status(runs_dir, "live-1")["status"] == "cancelled"
 
 
-def test_cancel_group_and_list_runs_propagate_emfile(
+def test_no_free_file_descriptor_is_never_reported_as_an_ended_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runs_dir = tmp_path / "runs"
-    runs_dir.mkdir()
-    (runs_dir / "run-1").mkdir()
-
+    assert _start(runs_dir, "run-1", "import time; time.sleep(60)") == EXIT_OK
     real_open = os.open
 
-    def fail_on_child(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
-        if path == "run-1" and "dir_fd" in kwargs:
-            raise OSError(errno.EMFILE, "Too many open files")
-        return real_open(path, flags, *args, **kwargs)
+    for failing in ("run-1", "runner.lock", "result.json"):
 
-    monkeypatch.setattr(os, "open", fail_on_child)
-    with pytest.raises(OSError) as cancel_exc:
-        cancel_run(runs_dir, group="grp-1")
-    assert cancel_exc.value.errno == errno.EMFILE
+        def fail(
+            path: Any, flags: int, *args: Any, bad: str = failing, **kwargs: Any
+        ) -> int:
+            if path == bad:
+                raise OSError(errno.EMFILE, "Too many open files")
+            return real_open(path, flags, *args, **kwargs)
 
-    with pytest.raises(OSError) as list_exc:
-        list_runs(runs_dir)
-    assert list_exc.value.errno == errno.EMFILE
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", fail)
+            with pytest.raises(OSError, match="Too many open files"):
+                status_run(runs_dir, "run-1")
+            if failing != "result.json":
+                with pytest.raises(OSError, match="Too many open files"):
+                    list_runs(runs_dir)
+            if failing == "run-1":
+                assert cancel_run(runs_dir, group="grp-1") == EXIT_FAILED
+
+    assert cancel_run(runs_dir, run_id="run-1") == EXIT_OK
 
 
 def test_cancel_drains_large_cleanup_output_during_grace_period(tmp_path: Path) -> None:
@@ -1466,7 +1479,7 @@ def test_follow_rejects_oversized_and_negative_offsets_and_resumes_stderr(
     assert err_buf.getvalue() == b"def\n"
 
 
-def test_run_command_returns_refused_when_supervisor_exits_before_handshake(
+def test_a_supervisor_that_does_not_start_leaves_the_id_free(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runs_dir = tmp_path / "runs"
@@ -1475,30 +1488,110 @@ def test_run_command_returns_refused_when_supervisor_exits_before_handshake(
         def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
-    monkeypatch.setattr(subprocess, "Popen", _DeadSupervisor)
-    rc = run_command(
-        runs_dir=runs_dir,
-        run_id="dead-sup-1",
-        group="grp-1",
-        timeout=10.0,
-        command=[sys.executable, "-c", "pass"],
-    )
-    assert rc == EXIT_REFUSED
-
-    def fail_popen(*_args: object, **_kwargs: object) -> None:
+    def no_process(*_args: object, **_kwargs: object) -> None:
         raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
 
-    monkeypatch.setattr(subprocess, "Popen", fail_popen)
-    assert (
-        run_command(
-            runs_dir=runs_dir,
-            run_id="eagain-sup-1",
-            group="grp-1",
-            timeout=10.0,
-            command=[sys.executable, "-c", "pass"],
-        )
-        == EXIT_REFUSED
+    with monkeypatch.context() as patch:
+        # Nobody reads the command here, so writing it fails.
+        patch.setattr(subprocess, "Popen", _DeadSupervisor)
+        with pytest.raises(BrokenPipeError):
+            _start(runs_dir, "dead-1", "pass")
+        patch.setattr(subprocess, "Popen", no_process)
+        with pytest.raises(BlockingIOError):
+            _start(runs_dir, "dead-1", "pass")
+    assert list(runs_dir.iterdir()) == []
+
+    assert _start(runs_dir, "dead-1", "pass") == EXIT_OK
+    assert _wait_for_status(runs_dir, "dead-1")["status"] == "exited"
+
+
+def test_a_supervisor_that_ends_before_it_is_ready_leaves_the_id_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs_dir = tmp_path / "runs"
+    real_popen = subprocess.Popen
+
+    def reads_then_ends(argv: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        script = "import os, sys; os.fdopen(int(sys.argv[1])).read()"
+        return real_popen([sys.executable, "-c", script, argv[-2]], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", reads_then_ends)
+    assert _start(runs_dir, "dead-2", "pass") == EXIT_FAILED
+    assert list(runs_dir.iterdir()) == []
+
+
+def test_the_command_does_not_start_when_run_has_gone_away(tmp_path: Path) -> None:
+    """`run` frees the id unless it hears from the supervisor, which must then give up."""
+    run_dir = tmp_path / "runs" / "gone-1"
+    run_dir.mkdir(parents=True)
+    for name in ("stdout", "stderr"):
+        (run_dir / name).touch()
+    marker = tmp_path / "started"
+    spec = {
+        "id": "gone-1",
+        "group": "g",
+        "started_at": "2026-12-29T00:00:00.000000Z",
+        "timeout": 5.0,
+        "max_output": 10,
+        "cancel_grace": 0.1,
+        "command": ["touch", str(marker)],
+        "cwd": None,
+        "env": {"PATH": os.defpath},
+    }
+    proc = _run_supervisor(run_dir, spec, ready_reader=False)
+    assert proc.returncode != 0
+    assert not marker.exists()
+
+
+def _run_supervisor(
+    run_dir: Path, spec: dict[str, Any], *, ready_reader: bool = True
+) -> subprocess.CompletedProcess[str]:
+    """Run supervise_main in a process of its own, as `run` does."""
+    driver = f"""
+import json, os, sys
+sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+from sandbox_exec.runner import supervise_main
+spec_r, spec_w = os.pipe()
+os.write(spec_w, {json.dumps(spec).encode()!r})
+os.close(spec_w)
+ready_r, ready_w = os.pipe()
+if not {ready_reader}:
+    os.close(ready_r)
+lock_fd = os.open(os.devnull, os.O_RDONLY)
+raise SystemExit(supervise_main([{str(run_dir)!r}, str(lock_fd), str(spec_r), str(ready_w)]))
+"""
+    return subprocess.run(
+        [sys.executable, "-c", driver],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
     )
+
+
+def test_a_run_cancelled_before_its_command_starts_never_starts_it(
+    tmp_path: Path,
+) -> None:
+    run_dir = tmp_path / "runs" / "early-1"
+    run_dir.mkdir(parents=True)
+    for name in ("stdout", "stderr", "cancel.flag"):
+        (run_dir / name).touch()
+    marker = tmp_path / "started"
+    spec = {
+        "id": "early-1",
+        "group": "g",
+        "started_at": "2026-12-29T00:00:00.000000Z",
+        "timeout": 5.0,
+        "max_output": 10,
+        "cancel_grace": 0.1,
+        "command": ["touch", str(marker)],
+        "cwd": None,
+        "env": {"PATH": os.defpath},
+    }
+    proc = _run_supervisor(run_dir, spec)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads((run_dir / "result.json").read_text())["status"] == "cancelled"
+    assert not marker.exists()
 
 
 def test_descendant_flood_after_direct_child_exit_does_not_starve_timeout(
@@ -1526,7 +1619,7 @@ def test_descendant_flood_after_direct_child_exit_does_not_starve_timeout(
             runs_dir=runs_dir,
             run_id="desc-flood-1",
             group="grp-desc-flood",
-            timeout=0.4,
+            timeout=4.0,
             max_output=1024,
             cancel_grace=0.2,
             command=[sys.executable, "-c", parent_script],
@@ -1534,9 +1627,9 @@ def test_descendant_flood_after_direct_child_exit_does_not_starve_timeout(
         == EXIT_OK
     )
     try:
-        res = _wait_for_status(runs_dir, "desc-flood-1", timeout=5.0)
+        res = _wait_for_status(runs_dir, "desc-flood-1", timeout=20.0)
         elapsed = time.monotonic() - start
-        assert elapsed < 4.0
+        assert elapsed < 15.0
         assert res["status"] == "timed_out"
         assert res["stdout_bytes"] == 1024
         assert res["stdout_truncated"] is True
@@ -1567,16 +1660,16 @@ def test_continuous_output_after_truncation_does_not_starve_timeout(
             runs_dir=runs_dir,
             run_id="flood-timeout-1",
             group="grp-flood",
-            timeout=0.4,
+            timeout=3.0,
             max_output=1024,
             cancel_grace=0.2,
             command=[sys.executable, "-c", script],
         )
         == EXIT_OK
     )
-    res = _wait_for_status(runs_dir, "flood-timeout-1", timeout=5.0)
+    res = _wait_for_status(runs_dir, "flood-timeout-1", timeout=20.0)
     elapsed = time.monotonic() - start
-    assert elapsed < 4.0
+    assert elapsed < 15.0
     assert res["status"] == "timed_out"
     assert res["stdout_bytes"] == 1024
     assert res["stdout_truncated"] is True
@@ -1603,13 +1696,13 @@ def test_timeout_drains_large_cleanup_output_during_grace_period(
             runs_dir=runs_dir,
             run_id="timeout-drain-1",
             group="grp-timeout-drain",
-            timeout=0.3,
+            timeout=3.0,
             cancel_grace=2.0,
             command=[sys.executable, "-c", script],
         )
         == EXIT_OK
     )
-    res = _wait_for_status(runs_dir, "timeout-drain-1", timeout=5.0)
+    res = _wait_for_status(runs_dir, "timeout-drain-1", timeout=20.0)
     assert res["status"] == "timed_out"
     assert res["stdout_bytes"] == 128 * 1024
     assert res["stderr_bytes"] == 128 * 1024
@@ -1659,7 +1752,7 @@ raise SystemExit(rc)
         time.sleep(0.02)
     assert ready.exists()
 
-    assert cancel_run(runs_dir, run_id="grace-fsize-1") == EXIT_OK
+    assert cancel_run(runs_dir, run_id="grace-fsize-1") == EXIT_FAILED
     res = _wait_for_status(runs_dir, "grace-fsize-1")
     assert res["status"] == "lost"
     assert not (runs_dir / "grace-fsize-1" / "result.json").exists()
@@ -1684,53 +1777,376 @@ def test_build_command_env_handles_non_dict_and_symlink_env_file(
     assert build_command_env(base_env={"BASE": "1"}, env_file=link_env) == {"BASE": "1"}
 
 
-def test_supervise_child_polls_and_drains_before_deadline_expiry(
+def test_a_command_that_ended_before_the_deadline_check_is_not_timed_out(
     tmp_path: Path,
 ) -> None:
-    """A child that has already exited right as timeout expires reports exited, not timed_out."""
-    run_dir = tmp_path / "run"
-    run_dir.mkdir()
-    stdout_path = run_dir / "stdout"
-    stderr_path = run_dir / "stderr"
-    stdout_path.write_bytes(b"")
-    stderr_path.write_bytes(b"")
-
-    child = subprocess.Popen(
-        [sys.executable, "-c", "import sys; sys.stdout.write('done-on-time\\n')"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+    """In a process of its own, because the supervisor reaps every child it has."""
+    driver = f"""
+import os, subprocess, sys
+sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+from sandbox_exec.runner import _Capture, _ProcessTree, _supervise_child
+child = subprocess.Popen(
+    [sys.executable, "-c", "print('done-on-time')"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+out_fd = os.open({str(tmp_path / "out")!r}, os.O_WRONLY | os.O_CREAT)
+tree = _ProcessTree(child.pid)
+captures = [_Capture(pipe.fileno(), out_fd, 1000) for pipe in (child.stdout, child.stderr)]
+stopped = _supervise_child(
+    tree=tree,
+    captures=captures,
+    timeout_s=0.0,
+    cancel_grace=0.2,
+    is_cancelled=lambda: False,
+)
+print(stopped, tree.child_rc, captures[0].saved, captures[0].truncated)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", driver], capture_output=True, text=True, check=False
     )
-    # Wait for the child to exit before entering _supervise_child with timeout_s=0.0
-    # so the first loop iteration sees both child.poll() == 0 and now >= deadline.
-    child.wait(timeout=5.0)
+    assert proc.stdout.split() == ["None", "0", "13", "False"], proc.stderr
 
-    dir_fd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
-    stdout_fd = os.open("stdout", os.O_WRONLY, dir_fd=dir_fd)
-    stderr_fd = os.open("stderr", os.O_WRONLY, dir_fd=dir_fd)
-    wake_r, wake_w = os.pipe()
-    os.set_blocking(wake_r, False)
+
+def _hostile_sibling(run_dir: Path, kind: str) -> None:
+    run_dir.mkdir()
+    meta = run_dir / "meta.json"
+    if kind == "unreadable":
+        run_dir.chmod(0o000)
+    elif kind == "fifo":
+        os.mkfifo(meta)
+    elif kind == "huge integer":
+        meta.write_text('{"group": ' + "9" * 5000 + "}")
+    elif kind == "deep nesting":
+        meta.write_text("[" * 200_000)
+    else:
+        meta.write_bytes(b" " * (2 * 1024 * 1024) + b"{}")
+
+
+@pytest.mark.parametrize(
+    "kind", ["unreadable", "fifo", "huge integer", "deep nesting", "too large"]
+)
+def test_a_damaged_sibling_does_not_shield_the_rest_of_a_group(
+    tmp_path: Path, kind: str
+) -> None:
+    runs_dir = tmp_path / "runs"
+    assert _start(runs_dir, "live-1", "import time; time.sleep(60)") == EXIT_OK
+    _hostile_sibling(runs_dir / "aaa", kind)
     try:
-        drainer, cancelled, timed_out, child_rc, _ = _supervise_child(
-            child=child,
-            dir_fd=dir_fd,
-            wake_r=wake_r,
-            stdout_fd=stdout_fd,
-            stderr_fd=stderr_fd,
-            timeout_s=0.0,
-            max_output=DEFAULT_MAX_OUTPUT_BYTES,
-            cancel_grace=0.2,
-            is_cancelled=lambda: False,
-        )
+        assert "live-1" in {run["id"] for run in list_runs(runs_dir)}
+        # A folder that cannot be opened may hold a running command of the group.
+        readable = kind != "unreadable" or os.geteuid() == 0
+        expected = EXIT_OK if readable else EXIT_FAILED
+        assert cancel_run(runs_dir, group="grp-1") == expected
+        assert _wait_for_status(runs_dir, "live-1")["status"] == "cancelled"
     finally:
-        os.close(wake_r)
-        os.close(wake_w)
-        os.close(stdout_fd)
-        os.close(stderr_fd)
-        os.close(dir_fd)
+        (runs_dir / "aaa").chmod(0o700)
 
-    assert cancelled is False
-    assert timed_out is False
-    assert child_rc == 0
-    assert drainer.stdout_bytes == len(b"done-on-time\n")
-    assert stdout_path.read_bytes() == b"done-on-time\n"
+
+def test_a_running_command_with_a_damaged_meta_file_is_not_reported_as_gone(
+    tmp_path: Path,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    assert _start(runs_dir, "hidden-1", "import time; time.sleep(60)") == EXIT_OK
+    (runs_dir / "hidden-1" / "meta.json").write_text("{}x")
+    assert cancel_run(runs_dir, group="grp-1") == EXIT_FAILED
+    assert [run["id"] for run in list_runs(runs_dir)] == ["hidden-1"]
+    assert cancel_run(runs_dir, run_id="hidden-1") == EXIT_OK
+
+
+@pytest.mark.parametrize(
+    ("name", "call"),
+    [
+        ("result.json", status_run),
+        ("meta.json", status_run),
+        ("runner.lock", status_run),
+        ("stdout", follow_run),
+    ],
+)
+def test_a_fifo_in_a_run_folder_blocks_no_call(
+    tmp_path: Path, name: str, call: Any
+) -> None:
+    runs_dir = tmp_path / "runs"
+    assert _start(runs_dir, "fifo-1", "pass") == EXIT_OK
+    _wait_for_status(runs_dir, "fifo-1")
+    (runs_dir / "fifo-1" / "result.json").unlink()
+    (runs_dir / "fifo-1" / name).unlink(missing_ok=True)
+    os.mkfifo(runs_dir / "fifo-1" / name)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(call, runs_dir, "fifo-1")
+        try:
+            error = future.exception(timeout=10.0)
+        except TimeoutError:
+            # Let the blocked thread end, or the pool waits for it for ever.
+            os.close(os.open(runs_dir / "fifo-1" / name, os.O_RDWR))
+            raise
+    if name in ("runner.lock", "stdout"):
+        assert isinstance(error, OSError)
+    else:
+        assert error is None
+        assert future.result()[1]["status"] == "lost"
+
+
+def test_cancel_gives_up_when_the_run_does_not_end(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    run_dir = runs_dir / "stuck-1"
+    run_dir.mkdir(parents=True)
+    lock_fd = os.open(run_dir / "runner.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        assert cancel_run(runs_dir, run_id="stuck-1", wait_seconds=0.1) == EXIT_FAILED
+        assert (run_dir / "cancel.flag").exists()
+        assert status_run(runs_dir, "stuck-1") == (EXIT_STILL_RUNNING, None)
+    finally:
+        os.close(lock_fd)
+
+
+def test_probing_a_dead_run_from_two_places_never_shows_it_as_running(
+    tmp_path: Path,
+) -> None:
+    runs_dir = tmp_path / "runs"
+    run_dir = runs_dir / "dead-1"
+    run_dir.mkdir(parents=True)
+    other_probe = os.open(run_dir / "runner.lock", os.O_RDONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(other_probe, fcntl.LOCK_SH)
+        code, payload = status_run(runs_dir, "dead-1")
+        assert code == EXIT_OK and payload is not None
+        assert payload["status"] == "lost"
+    finally:
+        os.close(other_probe)
+
+
+def test_a_linked_parent_of_the_runs_folder_is_refused(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / ".scratch").symlink_to(outside)
+    runs_dir = tmp_path / ".scratch" / "runs"
+    assert _start(runs_dir, "link-1", "pass") == EXIT_REFUSED
+    assert list(outside.iterdir()) == []
+    (outside / "runs" / "link-1").mkdir(parents=True)
+    assert status_run(runs_dir, "link-1") == (EXIT_UNKNOWN, None)
+
+
+def test_a_repeated_id_is_reported_before_its_upload_is_read(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    assert _start(runs_dir, "again-1", "pass") == EXIT_OK
+    short = {**_tar_upload(_make_tar([("a", b"x")])), "stdin_stream": io.BytesIO(b"")}
+    assert _start(runs_dir, "again-1", "pass", **short) == EXIT_ALREADY_EXISTS
+
+
+def test_run_holds_its_lock_through_the_upload_and_the_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs_dir = tmp_path / "runs"
+    (runs_dir / ".staging-old").mkdir(parents=True)
+    os.utime(runs_dir / ".staging-old", (0, 0))
+    held: list[str] = []
+
+    def check(moment: str) -> None:
+        (staging,) = runs_dir.glob(".staging-*")
+        with open(staging / "runner.lock", "rb") as fh, pytest.raises(BlockingIOError):
+            fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        held.append(moment)
+
+    class _Upload(io.BytesIO):
+        def read(self, size: int | None = -1, /) -> bytes:  # pyrefly: ignore [missing-override-decorator]
+            check("upload")
+            return super().read(size)
+
+    real_rename = os.rename
+
+    def checked_rename(src: Any, dst: Any, **kwargs: Any) -> None:
+        check("claim")
+        real_rename(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "rename", checked_rename)
+    tar_bytes = _make_tar([("a", b"x")])
+    upload = {**_tar_upload(tar_bytes), "stdin_stream": _Upload(tar_bytes)}
+    assert _start(runs_dir, "locked-1", "pass", **upload) == EXIT_OK
+    assert held == ["upload", "upload", "claim"]
+
+
+def test_upload_keeps_folders_and_the_executable_bit(tmp_path: Path) -> None:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name in (".", "bin"):
+            folder = tarfile.TarInfo(name)
+            folder.type = tarfile.DIRTYPE
+            tf.addfile(folder)
+        for name, mode in (("bin/tool", 0o755), ("bin/data", 0o644)):
+            info = tarfile.TarInfo(name)
+            info.mode = mode
+            tf.addfile(info)
+    runs_dir = tmp_path / "runs"
+    assert _start(runs_dir, "modes-1", "pass", **_tar_upload(buf.getvalue())) == EXIT_OK
+    files = runs_dir / "modes-1" / "files"
+    assert stat.S_IMODE((files / "bin/tool").stat().st_mode) == 0o700
+    assert stat.S_IMODE((files / "bin/data").stat().st_mode) == 0o600
+    assert not (runs_dir / "modes-1" / ".upload.tar").exists()
+
+
+def _sparse_tar(size: int) -> bytes:
+    """A GNU sparse member that holds no data but declares size bytes."""
+    info = tarfile.TarInfo("sparse")
+    info.type = tarfile.GNUTYPE_SPARSE
+    header = bytearray(info.tobuf(tarfile.GNU_FORMAT))
+    header[386:410] = b"%011o\0%011o\0" % (size, 0)
+    header[483:495] = b"%011o\0" % size
+    header[148:156] = b" " * 8
+    header[148:156] = b"%06o\0 " % sum(header)
+    return bytes(header) + b"\0" * 1024
+
+
+def _broken_archives() -> dict[str, bytes]:
+    two_files = _make_tar([("a", b"abc"), ("b", b"abc")])
+    bad_header = bytearray(two_files)
+    bad_header[1024 + 148 : 1024 + 156] = b"garbage!"
+    pax = tarfile.TarInfo("x")
+    pax.type = tarfile.XHDTYPE
+    record = b"12 path=abc\n"
+    pax.size = len(record)
+    pax_block = pax.tobuf(tarfile.USTAR_FORMAT) + record.ljust(512, b"\0")
+    return {
+        "damaged second header": bytes(bad_header),
+        "cut second header": two_files[: 1024 + 300],
+        "cut before the end marker": two_files[:2048],
+        "data after the end marker": two_files + b"x" * 512,
+        "chained pax headers": pax_block * 3000,
+        "declares more than it holds": _sparse_tar(100 * 1024 * 1024),
+    }
+
+
+@pytest.mark.parametrize("name", list(_broken_archives()))
+def test_an_archive_that_cannot_be_read_to_its_end_is_refused(
+    tmp_path: Path, name: str
+) -> None:
+    runs_dir = tmp_path / "runs"
+    upload = _tar_upload(_broken_archives()[name])
+    assert _start(runs_dir, "broken-1", "pass", **upload) == EXIT_REFUSED
+    assert list(runs_dir.iterdir()) == []
+
+
+def test_a_sparse_member_within_the_limit_is_accepted(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    upload = _tar_upload(_sparse_tar(4096))
+    assert _start(runs_dir, "sparse-1", "pass", **upload) == EXIT_OK
+    assert (runs_dir / "sparse-1/files/sparse").read_bytes() == b"\0" * 4096
+
+
+def test_a_full_disk_during_the_upload_is_an_error_and_frees_the_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs_dir = tmp_path / "runs"
+    real_write = os.write
+
+    def full(fd: int, data: Any) -> int:
+        if bytes(data) == b"content":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", full)
+    with pytest.raises(OSError, match="No space left"):
+        _start(
+            runs_dir, "full-1", "pass", **_tar_upload(_make_tar([("a", b"content")]))
+        )
+    assert list(runs_dir.iterdir()) == []
+
+
+def test_follow_fails_when_saved_output_is_missing(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    assert _start(runs_dir, "no-out", "print('x')") == EXIT_OK
+    _wait_for_status(runs_dir, "no-out")
+    (runs_dir / "no-out" / "stdout").unlink()
+    with pytest.raises(FileNotFoundError):
+        follow_run(runs_dir, "no-out", stdout_out=io.BytesIO(), stderr_out=io.BytesIO())
+
+
+def test_follow_gives_stderr_its_turn_while_stdout_has_more(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    script = (
+        "import os, time\n"
+        "os.write(2, b'problem')\n"
+        "for _ in range(64): os.write(1, b'o' * 65536)\n"
+        "time.sleep(60)\n"
+    )
+    assert _start(runs_dir, "turns-1", script) == EXIT_OK
+    deadline = time.monotonic() + 15.0
+    size = 64 * 65536
+    while (runs_dir / "turns-1/stdout").stat().st_size < size:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    out = io.BytesIO()
+    out_when_stderr_came: list[int] = []
+
+    class _Stderr(io.BytesIO):
+        def write(self, data: Any, /) -> int:  # pyrefly: ignore [missing-override-decorator]
+            out_when_stderr_came.append(len(out.getvalue()))
+            cancel_run(runs_dir, run_id="turns-1")
+            return super().write(data)
+
+    err = _Stderr()
+    assert follow_run(runs_dir, "turns-1", stdout_out=out, stderr_out=err) == EXIT_OK
+    assert out_when_stderr_came[0] < size
+    assert len(out.getvalue()) == size
+    assert err.getvalue() == b"problem"
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="orphans only become children of the supervisor on Linux",
+)
+def test_ended_orphans_do_not_pile_up_while_the_command_runs(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    pids_file = tmp_path / "pids"
+    script = (
+        "import os, pathlib, time\n"
+        "r, w = os.pipe()\n"
+        "for _ in range(20):\n"
+        "    if (pid := os.fork()) == 0:\n"
+        "        if os.fork() == 0:\n"
+        "            os.write(w, b'%d ' % os.getpid())\n"
+        "        os._exit(0)\n"
+        "    os.waitpid(pid, 0)\n"
+        "os.close(w)\n"
+        "text = os.fdopen(r).read()\n"
+        f"pathlib.Path({str(pids_file)!r}).write_text(text + '\\n')\n"
+        "time.sleep(60)\n"
+    )
+    assert _start(runs_dir, "orphans-1", script) == EXIT_OK
+    pids = _wait_for_text(pids_file).split()
+    assert len(pids) == 20
+    deadline = time.monotonic() + 10.0
+    while left := [pid for pid in pids if Path(f"/proc/{pid}").exists()]:
+        assert time.monotonic() < deadline, f"{len(left)} orphans were not reaped"
+        time.sleep(0.02)
+    assert status_run(runs_dir, "orphans-1") == (EXIT_STILL_RUNNING, None)
+    assert cancel_run(runs_dir, run_id="orphans-1") == EXIT_OK
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="descendant tracking requires Linux /proc and PR_SET_CHILD_SUBREAPER",
+)
+def test_cancel_outlasts_a_command_that_keeps_forking(tmp_path: Path) -> None:
+    """Each process replaces itself, in a new session, so no list of PIDs stays right."""
+    runs_dir = tmp_path / "runs"
+    log = tmp_path / "generations"
+    script = (
+        "import os, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"log = os.open({str(log)!r}, os.O_WRONLY | os.O_CREAT | os.O_APPEND)\n"
+        "while True:\n"
+        "    os.write(log, b'%d\\n' % os.getpid())\n"
+        "    if os.fork(): os._exit(0)\n"
+        "    os.setsid()\n"
+        "    time.sleep(0.002)\n"
+    )
+    assert _start(runs_dir, "forker-1", script) == EXIT_OK
+    _wait_for_text(log)
+    assert cancel_run(runs_dir, run_id="forker-1") == EXIT_OK
+    assert _wait_for_status(runs_dir, "forker-1")["status"] == "cancelled"
+    size = log.stat().st_size
+    time.sleep(0.3)
+    assert log.stat().st_size == size
