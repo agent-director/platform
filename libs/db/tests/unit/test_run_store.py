@@ -73,7 +73,13 @@ _EVENT_ERROR: dict[str, Any] = {
     "nodes": ["step-a"],
     "exit_code": 1,
 }
-_TEN_EVENT_EXAMPLES: dict[RunEventType, dict[str, Any]] = {
+_PAUSE: dict[str, object] = {"pause_id": "pause-a" + "1" * 23, "kind": "question"}
+_OBJECT_REF: dict[str, object] = {
+    "key": "runs/run-a" + "1" * 23 + "/pause-0",
+    "mac": _MAC,
+    "size": 7,
+}
+_EVENT_EXAMPLES: dict[RunEventType, dict[str, Any]] = {
     RunEventType.run_started: {
         "request_mac": _MAC,
         "definitions": [
@@ -92,6 +98,14 @@ _TEN_EVENT_EXAMPLES: dict[RunEventType, dict[str, Any]] = {
     RunEventType.run_succeeded: {},
     RunEventType.run_failed: {"error": _EVENT_ERROR},
     RunEventType.run_cancelled: {"request_mac": _MAC},
+    RunEventType.run_paused: _PAUSE | {"prompt_ref": _OBJECT_REF},
+    RunEventType.run_resumed: _PAUSE
+    | {"verdict": "answered", "answer_ref": _OBJECT_REF},
+    RunEventType.run_pause_expired: _PAUSE,
+    RunEventType.run_pause_cancelled: _PAUSE,
+    RunEventType.run_killed: {
+        "error": {"code": "killed", "definitions": [], "nodes": ["a"]}
+    },
     RunEventType.step_started: {},
     RunEventType.step_succeeded: {"attempts": 1, "output_bytes": 42},
     RunEventType.step_failed: {
@@ -670,7 +684,9 @@ def test_run_event_free_text_fields_are_refused_by_orm_append_events_and_import(
     with _worker_engine(migrated_db) as engine, engine.begin() as conn:
         ensure_run(conn, identity)
 
-    bad_payload = _TEN_EVENT_EXAMPLES[event_type] | {forbidden_field: "secret-text"}
+    bad_payload = _event_example(event_type, identity.run_id) | {
+        forbidden_field: "secret-text"
+    }
 
     # 1. ORM insert refuses it.
     app = app_engine(migrated_db)
@@ -726,7 +742,16 @@ def test_run_event_free_text_fields_are_refused_by_orm_append_events_and_import(
     assert "secret-text" not in str(imp_exc.value)
 
 
-def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
+def _event_example(event_type: RunEventType, run_id: str) -> dict[str, Any]:
+    """The example of ``event_type`` whose stored objects belong to ``run_id``."""
+    ref = _OBJECT_REF | {"key": f"runs/{run_id}/pause-0"}
+    return {
+        name: ref if name in {"prompt_ref", "answer_ref"} else value
+        for name, value in _EVENT_EXAMPLES[event_type].items()
+    }
+
+
+def test_run_event_all_types_pass_orm_append_events_and_records_roundtrip(
     pg_server: Any,
     _migrated_template: Any,
     tmp_path: Path,
@@ -741,7 +766,7 @@ def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
             ensure_run(conn, run_orm)
             ensure_run(conn, run_core)
 
-        # ORM insert of all 10 event types.
+        # ORM insert of all event types.
         app = app_engine(source)
         try:
             with Session(app) as session:
@@ -754,7 +779,7 @@ def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
                             seq=seq,
                             event_type=et.value,
                             node_key="step-a/sub-1",
-                            payload=_TEN_EVENT_EXAMPLES[et],
+                            payload=_event_example(et, run_orm.run_id),
                             payload_object_key=f"runs/{run_orm.run_id}/detail-{seq:064x}",
                         )
                     )
@@ -762,7 +787,7 @@ def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
         finally:
             app.dispose()
 
-        # Core insert via append_events of all 10 event types as worker role
+        # Core insert via append_events of all event types as worker role
         # (ending with run.succeeded so the terminal status matches the final event).
         ordered_types = [
             *(
@@ -777,14 +802,16 @@ def test_run_event_all_ten_types_pass_orm_append_events_and_records_roundtrip(
                 seq=seq,
                 event_type=et,
                 node_key="step-a/sub-1",
-                payload=RUN_EVENT_PAYLOADS[et].model_validate(_TEN_EVENT_EXAMPLES[et]),
+                payload=RUN_EVENT_PAYLOADS[et].model_validate(
+                    _event_example(et, run_core.run_id)
+                ),
                 payload_object_key=f"runs/{run_core.run_id}/detail-{seq:064x}",
             )
             for seq, et in enumerate(ordered_types, start=1)
         ]
         with _worker_engine(source) as engine, engine.begin() as conn:
             res = append_events(conn, run_core.run_id, records, status="succeeded")
-            assert res == Written(inserted=10, last_seq=10)
+            assert res == Written(inserted=len(records), last_seq=len(records))
 
         # Export from source and import into target.
         signer = Signer(tmp_path)
@@ -1996,6 +2023,21 @@ def test_append_events_requires_matching_terminal_event(
         with eng.begin() as conn, pytest.raises(ValueError, match="terminal event"):
             append_events(conn, run_id, [cancel_ev], status="succeeded")
 
+        # A killed run is not a failed one, and a cancelled pause ends no run.
+        for wrong_status, wrong_type in (
+            ("failed", RunEventType.run_killed),
+            ("cancelled", RunEventType.run_pause_cancelled),
+        ):
+            wrong_ev = RunEventRecord(
+                seq=2,
+                event_type=wrong_type,
+                payload=RUN_EVENT_PAYLOADS[wrong_type].model_validate(
+                    _event_example(wrong_type, run_id)
+                ),
+            )
+            with eng.begin() as conn, pytest.raises(ValueError, match="terminal event"):
+                append_events(conn, run_id, [wrong_ev], status=wrong_status)
+
         # Trailing non-terminal event after a matching terminal event is refused.
         trailing_after_terminal = [
             RunEventRecord(
@@ -2031,10 +2073,12 @@ def test_append_events_requires_matching_terminal_event(
             assert run.ended_at is None
             assert [e.seq for e in list_events(conn, seeder.project_id, run_id)] == [1]
 
-        # Valid alternate terminal mappings: run.refused -> failed, run.cancelled -> cancelled.
+        # Valid alternate terminal mappings: run.refused -> failed,
+        # run.cancelled and run.killed -> cancelled.
         for terminal_status, terminal_type in (
             ("failed", RunEventType.run_refused),
             ("cancelled", RunEventType.run_cancelled),
+            ("cancelled", RunEventType.run_killed),
         ):
             alt = _make_identity(seeder)
             with eng.begin() as conn:
@@ -2043,7 +2087,7 @@ def test_append_events_requires_matching_terminal_event(
                     seq=1,
                     event_type=terminal_type,
                     payload=RUN_EVENT_PAYLOADS[terminal_type].model_validate(
-                        _TEN_EVENT_EXAMPLES[terminal_type]
+                        _event_example(terminal_type, alt.run_id)
                     ),
                 )
                 assert append_events(
@@ -3426,3 +3470,29 @@ def test_run_store_input_guards_partial_batch_atomicity_and_cursor_tiebreaker(
             session.rollback()
     finally:
         app.dispose()
+
+
+@pytest.mark.parametrize(
+    "event_type", [RunEventType.run_paused, RunEventType.run_resumed]
+)
+def test_append_events_rejects_cross_run_object_ref_on_pause_events(
+    migrated_db: DbEnv, event_type: RunEventType
+) -> None:
+    seeder = _Seeder(migrated_db)
+    identity = _make_identity(seeder)
+    other_run_id = make_id("run")
+    record = RunEventRecord(
+        seq=1,
+        event_type=event_type,
+        node_key="step-a",
+        payload=RUN_EVENT_PAYLOADS[event_type].model_validate(
+            _event_example(event_type, other_run_id)
+        ),
+    )
+
+    with _worker_engine(migrated_db) as eng:
+        with eng.begin() as conn:
+            ensure_run(conn, identity)
+        with eng.begin() as conn, pytest.raises(RowValidationError) as info:
+            append_events(conn, identity.run_id, [record])
+        assert other_run_id not in str(info.value)

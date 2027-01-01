@@ -142,7 +142,9 @@ _TERMINAL_EVENT_TYPES_FOR_STATUS: Final[dict[str, frozenset[str]]] = {
     "failed": frozenset(
         {RunEventType.run_failed.value, RunEventType.run_refused.value}
     ),
-    "cancelled": frozenset({RunEventType.run_cancelled.value}),
+    "cancelled": frozenset(
+        {RunEventType.run_cancelled.value, RunEventType.run_killed.value}
+    ),
 }
 
 # Lightweight table descriptors containing only the worker-writable columns, so

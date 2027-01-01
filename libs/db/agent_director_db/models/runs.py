@@ -161,9 +161,9 @@ class RunEvent(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
     contract, and ``UNIQUE (run_id, seq)`` rejects a duplicate. Write-time
     validation holds ``event_type`` and ``payload`` to ``RUN_EVENT_PAYLOADS``
     (``contracts.run_events``), ``node_key`` to a node path, and
-    ``payload_object_key`` to an object key of this run. A payload above the
-    inline cap or the encrypted detail of a failure is stored outside the
-    database and named by ``payload_object_key``.
+    ``payload_object_key`` and the objects that a payload names to object keys of
+    this run. A payload above the inline cap or the encrypted detail of a failure
+    is stored outside the database and named by ``payload_object_key``.
     """
 
     __tablename__ = "run_events"

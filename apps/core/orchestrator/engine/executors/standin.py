@@ -61,9 +61,12 @@ def _executor_error_result(detail: str) -> StepResult:
     )
 
 
-_OUTCOME_UNKNOWN_DETAIL: Final = (
-    "standin error code 'outcome_unknown' requires status 'unknown'"
-)
+_REFUSED_CODES: Final = {
+    RunErrorCode.outcome_unknown: (
+        "standin error code 'outcome_unknown' requires status 'unknown'"
+    ),
+    RunErrorCode.killed: "standin error code 'killed' is for a run, not for a step",
+}
 
 
 def _parse_error_code(raw_code: str) -> RunErrorCode | None:
@@ -81,8 +84,8 @@ def _build_failed_error(raw: object) -> tuple[RunError, str | None, bool]:
         code = _parse_error_code(raw)
         if code is None:
             return RunError(code=RunErrorCode.step_failed), raw, False
-        if code == RunErrorCode.outcome_unknown:
-            return _executor_error_pair(_OUTCOME_UNKNOWN_DETAIL)
+        if code in _REFUSED_CODES:
+            return _executor_error_pair(_REFUSED_CODES[code])
         return RunError(code=code), None, False
     if isinstance(raw, Mapping):
         raw_code = raw.get("code", RunErrorCode.step_failed.value)
@@ -93,8 +96,8 @@ def _build_failed_error(raw: object) -> tuple[RunError, str | None, bool]:
             return _executor_error_pair(
                 "standin error.code is not a known RunErrorCode"
             )
-        if code == RunErrorCode.outcome_unknown:
-            return _executor_error_pair(_OUTCOME_UNKNOWN_DETAIL)
+        if code in _REFUSED_CODES:
+            return _executor_error_pair(_REFUSED_CODES[code])
         raw_exit = raw.get("exit_code")
         exit_code: int | None = None
         if raw_exit is not None:
