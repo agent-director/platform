@@ -297,7 +297,7 @@ langfuse:
   enabled: true
   image:
     repository: docker.io/langfuse/langfuse
-    tag: "2.95.11@sha256:85c278dcab96c15db94191a5c1664f85aba2d7fb6771a00e99681c902c4b7015"
+    tag: "4.101.0@sha256:4992628a2ba61e49224819c66a7de2aac7a0c7255ee51e1023ee492480ca0a47"
   service:
     port: 3000
 
