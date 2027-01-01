@@ -319,7 +319,7 @@ The event type is stored beside the payload and is not part of it. `RUN_EVENT_PA
 | `run.paused` | `pause_id`, `kind`; `prompt_ref`, the encrypted prompt |
 | `run.resumed` | `pause_id`, `kind`, `verdict`, which must be one that this kind allows; `answer_ref`, the encrypted answer |
 | `run.pause_expired`, `run.pause_cancelled` | `pause_id`, `kind` |
-| `run.killed` | `error`, always with the code `killed`; its `nodes` are the steps that were running |
+| `run.killed` | `error`, always with the code `killed`; its `nodes` are the steps that were running, at most the first 20 |
 | `run.succeeded`, `step.started`, `step.skipped` | none |
 | `step.succeeded` | `attempts`, `output_bytes` |
 | `step.failed` | `attempts`, `output_bytes`, `error` |
@@ -401,12 +401,13 @@ Build a payload with its constructor or `model_validate`. `model_construct` and 
 
 `PauseStatus` is `open`, `answered`, `cancelled`, `expired` or `interrupted`.
 
-- **Validation:** `PausePrompt` and `PauseAnswer` are unions told apart by `kind`. Validate them with `PAUSE_PROMPT_ADAPTER` and `PAUSE_ANSWER_ADAPTER`. A `TypeAdapter` of your own, or a plain model that holds a union, shows the rejected input in the text of its errors. `errors()` and `json()` always hold it, so do not log or send them. The error for an unknown field does not name it.
+- **Validation:** `PausePrompt` and `PauseAnswer` are unions told apart by `kind`. Validate them with `PAUSE_PROMPT_ADAPTER` and `PAUSE_ANSWER_ADAPTER`. A `TypeAdapter` of your own, or a plain model that holds a union, shows the rejected input in the text of its errors. `errors()` and `json()` always hold it, so do not log or send them. The error for an unknown field does not name it. `repr` shows no text of a prompt or an answer.
+- **Stored objects:** `artifact_ref`, `plan_ref` and `annotations_ref` can name any stored object, because a prompt or an answer does not know its run. Whoever accepts or loads one must check that the object belongs to the run or the project.
 - **Strictness:** the models are frozen, refuse unknown fields and convert nothing: `"true"` and `1` are no booleans, and a `Decimal` is no number. `choices` is a list or a tuple. An integer—and any whole-number float—lies between `-(2^53 - 1)` and `2^53 - 1`, and a number is finite.
-- **Text** has 1 to 1,024 characters (`MAX_PAUSE_TEXT_LENGTH`) and is stored in Unicode form NFC. Line breaks, control, zero-width and bidirectional characters, and blanks at the start or end are refused. A question has at most 32 choices (`MAX_PAUSE_CHOICES`), all different.
+- **Text** has 1 to 1,024 characters (`MAX_PAUSE_TEXT_LENGTH`) and is stored in Unicode form NFC. Line breaks, control, zero-width and bidirectional characters, and blanks at the start or end are refused, and so is a text that is itself a URL with a user name or password. A question has at most 32 choices (`MAX_PAUSE_CHOICES`), all different.
 - **An answer against its prompt:** a `QuestionAnswer` alone does not know the declared type. `validate_pause_answer(prompt, answer)` checks the kind, the type or choice, and that a permission decision names the request and envelope that were shown.
 - **Verdicts:** `pause_answer_verdict(answer)` returns a `PauseAnswerVerdict`, the only part of an answer that an event may hold. For a question it is `answered`. `PAUSE_KIND_VERDICTS` lists the verdicts of each kind.
-- **Hash:** `hash_pause_answer(answer)` is the SHA-256 of the answer's RFC 8785 canonical JSON with the domain separator `ad-pause-v1` (`PAUSE_ANSWER_HASH_DOMAIN`). It does not cover the pause, so compare it together with the pause id. It has no key, so a short answer can be guessed from it: keep it out of events and logs.
+- **Hash:** `hash_pause_answer(answer)` is the SHA-256 of the answer's RFC 8785 canonical JSON, without fields that are not set, with the domain separator `ad-pause-v1` (`PAUSE_ANSWER_HASH_DOMAIN`). A later release can compare a stored hash, so a new field of an answer must default to `None`. It does not cover the pause, so compare it together with the pause id. It has no key, so a short answer can be guessed from it: keep it out of events and logs.
 
 `PauseId` is `pause-<cuid2>`. The prefix is not in `contracts.uids` yet, because registering one changes the database's checks.
 

@@ -2058,10 +2058,12 @@ def test_append_events_requires_matching_terminal_event(
             assert run.ended_at is None
             assert [e.seq for e in list_events(conn, seeder.project_id, run_id)] == [1]
 
-        # Valid alternate terminal mappings: run.refused -> failed, run.cancelled -> cancelled.
+        # Valid alternate terminal mappings: run.refused -> failed,
+        # run.cancelled and run.killed -> cancelled.
         for terminal_status, terminal_type in (
             ("failed", RunEventType.run_refused),
             ("cancelled", RunEventType.run_cancelled),
+            ("cancelled", RunEventType.run_killed),
         ):
             alt = _make_identity(seeder)
             with eng.begin() as conn:

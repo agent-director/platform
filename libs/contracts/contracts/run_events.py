@@ -49,6 +49,7 @@ from contracts.pauses import (
     PauseAnswerVerdict,
     PauseId,
     PauseKind,
+    _Ref,
 )
 from contracts.run_types import (
     _OBJECT_MAC,
@@ -668,7 +669,7 @@ def _require_run_object(ref: ObjectRef) -> ObjectRef:
 
 # The schema states the patterns, which the validators of `ObjectRef` do not export.
 _RunObjectRef = Annotated[
-    ObjectRef,
+    _Ref,
     AfterValidator(_require_run_object),
     WithJsonSchema(
         {
@@ -896,8 +897,8 @@ class RunPauseCancelledPayload(_PausePayload):
 class RunKilledPayload(_EventPayload):
     """An operator ended the run at once, without waiting for its steps.
 
-    The code is always `killed`. `error.nodes` are the steps that were running, whose
-    outside actions may or may not have happened.
+    The code is always `killed`. `error.nodes` are the steps that were running, at most
+    the first 20. Their outside actions may or may not have happened.
     """
 
     error: RunError

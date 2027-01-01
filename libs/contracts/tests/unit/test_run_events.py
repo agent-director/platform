@@ -2777,6 +2777,9 @@ def test_a_refused_type_name_is_not_in_the_error() -> None:
         (RunEventType.step_failed, {"output_bytes": _MARKER}),
         (RunEventType.turn_finished, {"turn": _MARKER}),
         (RunEventType.step_started, {"extra": _MARKER}),
+        (RunEventType.run_paused, {"extra": _MARKER}),
+        (RunEventType.run_resumed, {"verdict": _MARKER}),
+        (RunEventType.run_killed, {"extra": _MARKER}),
     ],
     ids=repr,
 )

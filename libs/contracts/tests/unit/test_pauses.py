@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable
 from decimal import Decimal
 from fractions import Fraction
+from types import SimpleNamespace
 from typing import Any, get_args
 
 import pytest
@@ -43,7 +44,6 @@ from contracts.pauses import (
     validate_pause_answer,
 )
 from contracts.run_events import (
-    RUN_EVENT_PAYLOADS,
     RunErrorCode,
     RunEventType,
     validate_event_payload,
@@ -123,6 +123,7 @@ _HIDDEN = [
     "\x7f",
     "\xad",
     "\u061c",
+    "\u180e",
     "\u200b",
     "\u200d",
     "\u200e",
@@ -135,11 +136,14 @@ _HIDDEN = [
     "\u2060",
     "\u2066",
     "\u2069",
+    "\u206f",
     "\u2800",
     "\ufeff",
     "\ud800",
     "\udfff",
+    "\U000e0000",
     "\U000e0041",
+    "\U000e007f",
 ]
 
 
@@ -372,11 +376,21 @@ def test_text_refuses_characters_that_do_not_show(field: str, character: str) ->
         assert "ab" + character not in str(info.value)
 
 
+def test_run_events_drops_the_same_invisible_characters() -> None:
+    assert run_events._INVISIBLE is INVISIBLE
+
+
+def test_the_limits_are_the_documented_ones() -> None:
+    assert (MAX_PAUSE_TEXT_LENGTH, MAX_PAUSE_CHOICES) == (1024, 32)
+
+
 @pytest.mark.parametrize("field", _TEXT_FIELDS)
 def test_text_has_limits_and_must_say_something(field: str) -> None:
     build = _TEXT_FIELDS[field]
     build("x" * MAX_PAUSE_TEXT_LENGTH)
     build("Größe: 日本 😀?")
+    # Two characters each until they are normalized to one.
+    build("e\u0301" * MAX_PAUSE_TEXT_LENGTH)
     for bad in (
         "",
         " ",
@@ -387,31 +401,6 @@ def test_text_has_limits_and_must_say_something(field: str) -> None:
     ):
         with pytest.raises(ValidationError):
             build(bad)
-
-
-def test_every_character_that_run_events_drops_is_refused() -> None:
-    assert run_events._INVISIBLE is INVISIBLE
-    # Boundary code points of every range in contracts.text.INVISIBLE.
-    boundaries = (
-        "\xad",
-        "\u061c",
-        "\u180e",
-        "\u200b",
-        "\u200f",
-        "\u202a",
-        "\u202e",
-        "\u2060",
-        "\u206f",
-        "\ufeff",
-        "\ud800",
-        "\udfff",
-        "\U000e0000",
-        "\U000e007f",
-    )
-    for character in boundaries:
-        assert INVISIBLE.fullmatch(character) is not None
-        with pytest.raises(ValidationError):
-            QuestionAnswer(value=f"a{character}b")
 
 
 # Questions
@@ -451,6 +440,16 @@ def test_choices_are_a_list_or_a_tuple(choices: object) -> None:
     for good in (["b", "a"], ("b", "a")):
         prompt = QuestionPrompt.model_validate(fields | {"choices": good})
         assert prompt.choices == ("b", "a")
+
+
+def test_the_number_of_choices_is_checked_before_the_choices() -> None:
+    fields = {"question": "q", "answer_type": "choice"}
+    most = [f"c{i}" for i in range(MAX_PAUSE_CHOICES)]
+    prompt = QuestionPrompt.model_validate(fields | {"choices": most})
+    assert prompt.choices == tuple(most)
+    with pytest.raises(ValidationError, match="at most 32 choices") as info:
+        QuestionPrompt.model_validate(fields | {"choices": [1] * 1000})
+    assert info.value.error_count() == 1
 
 
 @pytest.mark.parametrize(
@@ -502,8 +501,18 @@ def test_a_question_answer_refuses_other_values(value: object) -> None:
         QuestionAnswer.model_validate({"value": value})
 
 
-def test_the_text_of_an_answer_is_not_in_its_repr() -> None:
-    assert "zz-marker" not in repr(QuestionAnswer(value="zz-marker"))
+@pytest.mark.parametrize("field", _TEXT_FIELDS)
+def test_repr_shows_no_text_of_a_prompt_or_an_answer(field: str) -> None:
+    value = _TEXT_FIELDS[field]("zz-marker")
+    assert "zz-marker" not in repr(value)
+    assert "zz-marker" not in str(value)
+
+
+@pytest.mark.parametrize("kind", [k for k in PauseKind if k != PauseKind.question])
+def test_repr_shows_no_summary(kind: PauseKind) -> None:
+    model, fields = _PROMPT_EXAMPLES[kind]
+    value = model.model_validate(fields | {"summary": "zz-marker"})
+    assert "zz-marker" not in repr(value)
 
 
 @pytest.mark.parametrize(
@@ -594,26 +603,53 @@ def test_every_closed_answer_value_has_a_verdict_of_its_kind() -> None:
         assert PAUSE_KIND_VERDICTS[kind] == verdicts
         seen |= verdicts
     assert seen == set(PauseAnswerVerdict)
+    writable: Any = PAUSE_KIND_VERDICTS
+    with pytest.raises(TypeError):
+        writable[PauseKind.question] = frozenset()
 
 
 # Hashing
+
+# A hash is stored and compared weeks later, so these must survive every release.
+_ANSWER_DIGESTS = {
+    PauseKind.question: (
+        "fd56327950f34a009a610110d69f6e454bc9abcc051f0f34c436eb46a233fbde"
+    ),
+    PauseKind.permission_decision: (
+        "6f9a58ec8d7bb9e0d29e81505cc79c3ba604f86afa9dcdab8ddf4fecabb69c22"
+    ),
+    PauseKind.artifact_approval: (
+        "c78d664cb007837c1ca98b4a261b9f36a0bc9272bbd7d4647f99c1ae465521d0"
+    ),
+    PauseKind.plan_approval: (
+        "3650fa29ab175a08c696bd6bd6706df1ac643aa14058dfba555befbf3966d6c6"
+    ),
+    PauseKind.outcome_unknown: (
+        "9926c415f414956e5c770612ed03ae0c430de7191f3555d5dd79f811a6241e53"
+    ),
+    PauseKind.operator_pause: (
+        "048b07a0e785d50c79d34330131f50e50241c84b3ca2f486404646f0c60a6aea"
+    ),
+}
 
 
 def test_the_hash_is_domain_separated_sha256_of_canonical_json() -> None:
     assert PAUSE_ANSWER_HASH_DOMAIN == "ad-pause-v1"
     answer = ArtifactApprovalAnswer(verdict="approved")
-    canonical = (
-        b'{"annotations_ref":null,"kind":"artifact_approval","verdict":"approved"}'
-    )
+    canonical = b'{"kind":"artifact_approval","verdict":"approved"}'
     expected = hashlib.sha256(b"ad-pause-v1\0" + canonical).hexdigest()
     assert hash_pause_answer(answer) == expected
-    assert hash_pause_answer(answer) != hashlib.sha256(canonical).hexdigest()
-    other = hashlib.sha256(b"ad-perm-v1\0" + canonical).hexdigest()
-    assert hash_pause_answer(answer) != other
+
+
+@pytest.mark.parametrize("kind", _ANSWER_DIGESTS)
+def test_the_hash_of_a_stored_answer_never_changes(kind: PauseKind) -> None:
+    model, fields = _ANSWER_EXAMPLES[kind]
+    answer: Any = model.model_validate(fields)
+    assert hash_pause_answer(answer) == _ANSWER_DIGESTS[kind]
 
 
 def test_the_hash_ignores_key_order_and_how_the_answer_was_built() -> None:
-    model, fields = _ANSWER_EXAMPLES[PauseKind.permission_decision]
+    _, fields = _ANSWER_EXAMPLES[PauseKind.permission_decision]
     example = {"kind": "permission_decision"} | fields
     reordered = dict(reversed(example.items()))
     hashes = {
@@ -622,7 +658,6 @@ def test_the_hash_ignores_key_order_and_how_the_answer_was_built() -> None:
         hash_pause_answer(_ANSWERS.validate_json(json.dumps(reordered))),
         hash_pause_answer(PermissionDecisionAnswer.model_validate(fields)),
     }
-    assert model is PermissionDecisionAnswer
     assert len(hashes) == 1
     assert re.fullmatch(r"[0-9a-f]{64}", hashes.pop())
 
@@ -661,6 +696,7 @@ def test_an_answer_that_skipped_validation_is_not_hashed() -> None:
         mutated_model_extra, "__pydantic_extra__", {"zz_extra_7391": "zz-marker"}
     )
     bad_verdict: Any = "zz-marker"
+    other_kind: Any = PauseKind.artifact_approval
     forged_answers: list[Any] = [
         PlanApprovalAnswer(verdict="approved").model_copy(
             update={"verdict": bad_verdict}
@@ -668,6 +704,9 @@ def test_an_answer_that_skipped_validation_is_not_hashed() -> None:
         PlanApprovalAnswer.model_construct(
             kind=PauseKind.plan_approval, verdict=bad_verdict
         ),
+        PlanApprovalAnswer.model_construct(kind=bad_verdict, verdict="approved"),
+        # A kind of another model, whose fields would fit.
+        PlanApprovalAnswer.model_construct(kind=other_kind, verdict="approved"),
         mutated_extra,
         mutated_model_extra,
         QuestionAnswer.model_construct(kind=PauseKind.question, value=float("nan")),
@@ -683,6 +722,27 @@ def test_an_answer_that_skipped_validation_is_not_hashed() -> None:
                 check(forged)
             assert "zz-marker" not in str(info.value)
             assert "7391" not in str(info.value)
+
+
+@pytest.mark.parametrize("adapter", [_PROMPTS, _ANSWERS])
+@pytest.mark.parametrize(
+    "value", [SimpleNamespace(kind="zz-marker"), "zz-marker", None], ids=repr
+)
+def test_an_adapter_refuses_other_objects_without_showing_them(
+    adapter: Any, value: object
+) -> None:
+    with pytest.raises(ValidationError, match="unknown pause kind") as info:
+        adapter.validate_python(value)
+    assert "zz-marker" not in str(info.value)
+
+
+def test_a_changed_object_ref_of_a_prompt_is_refused() -> None:
+    ref = ObjectRef(key="runs/a", mac="k:" + _SHA, size=1)
+    prompt = PlanApprovalPrompt(summary="s", plan_ref=ref)
+    object.__setattr__(prompt.plan_ref, "key", "../zz-marker")
+    with pytest.raises(ValidationError) as info:
+        validate_pause_answer(prompt, PlanApprovalAnswer(verdict="approved"))
+    assert "zz-marker" not in str(info.value)
 
 
 def test_validate_pause_answer_rejects_unvalidated_models() -> None:
@@ -716,37 +776,17 @@ _EVENTS: dict[RunEventType, dict[str, Any]] = {
 }
 
 
-def test_the_new_event_types_and_the_new_error_code_have_their_names() -> None:
-    assert [event.value for event in _EVENTS] == [
-        "run.paused",
-        "run.resumed",
-        "run.pause_expired",
-        "run.pause_cancelled",
-        "run.killed",
-    ]
-    assert RunErrorCode.killed.value == "killed"
-
-
-@pytest.mark.parametrize("event_type", _EVENTS)
-def test_a_pause_event_round_trips_and_refuses_free_text(
-    event_type: RunEventType,
-) -> None:
-    example = _EVENTS[event_type]
-    payload = validate_event_payload(event_type, example)
-    assert type(payload) is RUN_EVENT_PAYLOADS[event_type]
-    assert payload.model_dump(mode="json", exclude_none=True) == example
-    for name in ("message", "reason", "prompt", "answer", "value"):
-        with pytest.raises(ValidationError) as info:
-            validate_event_payload(event_type, example | {name: "zz-marker"})
-        assert "zz-marker" not in str(info.value)
-
-
 @pytest.mark.parametrize("event_type", [e for e in _EVENTS if e != "run.killed"])
 @pytest.mark.parametrize(
     "change",
     [
         {"pause_id": "run-" + _BODY},
         {"pause_id": "zz-marker"},
+        {"pause_id": "pause-zz-marker"},
+        {"pause_id": "pause-" + _BODY[:-1]},
+        {"pause_id": "pause-" + _BODY + "1"},
+        {"pause_id": "pause-" + _BODY.upper()},
+        {"pause_id": "pause-1" + _BODY[1:]},
         {"pause_id": None},
         {"kind": "zz-marker"},
     ],
@@ -780,6 +820,7 @@ def test_the_object_of_a_pause_event_is_an_optional_run_object(
         {"size": "7"},
         {"size": -1},
         {"note": "zz-marker"},
+        {"zz-marker": 1},
     ):
         with pytest.raises(ValidationError) as info:
             validate_event_payload(event_type, example | {field: _REF | change})

@@ -11,10 +11,14 @@ validation errors does not show the input. Validate a union with
 ``PAUSE_PROMPT_ADAPTER`` or ``PAUSE_ANSWER_ADAPTER``: a plain ``TypeAdapter`` shows the
 input, because only the outermost type decides. ``ValidationError.errors()`` always
 holds it. An unknown field is refused without its name, which can be private too.
+
+An ``ObjectRef`` in a prompt or an answer can name any stored object. Whoever accepts or
+loads one checks that the object belongs to the run or the project.
 """
 
 import math
 from collections.abc import Collection, Mapping
+from dataclasses import asdict
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, Self
@@ -75,8 +79,9 @@ class PauseKind(StrEnum):
 class PauseStatus(StrEnum):
     """Where a pause stands. Every status but ``open`` is final.
 
-    ``cancelled`` means that the run was cancelled or killed while it waited, and
-    ``interrupted`` that it was open when a backup was restored.
+    ``cancelled`` means that the pause was withdrawn: the run was cancelled or killed
+    while it waited, or an operator's pause could not be delivered to it.
+    ``interrupted`` means that the pause was open when a backup was restored.
     """
 
     open = "open"
@@ -135,17 +140,20 @@ PAUSE_KIND_VERDICTS: Final[Mapping[PauseKind, frozenset[PauseAnswerVerdict]]] = 
 
 
 def _check_text(value: str) -> str:
-    if len(value) > MAX_PAUSE_TEXT_LENGTH * 4:
-        raise ValueError(f"must be between 1 and {MAX_PAUSE_TEXT_LENGTH} characters")
-    if INVISIBLE.search(value) is not None:
+    text = _validate_visible_text(value, max_length=MAX_PAUSE_TEXT_LENGTH)
+    # The call above refuses these too. This keeps them out if its rule ever changes.
+    if INVISIBLE.search(text) is not None:
         raise ValueError("must not contain control or invisible characters")
-    return _validate_visible_text(value, max_length=MAX_PAUSE_TEXT_LENGTH)
+    return text
 
 
-def _require_list(value: object) -> object:
+def _require_choice_list(value: object) -> object:
     # Without this, Pydantic also takes a set, whose order changes between processes.
     if not isinstance(value, (list, tuple)):
         raise ValueError("must be a list or a tuple")  # noqa: TRY004 -- Pydantic turns ValueError into ValidationError
+    # `max_length` stops only at valid items, and each invalid one is an error.
+    if len(value) > MAX_PAUSE_CHOICES:
+        raise ValueError(f"must have at most {MAX_PAUSE_CHOICES} choices")
     return value
 
 
@@ -176,6 +184,9 @@ def _refuse_unknown_fields(data: object, known: Collection[str]) -> None:
 
 
 def _check_ref_fields(value: object) -> object:
+    # Pydantic takes an instance of a dataclass as it is, even one that was changed.
+    if isinstance(value, ObjectRef):
+        return asdict(value)
     _refuse_unknown_fields(value, ObjectRef.__dataclass_fields__)
     return value
 
@@ -185,7 +196,7 @@ _Ref = Annotated[ObjectRef, BeforeValidator(_check_ref_fields)]
 
 
 class _PauseModel(GuardedModel):
-    # With "always", an instance that skipped validation is checked before it is hashed.
+    # With "always", an adapter also checks an instance that skipped validation.
     model_config = ConfigDict(
         extra="forbid",
         frozen=True,
@@ -233,13 +244,13 @@ class QuestionPrompt(_PauseModel):
     """
 
     kind: Literal[PauseKind.question] = PauseKind.question
-    question: _Text
+    question: _Text = Field(repr=False)
     answer_type: Literal["text", "boolean", "integer", "number", "choice"]
     # A stored prompt holds a list. The items are still strict.
     choices: Annotated[
         tuple[_Text, ...],
-        Field(strict=False, max_length=MAX_PAUSE_CHOICES),
-        BeforeValidator(_require_list),
+        Field(strict=False, max_length=MAX_PAUSE_CHOICES, repr=False),
+        BeforeValidator(_require_choice_list),
     ] = ()
 
     @model_validator(mode="after")
@@ -255,7 +266,7 @@ class PermissionDecisionPrompt(_PauseModel):
     """A request to approve one frozen action envelope (ADR 018)."""
 
     kind: Literal[PauseKind.permission_decision] = PauseKind.permission_decision
-    summary: _Text
+    summary: _Text = Field(repr=False)
     permission_request_id: PermissionRequestId
     envelope_sha256: Sha256Hex
 
@@ -264,7 +275,7 @@ class ArtifactApprovalPrompt(_PauseModel):
     """A request to review an artifact."""
 
     kind: Literal[PauseKind.artifact_approval] = PauseKind.artifact_approval
-    summary: _Text
+    summary: _Text = Field(repr=False)
     artifact_id: ArtifactId
     artifact_ref: _Ref
 
@@ -273,7 +284,7 @@ class PlanApprovalPrompt(_PauseModel):
     """A request to approve a plan before the run carries it out."""
 
     kind: Literal[PauseKind.plan_approval] = PauseKind.plan_approval
-    summary: _Text
+    summary: _Text = Field(repr=False)
     plan_ref: _Ref
 
 
@@ -281,14 +292,14 @@ class OutcomeUnknownPrompt(_PauseModel):
     """A request to find out whether a step's outside action happened."""
 
     kind: Literal[PauseKind.outcome_unknown] = PauseKind.outcome_unknown
-    summary: _Text
+    summary: _Text = Field(repr=False)
 
 
 class OperatorPausePrompt(_PauseModel):
     """A pause that an operator asked for."""
 
     kind: Literal[PauseKind.operator_pause] = PauseKind.operator_pause
-    summary: _Text | None = None
+    summary: _Text | None = Field(default=None, repr=False)
 
 
 # Answers
@@ -345,11 +356,15 @@ class OperatorResumeAnswer(_PauseModel):
 
 def _check_kind(value: object) -> object:
     # Pydantic's own error for an unknown tag repeats the tag.
-    if isinstance(value, Mapping):
-        try:
-            PauseKind(value.get("kind"))
-        except ValueError:
-            raise ValueError("missing or unknown pause kind") from None
+    kind = (
+        value.get("kind")
+        if isinstance(value, Mapping)
+        else getattr(value, "kind", None)
+    )
+    try:
+        PauseKind(kind)
+    except ValueError:
+        raise ValueError("missing or unknown pause kind") from None
     return value
 
 
@@ -402,37 +417,16 @@ def _matches_question(prompt: QuestionPrompt, value: bool | float | str) -> bool
     return isinstance(value, int if prompt.answer_type == "integer" else (int, float))
 
 
-def _dump_for_revalidation(value: object) -> object:
-    if isinstance(value, _PauseModel):
-        raw: dict[str, object] = value.model_dump(mode="python", warnings=False)
-        extras = (
-            (value.__dict__, value.model_extra)
-            if value.model_extra
-            else (value.__dict__,)
-        )
-        for source in extras:
-            for key, item in source.items():
-                if key not in raw:
-                    raw[key] = item
-        return raw
-    return value
-
-
 def validate_pause_answer(prompt: PausePrompt, answer: PauseAnswer) -> None:
     """Raise ``ValueError`` unless ``answer`` is an answer to ``prompt``.
 
-    Both ``prompt`` and ``answer`` are revalidated from their fields so instances
-    that skipped validation cannot pass. The kinds must match, a question's answer
-    must have the declared type or be one of the choices, and a permission decision
-    must name the request and the envelope that the prompt showed. No message
-    repeats a value.
+    Both are validated again, so an instance that skipped validation cannot pass. The
+    kinds must match, a question's answer must have the declared type or be one of the
+    choices, and a permission decision must name the request and the envelope that the
+    prompt showed. No message repeats a value.
     """
-    checked_prompt = PAUSE_PROMPT_ADAPTER.validate_python(
-        _dump_for_revalidation(prompt)
-    )
-    checked_answer = PAUSE_ANSWER_ADAPTER.validate_python(
-        _dump_for_revalidation(answer)
-    )
+    checked_prompt = PAUSE_PROMPT_ADAPTER.validate_python(prompt)
+    checked_answer = PAUSE_ANSWER_ADAPTER.validate_python(answer)
     if checked_prompt.kind != checked_answer.kind:
         raise ValueError("the answer is for a pause of another kind")
     if isinstance(checked_prompt, QuestionPrompt) and isinstance(
@@ -451,7 +445,7 @@ def validate_pause_answer(prompt: PausePrompt, answer: PauseAnswer) -> None:
 
 def pause_answer_verdict(answer: PauseAnswer) -> PauseAnswerVerdict:
     """Return what ``answer`` decided, which is safe to store in an event."""
-    checked = PAUSE_ANSWER_ADAPTER.validate_python(_dump_for_revalidation(answer))
+    checked = PAUSE_ANSWER_ADAPTER.validate_python(answer)
     if isinstance(checked, QuestionAnswer):
         return PauseAnswerVerdict.answered
     if isinstance(checked, OutcomeUnknownAnswer):
@@ -464,11 +458,13 @@ def pause_answer_verdict(answer: PauseAnswer) -> PauseAnswerVerdict:
 def hash_pause_answer(answer: PauseAnswer) -> str:
     """Return the domain-separated SHA-256 hex digest of ``answer``.
 
-    The hash covers the RFC 8785 canonical JSON of every field, unset ones as ``null``,
-    but not the pause, so compare it only together with the pause's id. The number 1
-    and the number 1.0 are the same in that form. The hash has no key: whoever sees the
-    hash of a short answer can guess the answer, so keep it out of events and logs.
+    The hash covers the RFC 8785 canonical JSON of every field that is not ``None``, but
+    not the pause, so compare it only together with the pause's id. The number 1 and the
+    number 1.0 are the same in that form. Hashes are stored and compared by later
+    releases, so a new field of an answer must default to ``None``. The hash has no key:
+    whoever sees the hash of a short answer can guess the answer, so keep it out of
+    events and logs.
     """
-    checked = PAUSE_ANSWER_ADAPTER.validate_python(_dump_for_revalidation(answer))
-    canonical = canonical_jcs(checked.model_dump(mode="json"))
+    checked = PAUSE_ANSWER_ADAPTER.validate_python(answer)
+    canonical = canonical_jcs(checked.model_dump(mode="json", exclude_none=True))
     return _domain_sha256(PAUSE_ANSWER_HASH_DOMAIN, canonical)
