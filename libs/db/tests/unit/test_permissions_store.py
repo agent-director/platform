@@ -975,7 +975,11 @@ def test_grant_lifecycle_decide_permission_request_approve_deny_and_ongoing(
                 request_id=ask2.permission_request_id,
                 outcome="approved",
                 reason="grant it",
-                create_ongoing_grant=GrantSpec(targets=(_DEFAULT_TARGET,)),
+                create_ongoing_grant=GrantSpec(
+                    targets=(_DEFAULT_TARGET,),
+                    limits=None,
+                    expires_at=None,
+                ),
             )
             assert res2.request.status == "approved"
             assert res2.grant is not None
@@ -1003,7 +1007,9 @@ def test_grant_lifecycle_decide_permission_request_approve_deny_and_ongoing(
                 outcome="approved",
                 reason="widen via request",
                 create_ongoing_grant=GrantSpec(
-                    targets=(_DEFAULT_TARGET, _OTHER_TARGET)
+                    targets=(_DEFAULT_TARGET, _OTHER_TARGET),
+                    limits=None,
+                    expires_at=None,
                 ),
             )
             assert res3.grant is not None
@@ -1071,7 +1077,11 @@ def test_grant_lifecycle_decide_permission_request_approve_deny_and_ongoing(
                 request_id=strict_req_id,
                 outcome="approved",
                 reason="cannot grant strictly gated",
-                create_ongoing_grant=GrantSpec(targets=(_DEFAULT_TARGET,)),
+                create_ongoing_grant=GrantSpec(
+                    targets=(_DEFAULT_TARGET,),
+                    limits=None,
+                    expires_at=None,
+                ),
             )
     finally:
         engine.dispose()
@@ -1109,6 +1119,7 @@ def _bad_actors(w: StoreWorld) -> list[PermissionActor]:
             identity_id=w.owner_identity_id,
         ),
         PermissionActor("human", w.owner_id, IdentitySurface.tailscale, verified=True),
+        _human_actor(w.owner_id, ceiling=_ADMIN_CEILING),
         PermissionActor(
             "human", w.owner_id, IdentitySurface.break_glass, verified=True
         ),
@@ -1157,6 +1168,8 @@ def test_authority_rejects_invalid_actors_on_create_widen_decide(
                     grant_id=grant.id,
                     targets=(_DEFAULT_TARGET, _OTHER_TARGET),
                     reason="should fail",
+                    limits=None,
+                    expires_at=None,
                 )
             with engine.begin() as conn, pytest.raises(PermissionDeniedError):
                 decide_permission_request(
@@ -1552,6 +1565,8 @@ def test_taint_child_inheritance_via_worker_and_gate_behavior(
                 targets=(_DEFAULT_TARGET,),
                 allow_when_tainted=True,
                 reason="ci_rerun is safe when tainted",
+                limits=None,
+                expires_at=None,
             )
             p2, e2, h2, k2 = _make_pair(
                 store_world, run_id=child_run_id, idempotency_key="tainted-allow"
@@ -2759,6 +2774,8 @@ def test_authorize_worker_role_denied_store_writes(
                 grant_id=grant.id,
                 targets=(_DEFAULT_TARGET,),
                 reason="worker cannot widen",
+                limits=None,
+                expires_at=None,
             )
         with worker_engine.begin() as conn, pytest.raises(ProgrammingError):
             revoke_grant(

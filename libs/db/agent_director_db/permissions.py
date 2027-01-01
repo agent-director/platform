@@ -4,15 +4,17 @@ All functions are synchronous on a SQLAlchemy ``Connection`` (async callers use
 ``AsyncConnection.run_sync``) and run inside the caller's transaction, which must
 be ``READ COMMITTED``: a later statement must see what other sessions committed
 while an earlier one waited for a lock. Whoever may act is therefore read after the
-last wait. Timestamps come from the PostgreSQL clock: ``now()`` for stored
-decisions, and ``statement_timestamp()`` to judge expiry and to date a grant use,
-because ``now()`` stands still while a transaction waits.
+last wait. Timestamps come from the PostgreSQL clock. ``now()`` dates stored
+decisions, but it stands still while a transaction waits, so
+``statement_timestamp()`` dates a grant use and judges whether a grant, a request or
+an approval may still be used. Only the automatic revocation of an expired grant
+follows ``now()``, as its trigger does.
 
 One global lock order matches the database triggers:
 
 1. Restore write-lock check via ``require_unlocked`` (gate Stage 1 only).
 2. ``runs`` row lock (``FOR SHARE`` in gate Stage 1 and ``decide_permission_request``;
-   ``FOR UPDATE`` in taint updates).
+   ``FOR UPDATE`` in taint updates, except ``FOR SHARE`` on a parent run).
 3. ``project_integration_bindings`` row lock (``FOR SHARE``).
 4. ``pg_advisory_xact_lock`` for the grant scope
    (``perm_grant_scope:<project>:<binding>:<class>:<tool>``); ``revoke_grant`` skips it.
@@ -40,7 +42,6 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from agent_director_db.base import EARLIEST_TIME, END_OF_TIME, WHITESPACE_SQL, Base
-from agent_director_db.enums import PERMISSION_REQUEST_REASON
 from agent_director_db.ids import make_id
 from agent_director_db.models.accounts import OutsideAccount
 from agent_director_db.models.audit import AuditEvent, Decision
@@ -101,6 +102,7 @@ from contracts.permissions import (
 
 __all__ = [
     "DEFAULT_REQUEST_TTL",
+    "MAX_GRANT_TARGETS",
     "MAX_REQUEST_TTL",
     "SURFACE_TO_CLIENT_SURFACE",
     "AuthorizationResult",
@@ -129,6 +131,7 @@ __all__ = [
 ]
 
 DEFAULT_REQUEST_TTL: Final[timedelta] = timedelta(hours=24)
+MAX_GRANT_TARGETS: Final[int] = 1000
 MAX_REQUEST_TTL: Final[timedelta] = timedelta(days=30)
 SURFACE_TO_CLIENT_SURFACE: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -162,9 +165,6 @@ _ID_PATTERNS: Final[Mapping[str, re.Pattern[str]]] = MappingProxyType(
         for entity, prefix in uids.FIRST_PARTY_PREFIXES.items()
     }
 )
-_VALID_REQUEST_REASONS: Final[frozenset[str]] = frozenset(
-    PERMISSION_REQUEST_REASON.values
-)
 _TERMINAL_OUTCOME_STATUSES: Final[frozenset[str]] = frozenset(
     {"succeeded", "failed", "outcome_unknown"}
 )
@@ -174,6 +174,9 @@ _REQUEST_TERMINAL_REFUSE_STATUSES: Final[frozenset[str]] = frozenset(
 _NON_REFUSED_REPLAY_STATUSES: Final[frozenset[str]] = frozenset(
     {"dispatched", "succeeded", "failed", "outcome_unknown"}
 )
+_RequestReason = Literal[
+    "no_matching_grant", "grant_limit_reached", "tainted_session", "policy_ask"
+]
 _RUN_UPDATED_AT = func.greatest(Run.started_at, Run.updated_at, func.now())
 _ADVISORY_LOCK_SQL = text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))")
 
@@ -205,13 +208,19 @@ class PermissionConflictError(PermissionStoreError):
 
 
 class RequireUnlockedHook(Protocol):
-    """Return strict ``True`` only when the restore write-lock is released."""
+    """Return strict ``True`` only when the restore write-lock is released.
+
+    The gate asks at its start and again before it uses an approval or a grant.
+    Whoever sets the lock must still wait for open gate transactions to end.
+    """
 
     def __call__(self, conn: Connection, /) -> bool: ...
 
 
 class ToolCheckerHook(Protocol):
-    """Return strict ``True`` only when the bound tool fingerprint is active."""
+    """Return strict ``True`` only when the binding's integration has an active,
+    approved tool with this reference and fingerprint whose effect is ``external``.
+    """
 
     def __call__(
         self,
@@ -242,12 +251,16 @@ class PermissionActor:
 
 @dataclass(frozen=True)
 class GrantSpec:
-    """Specification for creating or superseding an ongoing grant during approval."""
+    """Specification for creating or superseding an ongoing grant during approval.
+
+    ``limits`` and ``expires_at`` have no default, because the grant may replace a
+    limited one and its uses are counted anew: no limit must be a stated choice.
+    """
 
     targets: tuple[TargetRef, ...]
+    limits: GrantLimits | None
+    expires_at: datetime | None
     allow_when_tainted: bool = False
-    limits: GrantLimits | None = None
-    expires_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -282,7 +295,7 @@ class PermissionGrantRecord:
 
 @dataclass(frozen=True)
 class PermissionRequestRecord:
-    """Immutable projection of a ``permission_requests`` row."""
+    """Projection of a ``permission_requests`` row."""
 
     id: str
     owner_id: str
@@ -385,6 +398,8 @@ class _GateContext:
     represented_user_id: str | None
     account_kind: str
     run_tainted: bool
+    require_unlocked: RequireUnlockedHook | None
+    tool_checker: ToolCheckerHook | None
 
 
 # --- Validation and matching helpers ---------------------------------------
@@ -438,8 +453,6 @@ def _validate_tool_ref(tool_ref: object) -> str:
         validated = _TOOL_REF_ADAPTER.validate_python(tool_ref)
     except ValidationError:
         raise PermissionValidationError("invalid tool_ref") from None
-    if len(validated) > _MAX_TOOL_REF_LENGTH:
-        raise PermissionValidationError("invalid tool_ref")
     return validated
 
 
@@ -460,6 +473,8 @@ def _validate_targets(targets: object) -> tuple[TargetRef, ...]:
         raise PermissionValidationError("targets must be a non-empty sequence")
     if not targets:
         raise PermissionValidationError("targets must not be empty")
+    if len(targets) > MAX_GRANT_TARGETS:
+        raise PermissionValidationError("too many targets")
     raw_items: list[dict[str, Any]] = []
     for item in targets:
         if not isinstance(item, TargetRef):
@@ -926,6 +941,18 @@ def _has_project_area(
     return row is not None
 
 
+def _is_user_active(conn: Connection, user_id: str | None) -> bool:
+    users_t = User.__table__
+    return (
+        conn.execute(
+            select(users_t.c.id).where(
+                users_t.c.id == user_id, users_t.c.is_active.is_(True)
+            )
+        ).first()
+        is not None
+    )
+
+
 def _is_credential_active(
     conn: Connection,
     *,
@@ -1154,12 +1181,19 @@ def _insert_new_grant(
 # --- Shared grant lifecycle helpers ----------------------------------------
 
 
-@dataclass(frozen=True)
-class _ValidatedGrantSpec:
-    targets: tuple[TargetRef, ...]
-    limits: GrantLimits | None
-    allow_when_tainted: bool
-    expires_at: datetime | None
+def _load_account(
+    conn: Connection, *, owner_id: str, account_id: str
+) -> Mapping[Any, Any] | None:
+    oa_t = OutsideAccount.__table__
+    return (
+        conn.execute(
+            select(
+                oa_t.c.id, oa_t.c.kind, oa_t.c.represents_user_id, oa_t.c.area_id
+            ).where(oa_t.c.owner_id == owner_id, oa_t.c.id == account_id)
+        )
+        .mappings()
+        .first()
+    )
 
 
 def _load_account_and_verify_admin(
@@ -1172,19 +1206,7 @@ def _load_account_and_verify_admin(
     allow_when_tainted: bool,
     require_project_area: bool = True,
 ) -> _VerifiedActor:
-    oa_t = OutsideAccount.__table__
-    account_row = (
-        conn.execute(
-            select(
-                oa_t.c.id,
-                oa_t.c.kind,
-                oa_t.c.represents_user_id,
-                oa_t.c.area_id,
-            ).where(oa_t.c.owner_id == owner_id, oa_t.c.id == account_id)
-        )
-        .mappings()
-        .first()
-    )
+    account_row = _load_account(conn, owner_id=owner_id, account_id=account_id)
     if account_row is None:
         raise PermissionNotFoundError("outside account not found")
     verified = _verify_actor(
@@ -1237,6 +1259,7 @@ def _lock_existing_scope_grant(
         conn.execute(
             select(
                 g_t.c.id,
+                # The trigger accepts the revoke reason ``expired`` only by ``now()``.
                 (
                     g_t.c.expires_at.is_not(None) & (g_t.c.expires_at <= func.now())
                 ).label("is_expired"),
@@ -1360,7 +1383,7 @@ def _validate_ongoing_grant_spec(
     create_ongoing_grant: GrantSpec | None,
     *,
     outcome: Literal["approved", "denied"],
-) -> _ValidatedGrantSpec | None:
+) -> GrantSpec | None:
     if create_ongoing_grant is None:
         return None
     if outcome != "approved":
@@ -1373,7 +1396,7 @@ def _validate_ongoing_grant_spec(
         )
     if not isinstance(create_ongoing_grant.allow_when_tainted, bool):
         raise PermissionValidationError("allow_when_tainted must be a boolean")
-    return _ValidatedGrantSpec(
+    return GrantSpec(
         targets=_validate_targets(create_ongoing_grant.targets),
         limits=_validate_limits(create_ongoing_grant.limits),
         allow_when_tainted=create_ongoing_grant.allow_when_tainted,
@@ -1381,45 +1404,31 @@ def _validate_ongoing_grant_spec(
     )
 
 
-def _apply_ongoing_grant_on_approval(
+def _supersede_grant(
     conn: Connection,
     *,
+    grant_id: str,
     owner_id: str,
     project_id: str,
     binding_id: str,
     account_id: str,
     action_class: ActionClass,
     tool_ref: str,
-    spec: _ValidatedGrantSpec,
-    existing_grant_row: Mapping[Any, Any] | None,
+    spec: GrantSpec,
     verified: _VerifiedActor,
     reason: str,
 ) -> PermissionGrantRecord:
-    supersedes_id: str | None = None
-    audit_type = "permission_grant.created"
-    old_revoke_decision_id: str | None = None
-    if existing_grant_row is not None:
-        old_grant_id = existing_grant_row["id"]
-        if existing_grant_row["is_expired"]:
-            _auto_revoke_expired_grant(
-                conn,
-                owner_id=owner_id,
-                project_id=project_id,
-                grant_id=old_grant_id,
-            )
-        else:
-            _, old_revoke_decision_id = _revoke_native_grant_row(
-                conn,
-                owner_id=owner_id,
-                project_id=project_id,
-                grant_id=old_grant_id,
-                revoke_reason="superseded",
-                verified=verified,
-                reason=reason,
-            )
-            supersedes_id = old_grant_id
-            audit_type = "permission_grant.widened"
-    created_grant = _insert_new_grant(
+    """Replace a locked, active grant with a new one for the same scope."""
+    _, revoke_decision_id = _revoke_native_grant_row(
+        conn,
+        owner_id=owner_id,
+        project_id=project_id,
+        grant_id=grant_id,
+        revoke_reason="superseded",
+        verified=verified,
+        reason=reason,
+    )
+    new_grant = _insert_new_grant(
         conn,
         owner_id=owner_id,
         project_id=project_id,
@@ -1433,21 +1442,72 @@ def _apply_ongoing_grant_on_approval(
         expires_at=spec.expires_at,
         verified=verified,
         reason=reason,
-        supersedes_grant_id=supersedes_id,
-        audit_event_type=audit_type,
+        supersedes_grant_id=grant_id,
+        audit_event_type="permission_grant.widened",
     )
-    if supersedes_id is not None and old_revoke_decision_id is not None:
-        _audit_grant_revoked(
+    _audit_grant_revoked(
+        conn,
+        owner_id=owner_id,
+        project_id=project_id,
+        grant_id=grant_id,
+        revoke_reason="superseded",
+        decision_id=revoke_decision_id,
+        verified=verified,
+        replaced_by_grant_id=new_grant.id,
+    )
+    return new_grant
+
+
+def _apply_ongoing_grant_on_approval(
+    conn: Connection,
+    *,
+    owner_id: str,
+    project_id: str,
+    binding_id: str,
+    account_id: str,
+    action_class: ActionClass,
+    tool_ref: str,
+    spec: GrantSpec,
+    existing_grant_row: Mapping[Any, Any] | None,
+    verified: _VerifiedActor,
+    reason: str,
+) -> PermissionGrantRecord:
+    if existing_grant_row is not None:
+        if not existing_grant_row["is_expired"]:
+            return _supersede_grant(
+                conn,
+                grant_id=existing_grant_row["id"],
+                owner_id=owner_id,
+                project_id=project_id,
+                binding_id=binding_id,
+                account_id=account_id,
+                action_class=action_class,
+                tool_ref=tool_ref,
+                spec=spec,
+                verified=verified,
+                reason=reason,
+            )
+        _auto_revoke_expired_grant(
             conn,
             owner_id=owner_id,
             project_id=project_id,
-            grant_id=supersedes_id,
-            revoke_reason="superseded",
-            decision_id=old_revoke_decision_id,
-            verified=verified,
-            replaced_by_grant_id=created_grant.id,
+            grant_id=existing_grant_row["id"],
         )
-    return created_grant
+    return _insert_new_grant(
+        conn,
+        owner_id=owner_id,
+        project_id=project_id,
+        binding_id=binding_id,
+        account_id=account_id,
+        action_class=action_class,
+        tool_ref=tool_ref,
+        targets=spec.targets,
+        allow_when_tainted=spec.allow_when_tainted,
+        limits=spec.limits,
+        expires_at=spec.expires_at,
+        verified=verified,
+        reason=reason,
+    )
 
 
 # --- Grant lifecycle and approval mutations --------------------------------
@@ -1559,14 +1619,17 @@ def widen_grant(
     grant_id: str,
     targets: Sequence[TargetRef],
     allow_when_tainted: bool = False,
-    limits: GrantLimits | None = None,
-    expires_at: datetime | None = None,
+    limits: GrantLimits | None,
+    expires_at: datetime | None,
     reason: str,
 ) -> PermissionGrantRecord:
     """Atomically supersede an active native grant with a replacement grant.
 
     Raises ``PermissionConflictError`` for an expired grant: ``create_grant``
     replaces that one.
+
+    The replacement takes nothing over from the old grant, and its uses are counted
+    anew, so ``limits`` and ``expires_at`` must be given, also when they are ``None``.
     """
     _require_read_committed(conn, "widen_grant")
     _require_id(grant_id, "permission_grant", "grant_id")
@@ -1634,43 +1697,24 @@ def widen_grant(
     if _has_expired(conn, locked["expires_at"]):
         raise PermissionConflictError("grant has expired")
 
-    _, revoke_decision_id = _revoke_native_grant_row(
+    return _supersede_grant(
         conn,
-        owner_id=owner_id,
-        project_id=project_id,
         grant_id=grant_id,
-        revoke_reason="superseded",
-        verified=verified,
-        reason=validated_reason,
-    )
-    new_grant = _insert_new_grant(
-        conn,
         owner_id=owner_id,
         project_id=project_id,
         binding_id=binding_id,
         account_id=account_id,
         action_class=resolved_class,
         tool_ref=initial["tool_ref"],
-        targets=validated_targets,
-        allow_when_tainted=validated_allow_tainted,
-        limits=validated_limits,
-        expires_at=validated_expires_at,
+        spec=GrantSpec(
+            targets=validated_targets,
+            limits=validated_limits,
+            allow_when_tainted=validated_allow_tainted,
+            expires_at=validated_expires_at,
+        ),
         verified=verified,
         reason=validated_reason,
-        supersedes_grant_id=grant_id,
-        audit_event_type="permission_grant.widened",
     )
-    _audit_grant_revoked(
-        conn,
-        owner_id=owner_id,
-        project_id=project_id,
-        grant_id=grant_id,
-        revoke_reason="superseded",
-        decision_id=revoke_decision_id,
-        verified=verified,
-        replaced_by_grant_id=new_grant.id,
-    )
-    return new_grant
 
 
 def revoke_grant(
@@ -1725,15 +1769,8 @@ def revoke_grant(
         raise PermissionNotFoundError("integration binding not found in project")
     locked = _lock_grant_row(conn, grant_id)
 
-    oa_t = OutsideAccount.__table__
-    account_row = (
-        conn.execute(
-            select(oa_t.c.represents_user_id).where(
-                oa_t.c.owner_id == owner_id, oa_t.c.id == initial["account_id"]
-            )
-        )
-        .mappings()
-        .first()
+    account_row = _load_account(
+        conn, owner_id=owner_id, account_id=initial["account_id"]
     )
     represents_user_id = (
         account_row["represents_user_id"] if account_row is not None else None
@@ -1746,21 +1783,17 @@ def revoke_grant(
         project_id=project_id,
         allow_break_glass=True,
     )
-    if verified.surface == IdentitySurface.break_glass:
-        allowed = Permission.platform_permissions_revoke in verified.permissions
-    else:
-        is_platform_admin = (
-            Permission.platform_permissions_revoke in verified.permissions
-        )
-        is_project_admin = Permission.approvals_decide in verified.permissions
-        is_eligible_member = Permission.project_operate in verified.permissions and (
-            verified.user_id == initial["granted_by_user_id"]
+    allowed = Permission.platform_permissions_revoke in verified.permissions or (
+        verified.surface != IdentitySurface.break_glass
+        and (
+            Permission.approvals_decide in verified.permissions
             or (
-                represents_user_id is not None
-                and verified.user_id == represents_user_id
+                Permission.project_operate in verified.permissions
+                and verified.user_id
+                in (initial["granted_by_user_id"], represents_user_id)
             )
         )
-        allowed = is_platform_admin or is_project_admin or is_eligible_member
+    )
     if not allowed:
         raise PermissionDeniedError("actor lacks authority to revoke this grant")
 
@@ -2170,17 +2203,9 @@ def inherit_parent_taint(
 # --- Atomic outside-action gate helpers ------------------------------------
 
 
-def _refuse(
-    reason: str,
-    *,
-    policy_remedy_notice: Mapping[str, Any] | None = None,
-) -> AuthorizationResult:
+def _refuse(reason: str) -> AuthorizationResult:
     """Refuse without a ledger row, so that a corrected or later call may succeed."""
-    return AuthorizationResult(
-        verdict=PermissionVerdict.refuse,
-        reason=reason,
-        policy_remedy_notice=policy_remedy_notice,
-    )
+    return AuthorizationResult(verdict=PermissionVerdict.refuse, reason=reason)
 
 
 def _lookup_outside_action(
@@ -2221,47 +2246,34 @@ def _outside_action_values(ctx: _GateContext) -> dict[str, Any]:
     }
 
 
-def _outside_action_matches(row: Mapping[Any, Any], ctx: _GateContext) -> bool:
+def _row_matches(row: Mapping[Any, Any], ctx: _GateContext) -> bool:
     return (
         row["owner_id"] == ctx.owner_id
         and row["project_id"] == ctx.proposal.project_id
         and row["run_id"] == ctx.proposal.run_id
         and row["idempotency_key"] == ctx.proposal.idempotency_key
-        and row["caller_kind"] == ctx.proposal.caller_kind.value
-        and row["action_class"] == ctx.proposal.action_class.value
-        and row["tool_ref"] == ctx.proposal.tool_ref
         and row["binding_id"] == ctx.proposal.binding_id
         and row["account_id"] == ctx.account_id
         and row["credential_id"] == ctx.credential_id
-        and row["step_key"] == ctx.proposal.step_key
+        and row["action_class"] == ctx.proposal.action_class.value
+        and row["tool_ref"] == ctx.proposal.tool_ref
         and isinstance(row["envelope_sha256"], str)
         and hmac.compare_digest(row["envelope_sha256"], ctx.envelope_sha256)
         and row["envelope_object_key"] == ctx.envelope_object_key
     )
 
 
-def _permission_request_matches(row: Mapping[Any, Any], ctx: _GateContext) -> bool:
+def _outside_action_matches(row: Mapping[Any, Any], ctx: _GateContext) -> bool:
     return (
-        row["owner_id"] == ctx.owner_id
-        and row["project_id"] == ctx.proposal.project_id
-        and row["run_id"] == ctx.proposal.run_id
-        and row["idempotency_key"] == ctx.proposal.idempotency_key
-        and row["binding_id"] == ctx.proposal.binding_id
-        and row["account_id"] == ctx.account_id
-        and row["credential_id"] == ctx.credential_id
-        and row["action_class"] == ctx.proposal.action_class.value
-        and row["tool_ref"] == ctx.proposal.tool_ref
-        and isinstance(row["envelope_sha256"], str)
-        and hmac.compare_digest(row["envelope_sha256"], ctx.envelope_sha256)
-        and row["envelope_object_key"] == ctx.envelope_object_key
+        _row_matches(row, ctx)
+        and row["caller_kind"] == ctx.proposal.caller_kind.value
+        and row["step_key"] == ctx.proposal.step_key
     )
 
 
 def _replay_result_for_existing(
     row: Mapping[Any, Any],
     ctx: _GateContext,
-    *,
-    policy_remedy_notice: Mapping[str, Any] | None = None,
 ) -> AuthorizationResult:
     if not _outside_action_matches(row, ctx):
         return AuthorizationResult(
@@ -2270,7 +2282,6 @@ def _replay_result_for_existing(
             outside_action_id=row["id"],
             outside_action_status=row["status"],
             replayed=False,
-            policy_remedy_notice=policy_remedy_notice,
         )
     if row["origin"] != "native":
         return AuthorizationResult(
@@ -2279,7 +2290,6 @@ def _replay_result_for_existing(
             outside_action_id=row["id"],
             outside_action_status=row["status"],
             replayed=False,
-            policy_remedy_notice=policy_remedy_notice,
         )
     if row["status"] == "refused":
         return AuthorizationResult(
@@ -2289,7 +2299,6 @@ def _replay_result_for_existing(
             permission_request_id=row["permission_request_id"],
             outside_action_status="refused",
             replayed=True,
-            policy_remedy_notice=policy_remedy_notice,
         )
     if row["status"] in _NON_REFUSED_REPLAY_STATUSES:
         return AuthorizationResult(
@@ -2300,7 +2309,6 @@ def _replay_result_for_existing(
             grant_use_id=row["grant_use_id"],
             replayed=True,
             outside_action_status=row["status"],
-            policy_remedy_notice=policy_remedy_notice,
         )
     return AuthorizationResult(
         verdict=PermissionVerdict.refuse,
@@ -2308,7 +2316,6 @@ def _replay_result_for_existing(
         outside_action_id=row["id"],
         outside_action_status=row["status"],
         replayed=False,
-        policy_remedy_notice=policy_remedy_notice,
     )
 
 
@@ -2318,12 +2325,12 @@ def _record_refused_outside_action(
     *,
     error_code: str,
     permission_request_id: str | None = None,
-) -> tuple[str | None, str | None, str | None]:
+) -> tuple[str | None, str | None]:
     """Insert a refused ``outside_actions`` row if none already exists for the key.
 
-    Returns ``(outside_action_id, outside_action_status, existing_request_id)``
-    for an inserted or existing ``refused`` row, or ``(None, None, None)`` if a
-    pre-existing non-refused row occupies the idempotency key.
+    Returns ``(outside_action_id, permission_request_id)`` of the inserted row or of
+    an existing native ``refused`` row for the same action. Returns ``(None, None)``
+    if any other row holds the key.
     """
     oa_t = _table(OutsideAction)
     inserted_id = conn.execute(
@@ -2340,7 +2347,7 @@ def _record_refused_outside_action(
         .returning(oa_t.c.id)
     ).scalar_one_or_none()
     if inserted_id is not None:
-        return (cast("str", inserted_id), "refused", permission_request_id)
+        return (cast("str", inserted_id), permission_request_id)
     existing = _lookup_outside_action(conn, ctx)
     if (
         existing is None
@@ -2348,10 +2355,9 @@ def _record_refused_outside_action(
         or existing["origin"] != "native"
         or not _outside_action_matches(existing, ctx)
     ):
-        return (None, None, None)
+        return (None, None)
     return (
         cast("str", existing["id"]),
-        "refused",
         cast("str | None", existing["permission_request_id"]),
     )
 
@@ -2364,9 +2370,8 @@ def _refuse_with_record(
     error_code: str,
     permission_request_id: str | None = None,
     grant_id: str | None = None,
-    policy_remedy_notice: Mapping[str, Any] | None = None,
 ) -> AuthorizationResult:
-    oa_id, oa_status, recorded_req_id = _record_refused_outside_action(
+    oa_id, recorded_req_id = _record_refused_outside_action(
         conn,
         ctx,
         error_code=error_code,
@@ -2380,8 +2385,7 @@ def _refuse_with_record(
             recorded_req_id if oa_id is not None else permission_request_id
         ),
         grant_id=grant_id,
-        outside_action_status=oa_status,
-        policy_remedy_notice=policy_remedy_notice,
+        outside_action_status="refused" if oa_id is not None else None,
     )
 
 
@@ -2424,19 +2428,23 @@ def _lookup_permission_request(
     )
 
 
-def _check_credential_and_tool(
+def _check_outside_access(
     conn: Connection,
     ctx: _GateContext,
-    tool_checker: ToolCheckerHook | None,
     *,
     permission_request_id: str | None = None,
-    policy_remedy_notice: Mapping[str, Any] | None = None,
 ) -> AuthorizationResult | None:
-    """Refuse unless the credential and the tool are active now.
-
-    The gate asks once before it evaluates permissions, and again after its last
-    lock wait, because either can be withdrawn while the call waits.
-    """
+    """Refuse unless the represented person, the credential and the tool are active."""
+    if ctx.account_kind == "person" and not _is_user_active(
+        conn, ctx.represented_user_id
+    ):
+        return _refuse_with_record(
+            conn,
+            ctx,
+            reason="represented_user_inactive",
+            error_code="represented_user_inactive",
+            permission_request_id=permission_request_id,
+        )
     if not _is_credential_active(
         conn,
         owner_id=ctx.owner_id,
@@ -2449,15 +2457,12 @@ def _check_credential_and_tool(
             reason="credential_invalid_or_revoked",
             error_code="credential_revoked",
             permission_request_id=permission_request_id,
-            policy_remedy_notice=policy_remedy_notice,
         )
-    if tool_checker is None:
-        return _refuse(
-            "tool_checker_missing", policy_remedy_notice=policy_remedy_notice
-        )
+    if ctx.tool_checker is None:
+        return _refuse("tool_checker_missing")
     try:
         with conn.begin_nested():
-            active = tool_checker(
+            active = ctx.tool_checker(
                 conn,
                 project_id=ctx.proposal.project_id,
                 binding_id=ctx.proposal.binding_id,
@@ -2465,7 +2470,7 @@ def _check_credential_and_tool(
                 tool_fingerprint=ctx.envelope.tool_fingerprint,
             )
     except Exception:  # noqa: BLE001 - fail closed on any injected hook error
-        return _refuse("tool_check_failed", policy_remedy_notice=policy_remedy_notice)
+        return _refuse("tool_check_failed")
     if active is not True:
         return _refuse_with_record(
             conn,
@@ -2473,30 +2478,33 @@ def _check_credential_and_tool(
             reason="tool_not_active",
             error_code="tool_not_active",
             permission_request_id=permission_request_id,
-            policy_remedy_notice=policy_remedy_notice,
         )
     return None
+
+
+def _check_before_use(
+    conn: Connection, ctx: _GateContext, *, permission_request_id: str | None = None
+) -> AuthorizationResult | None:
+    """Repeat, after the last lock wait, what can be withdrawn while the call waits."""
+    lock_failure = _check_require_unlocked(conn, ctx.require_unlocked)
+    if lock_failure is not None:
+        return _refuse(lock_failure)
+    return _check_outside_access(conn, ctx, permission_request_id=permission_request_id)
 
 
 def _handle_existing_permission_request(
     conn: Connection,
     ctx: _GateContext,
     req_row: Mapping[Any, Any],
-    *,
-    tool_checker: ToolCheckerHook | None,
-    policy_remedy_notice: Mapping[str, Any] | None,
 ) -> AuthorizationResult:
-    if not _permission_request_matches(req_row, ctx):
-        return _refuse(
-            "permission_request_mismatch", policy_remedy_notice=policy_remedy_notice
-        )
+    if not _row_matches(req_row, ctx):
+        return _refuse("permission_request_mismatch")
     if req_row["origin"] != "native":
         return _refuse_with_record(
             conn,
             ctx,
             reason="permission_request_imported",
             error_code="request_imported",
-            policy_remedy_notice=policy_remedy_notice,
         )
 
     req_id = req_row["id"]
@@ -2509,10 +2517,7 @@ def _handle_existing_permission_request(
         conn.execute(select(pr_t.c.id).where(pr_t.c.id == req_id).with_for_update())
         locked_row = _lookup_permission_request(conn, ctx)
         if locked_row is None:
-            return _refuse(
-                "permission_request_unavailable",
-                policy_remedy_notice=policy_remedy_notice,
-            )
+            return _refuse("permission_request_unavailable")
         req_row = locked_row
     status = req_row["status"]
 
@@ -2529,16 +2534,13 @@ def _handle_existing_permission_request(
             verdict=PermissionVerdict.ask,
             reason=req_row["reason"],
             permission_request_id=req_id,
-            policy_remedy_notice=policy_remedy_notice,
         )
 
     if status == "approved":
-        withdrawn = _check_credential_and_tool(
+        withdrawn = _check_before_use(
             conn,
             ctx,
-            tool_checker,
             permission_request_id=req_id,
-            policy_remedy_notice=policy_remedy_notice,
         )
         if withdrawn is not None:
             return withdrawn
@@ -2565,7 +2567,6 @@ def _handle_existing_permission_request(
             outside_action_id=oa_id,
             permission_request_id=req_id,
             outside_action_status="dispatched",
-            policy_remedy_notice=policy_remedy_notice,
         )
 
     if status in _REQUEST_TERMINAL_REFUSE_STATUSES:
@@ -2575,14 +2576,14 @@ def _handle_existing_permission_request(
             reason=f"permission_request_{status}",
             error_code=f"request_{status}",
             permission_request_id=req_id,
-            policy_remedy_notice=policy_remedy_notice,
         )
 
     if status == "consumed":
         existing_oa = _lookup_outside_action(conn, ctx)
         if existing_oa is not None:
             return _replay_result_for_existing(
-                existing_oa, ctx, policy_remedy_notice=policy_remedy_notice
+                existing_oa,
+                ctx,
             )
         return _refuse_with_record(
             conn,
@@ -2590,7 +2591,6 @@ def _handle_existing_permission_request(
             reason="permission_request_already_consumed",
             error_code="request_consumed",
             permission_request_id=req_id,
-            policy_remedy_notice=policy_remedy_notice,
         )
 
     return _refuse_with_record(
@@ -2599,32 +2599,23 @@ def _handle_existing_permission_request(
         reason="permission_request_invalid_state",
         error_code="request_invalid_state",
         permission_request_id=req_id,
-        policy_remedy_notice=policy_remedy_notice,
     )
 
 
 def _resolve_existing(
     conn: Connection,
     ctx: _GateContext,
-    *,
-    tool_checker: ToolCheckerHook | None,
-    policy_remedy_notice: Mapping[str, Any] | None,
 ) -> AuthorizationResult | None:
     """Answer from the action or the request that already holds the idempotency key."""
     existing_oa = _lookup_outside_action(conn, ctx)
     if existing_oa is not None:
         return _replay_result_for_existing(
-            existing_oa, ctx, policy_remedy_notice=policy_remedy_notice
+            existing_oa,
+            ctx,
         )
     existing_req = _lookup_permission_request(conn, ctx)
     if existing_req is not None:
-        return _handle_existing_permission_request(
-            conn,
-            ctx,
-            existing_req,
-            tool_checker=tool_checker,
-            policy_remedy_notice=policy_remedy_notice,
-        )
+        return _handle_existing_permission_request(conn, ctx, existing_req)
     return None
 
 
@@ -2632,19 +2623,9 @@ def _create_or_load_permission_request(
     conn: Connection,
     ctx: _GateContext,
     *,
-    reason: str,
+    reason: _RequestReason,
     request_ttl: timedelta,
-    tool_checker: ToolCheckerHook | None,
-    policy_remedy_notice: Mapping[str, Any] | None,
 ) -> AuthorizationResult:
-    if reason not in _VALID_REQUEST_REASONS:
-        return _refuse_with_record(
-            conn,
-            ctx,
-            reason="invalid_request_reason",
-            error_code="invalid_request_reason",
-            policy_remedy_notice=policy_remedy_notice,
-        )
     try:
         target_json, suggested_json = _serialize_request_jsonb(
             ctx.proposal.target, ctx.proposal.suggested_grant
@@ -2655,7 +2636,6 @@ def _create_or_load_permission_request(
             ctx,
             reason="invalid_request_payload",
             error_code="invalid_request_payload",
-            policy_remedy_notice=policy_remedy_notice,
         )
     pr_t = _table(PermissionRequest)
     req_id = make_id("permreq")
@@ -2691,7 +2671,6 @@ def _create_or_load_permission_request(
             verdict=PermissionVerdict.ask,
             reason=reason,
             permission_request_id=inserted_id,
-            policy_remedy_notice=policy_remedy_notice,
         )
 
     existing_req = _lookup_permission_request(conn, ctx)
@@ -2701,15 +2680,8 @@ def _create_or_load_permission_request(
             ctx,
             reason="permission_request_conflict",
             error_code="request_conflict",
-            policy_remedy_notice=policy_remedy_notice,
         )
-    return _handle_existing_permission_request(
-        conn,
-        ctx,
-        existing_req,
-        tool_checker=tool_checker,
-        policy_remedy_notice=policy_remedy_notice,
-    )
+    return _handle_existing_permission_request(conn, ctx, existing_req)
 
 
 def _lock_active_grant(conn: Connection, ctx: _GateContext) -> Mapping[Any, Any] | None:
@@ -2792,17 +2764,10 @@ def _authorize_with_grant(
     *,
     subject_ids: Mapping[str, object] | None,
     request_ttl: timedelta,
-    tool_checker: ToolCheckerHook | None,
-    policy_remedy_notice: Mapping[str, Any] | None,
 ) -> AuthorizationResult:
-    def ask(reason: str) -> AuthorizationResult:
+    def ask(reason: _RequestReason) -> AuthorizationResult:
         return _create_or_load_permission_request(
-            conn,
-            ctx,
-            reason=reason,
-            request_ttl=request_ttl,
-            tool_checker=tool_checker,
-            policy_remedy_notice=policy_remedy_notice,
+            conn, ctx, reason=reason, request_ttl=request_ttl
         )
 
     # The scope lock also orders this call after a grant replacement, so that it uses
@@ -2814,9 +2779,7 @@ def _authorize_with_grant(
         action_class=ctx.proposal.action_class.value,
         tool_ref=ctx.proposal.tool_ref,
     )
-    existing = _resolve_existing(
-        conn, ctx, tool_checker=tool_checker, policy_remedy_notice=policy_remedy_notice
-    )
+    existing = _resolve_existing(conn, ctx)
     if existing is not None:
         return existing
     grant_row = _lock_active_grant(conn, ctx)
@@ -2833,7 +2796,6 @@ def _authorize_with_grant(
             reason="invalid_grant_targets",
             error_code="invalid_grant_targets",
             grant_id=grant_id,
-            policy_remedy_notice=policy_remedy_notice,
         )
     if not any(target_matches(target, ctx.proposal.target) for target in targets):
         return ask("no_matching_grant")
@@ -2850,7 +2812,7 @@ def _authorize_with_grant(
             ctx, grant_row["per_subject_kind"], subject_ids
         )
     except (ValueError, TypeError):
-        return _refuse("invalid_subject_id", policy_remedy_notice=policy_remedy_notice)
+        return _refuse("invalid_subject_id")
     if _is_grant_limit_reached(conn, grant_row, subject_key):
         return ask("grant_limit_reached")
 
@@ -2862,13 +2824,9 @@ def _authorize_with_grant(
         )
     ).first()
     if used_by_other_run is not None:
-        return _refuse(
-            "idempotency_key_conflict", policy_remedy_notice=policy_remedy_notice
-        )
+        return _refuse("idempotency_key_conflict")
 
-    withdrawn = _check_credential_and_tool(
-        conn, ctx, tool_checker, policy_remedy_notice=policy_remedy_notice
-    )
+    withdrawn = _check_before_use(conn, ctx)
     if withdrawn is not None:
         return withdrawn
 
@@ -2894,7 +2852,6 @@ def _authorize_with_grant(
         grant_id=grant_id,
         grant_use_id=grant_use_id,
         outside_action_status="dispatched",
-        policy_remedy_notice=policy_remedy_notice,
     )
 
 
@@ -2943,7 +2900,7 @@ def _validate_and_build_gate_context(
     tool_checker: ToolCheckerHook | None,
     request_ttl: timedelta,
 ) -> _GateContext | AuthorizationResult:
-    # Stage 1: restore write-lock, input shape, run lock/status, strictly-gated rejection.
+    # Stage 1: restore write-lock, input shape, strictly gated classes, open run.
     lock_failure = _check_require_unlocked(conn, require_unlocked)
     if lock_failure is not None:
         return _refuse(lock_failure)
@@ -3014,19 +2971,7 @@ def _validate_and_build_gate_context(
     if validated_envelope.credential_id != credential_id:
         return _refuse("credential_mismatch")
 
-    oa_t = OutsideAccount.__table__
-    account_row = (
-        conn.execute(
-            select(
-                oa_t.c.id,
-                oa_t.c.kind,
-                oa_t.c.represents_user_id,
-                oa_t.c.area_id,
-            ).where(oa_t.c.owner_id == owner_id, oa_t.c.id == account_id)
-        )
-        .mappings()
-        .first()
-    )
+    account_row = _load_account(conn, owner_id=owner_id, account_id=account_id)
     if account_row is None:
         return _refuse("account_not_found")
 
@@ -3041,9 +2986,11 @@ def _validate_and_build_gate_context(
         represented_user_id=account_row["represents_user_id"],
         account_kind=account_row["kind"],
         run_tainted=run_tainted,
+        require_unlocked=require_unlocked,
+        tool_checker=tool_checker,
     )
 
-    withdrawn = _check_credential_and_tool(conn, ctx, tool_checker)
+    withdrawn = _check_outside_access(conn, ctx)
     if withdrawn is not None:
         return withdrawn
 
@@ -3090,13 +3037,10 @@ def _evaluate_policy(
         else None
     )
     if policy_verdict.decision == PolicyDecision.deny:
-        return _refuse_with_record(
-            conn,
-            ctx,
-            reason=policy_verdict.reason,
-            error_code="policy_denied",
-            policy_remedy_notice=remedy_notice,
+        refused = _refuse_with_record(
+            conn, ctx, reason=policy_verdict.reason, error_code="policy_denied"
         )
+        return replace(refused, policy_remedy_notice=remedy_notice)
     return policy_verdict, remedy_notice
 
 
@@ -3133,28 +3077,16 @@ def _authorize_outside_action_in_savepoint(
     policy_verdict, remedy_notice = policy_or_refusal
 
     # Stage 3: what already holds the idempotency key, then the grant of the scope.
-    existing = _resolve_existing(
-        conn, ctx, tool_checker=tool_checker, policy_remedy_notice=remedy_notice
-    )
-    if existing is not None:
-        return existing
-    if policy_verdict.decision == PolicyDecision.ask:
-        return _create_or_load_permission_request(
-            conn,
-            ctx,
-            reason="policy_ask",
-            request_ttl=request_ttl,
-            tool_checker=tool_checker,
-            policy_remedy_notice=remedy_notice,
+    result = _resolve_existing(conn, ctx)
+    if result is None and policy_verdict.decision == PolicyDecision.ask:
+        result = _create_or_load_permission_request(
+            conn, ctx, reason="policy_ask", request_ttl=request_ttl
         )
-    return _authorize_with_grant(
-        conn,
-        ctx,
-        subject_ids=subject_ids,
-        request_ttl=request_ttl,
-        tool_checker=tool_checker,
-        policy_remedy_notice=remedy_notice,
-    )
+    elif result is None:
+        result = _authorize_with_grant(
+            conn, ctx, subject_ids=subject_ids, request_ttl=request_ttl
+        )
+    return replace(result, policy_remedy_notice=remedy_notice)
 
 
 def authorize_outside_action(
@@ -3186,7 +3118,9 @@ def authorize_outside_action(
 
     ``subject_ids`` (``check_id``, ``pr_id``, ``issue_id``) selects the counter of a
     per-subject limit. The caller must derive it from trusted data and never pass on
-    what a worker or an agent sent, since a new id starts a new count.
+    what a worker or an agent sent, since a new id starts a new count. The same holds
+    for ``proposal.agent_id``, which selects the policies that apply: the gate cannot
+    check it.
     """
     try:
         if not _is_read_committed(conn):

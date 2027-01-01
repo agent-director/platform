@@ -1,8 +1,8 @@
-"""Interleavings of ``agent_director_db.permissions`` calls with other sessions.
+"""``agent_director_db.permissions`` calls that meet other sessions.
 
-Each test holds a real PostgreSQL lock, proves with ``pg_blocking_pids`` that the
-call under test waits for it, changes authority from another session, and then
-releases the lock.
+Most tests hold a real PostgreSQL lock, prove with ``pg_blocking_pids`` that the call
+under test waits for it, change something from another session, and release the lock.
+The rest check which transactions the store accepts.
 """
 
 from collections.abc import Callable
@@ -12,7 +12,6 @@ from typing import Any, TypeVar
 import pytest
 from _concurrency_support import background, is_blocked_by, wait_until
 from _migration_support import DbEnv, connect, run_sql, scalar
-from psycopg.types.json import Jsonb
 from sqlalchemy import Connection, text
 from test_permissions_store import (  # noqa: F401 - ``store_world`` is a fixture
     _ALLOW_POLICY,
@@ -34,6 +33,8 @@ from agent_director_db.permissions import (
     AuthorizationResult,
     PermissionConflictError,
     PermissionDeniedError,
+    PermissionGrantRecord,
+    PermissionValidationError,
     authorize_outside_action,
     decide_permission_request,
     inherit_parent_taint,
@@ -47,12 +48,13 @@ from contracts.permissions import GrantLimits, PermissionVerdict
 # ruff: noqa: F811 - tests take the imported fixture ``store_world``
 
 _T = TypeVar("_T")
+_PAIR_FIELDS = ("run_id", "target", "binding_id", "account_id", "credential_id")
 
 
 def _authorize(
     conn: Connection, w: StoreWorld, key: str, **overrides: Any
 ) -> AuthorizationResult:
-    pair = {k: overrides.pop(k) for k in ("run_id", "target") if k in overrides}
+    pair = {k: overrides.pop(k) for k in _PAIR_FIELDS if k in overrides}
     proposal, envelope, digest, object_key = _make_pair(w, idempotency_key=key, **pair)
     kwargs: dict[str, Any] = {
         "policy_engine": _ALLOW_POLICY,
@@ -136,6 +138,14 @@ def _owner_sql(db: DbEnv, sql: str, params: list[object]) -> None:
         run_sql(conn, sql, params)
 
 
+def _replica_sql(db: DbEnv, sql: str, params: list[object]) -> None:
+    """Write what the triggers would reject."""
+    with connect(db.superuser, autocommit=False) as conn:
+        run_sql(conn, "SET LOCAL session_replication_role = 'replica'")
+        run_sql(conn, sql, params)
+        conn.commit()
+
+
 def _advisory(key: str) -> Callable[[Connection], object]:
     return lambda conn: conn.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
@@ -183,15 +193,18 @@ def test_credential_revoked_while_waiting_for_the_grant_refuses(
 
 
 def _wait_past(db: DbEnv, table: str, row_id: str) -> None:
-    """Return once the database clock has passed ``expires_at`` of a row."""
+    """Return once ``expires_at`` of a row has passed.
+
+    The waiting call must have begun before that, or it would not test the wait.
+    """
+    expires_at = f"(SELECT expires_at FROM public.{table} WHERE id = '{row_id}')"
+    assert scalar(
+        db.superuser,
+        "SELECT bool_and(xact_start < " + expires_at + ") FROM pg_stat_activity"
+        " WHERE datname = current_database() AND wait_event_type = 'Lock'",
+    )
     assert wait_until(
-        lambda: bool(
-            scalar(
-                db.superuser,
-                f"SELECT expires_at <= clock_timestamp() FROM public.{table}"
-                f" WHERE id = '{row_id}'",
-            )
-        )
+        lambda: bool(scalar(db.superuser, f"SELECT {expires_at} <= clock_timestamp()"))
     )
 
 
@@ -202,7 +215,7 @@ def test_a_grant_that_expires_while_waiting_asks(
     grant = _in_tx(
         w,
         lambda c: _create_default_grant(
-            c, w, expires_at=datetime.now(UTC) + timedelta(seconds=3)
+            c, w, expires_at=datetime.now(UTC) + timedelta(seconds=5)
         ),
     )
 
@@ -223,7 +236,7 @@ def test_an_approval_that_expires_while_waiting_refuses(
     store_world: StoreWorld, migrated_db: DbEnv
 ) -> None:
     w = store_world
-    request_id = _approved_request(w, "approved", request_ttl=timedelta(seconds=3))
+    request_id = _approved_request(w, "approved", request_ttl=timedelta(seconds=5))
 
     result = _call_while_waiting(
         w,
@@ -244,7 +257,7 @@ def test_a_request_that_expires_while_the_decision_waits_is_not_approved(
 ) -> None:
     w = store_world
     asked = _in_tx(
-        w, lambda c: _authorize(c, w, "pending", request_ttl=timedelta(seconds=3))
+        w, lambda c: _authorize(c, w, "pending", request_ttl=timedelta(seconds=5))
     ).permission_request_id
     assert asked is not None
 
@@ -322,17 +335,22 @@ def test_credential_revoked_while_waiting_for_the_approval_refuses(
     assert result.reason == "credential_invalid_or_revoked"
 
 
-def test_the_second_caller_of_an_approval_replays_the_first(
-    store_world: StoreWorld, migrated_db: DbEnv
+@pytest.mark.parametrize("permission", ["approval", "grant"])
+def test_the_second_caller_replays_the_first(
+    store_world: StoreWorld, migrated_db: DbEnv, permission: str
 ) -> None:
-    _approved_request(store_world, "approved")
+    w = store_world
+    if permission == "approval":
+        _approved_request(w, "same")
+    else:
+        _in_tx(w, lambda c: _create_default_grant(c, w))
     first: list[AuthorizationResult] = []
 
     second = _call_while_waiting(
-        store_world,
+        w,
         migrated_db,
-        hold=lambda c: first.append(_authorize(c, store_world, "approved")),
-        call=lambda c: _authorize(c, store_world, "approved"),
+        hold=lambda c: first.append(_authorize(c, w, "same")),
+        call=lambda c: _authorize(c, w, "same"),
     )
 
     assert isinstance(second, AuthorizationResult)
@@ -357,6 +375,8 @@ def test_a_grant_replaced_while_waiting_is_used_in_its_new_form(
                 grant_id=grant.id,
                 targets=(_DEFAULT_TARGET, _OTHER_TARGET),
                 reason="wider",
+                limits=None,
+                expires_at=None,
             ).id
         ),
         call=lambda c: _authorize(c, store_world, "waited", target=_OTHER_TARGET),
@@ -422,6 +442,8 @@ def test_an_actor_removed_while_waiting_is_denied(
                 grant_id=grant.id,
                 targets=(_DEFAULT_TARGET,),
                 reason="late",
+                limits=None,
+                expires_at=None,
             )
         else:
             call = lambda c: revoke_grant(
@@ -496,6 +518,8 @@ def test_store_changes_need_a_read_committed_transaction(
             grant_id=make_id("grant"),
             targets=(_DEFAULT_TARGET,),
             reason="r",
+            limits=None,
+            expires_at=None,
         ),
         lambda c: revoke_grant(c, actor=actor, grant_id=make_id("grant"), reason="r"),
         lambda c: decide_permission_request(
@@ -535,54 +559,6 @@ def test_store_changes_need_a_read_committed_transaction(
         engine.dispose()
 
 
-def test_a_grant_with_unreadable_targets_can_still_be_revoked(
-    store_world: StoreWorld, migrated_db: DbEnv
-) -> None:
-    grant = _in_tx(store_world, lambda c: _create_default_grant(c, store_world))
-    with connect(migrated_db.superuser, autocommit=False) as conn:
-        run_sql(conn, "SET LOCAL session_replication_role = 'replica'")
-        run_sql(
-            conn,
-            "UPDATE public.permission_grants SET targets = %s WHERE id = %s",
-            [Jsonb([{"bad": "shape"}]), grant.id],
-        )
-        conn.commit()
-
-    revoked = _in_tx(
-        store_world,
-        lambda c: revoke_grant(
-            c,
-            actor=_human_actor(store_world.owner_id),
-            grant_id=grant.id,
-            reason="stop",
-        ),
-    )
-
-    assert revoked.revoke_reason == "user_revoked"
-    assert revoked.targets == ()
-
-
-def test_another_run_with_the_same_key_cannot_use_the_grant_use(
-    store_world: StoreWorld, migrated_db: DbEnv
-) -> None:
-    w = store_world
-    _in_tx(w, lambda c: _create_default_grant(c, w))
-    other_run = make_id("run")
-    _owner_sql(
-        migrated_db,
-        "INSERT INTO public.runs (id, owner_id, project_id, temporal_workflow_id,"
-        " temporal_run_id, status) VALUES (%s, %s, %s, 'wf-b', 'tr-b', 'running')",
-        [other_run, w.owner_id, w.project_id],
-    )
-    first = _in_tx(w, lambda c: _authorize(c, w, "shared"))
-    second = _in_tx(w, lambda c: _authorize(c, w, "shared", run_id=other_run))
-
-    assert first.verdict == PermissionVerdict.allow
-    assert second.verdict == PermissionVerdict.refuse
-    assert second.reason == "idempotency_key_conflict"
-    assert second.grant_use_id is None
-
-
 def test_a_run_tainted_while_the_gate_waits_asks(
     store_world: StoreWorld, migrated_db: DbEnv
 ) -> None:
@@ -600,26 +576,6 @@ def test_a_run_tainted_while_the_gate_waits_asks(
 
     assert isinstance(result, AuthorizationResult)
     assert (result.verdict, result.reason) == (PermissionVerdict.ask, "tainted_session")
-
-
-def test_the_same_key_under_a_grant_is_used_once(
-    store_world: StoreWorld, migrated_db: DbEnv
-) -> None:
-    w = store_world
-    _in_tx(w, lambda c: _create_default_grant(c, w))
-    first: list[AuthorizationResult] = []
-
-    second = _call_while_waiting(
-        w,
-        migrated_db,
-        hold=lambda c: first.append(_authorize(c, w, "same")),
-        call=lambda c: _authorize(c, w, "same"),
-    )
-
-    assert isinstance(second, AuthorizationResult)
-    assert (first[0].verdict, first[0].replayed) == (PermissionVerdict.allow, False)
-    assert (second.verdict, second.replayed) == (PermissionVerdict.allow, True)
-    assert second.outside_action_id == first[0].outside_action_id
 
 
 def test_the_last_use_of_a_grant_goes_to_one_caller(
@@ -706,3 +662,157 @@ def test_a_use_is_dated_after_the_wait_for_the_grant(
         ).scalar_one(),
     )
     assert used_at >= released[0]
+
+
+def test_a_revocation_waits_for_an_authorization_and_then_holds(
+    store_world: StoreWorld, migrated_db: DbEnv
+) -> None:
+    w = store_world
+    grant = _in_tx(w, lambda c: _create_default_grant(c, w))
+
+    revoked = _call_while_waiting(
+        w,
+        migrated_db,
+        hold=lambda c: _authorize(c, w, "before"),
+        call=lambda c: revoke_grant(
+            c, actor=_human_actor(w.owner_id), grant_id=grant.id, reason="stop"
+        ),
+    )
+
+    assert isinstance(revoked, PermissionGrantRecord)
+    after = _in_tx(w, lambda c: _authorize(c, w, "after"))
+    assert (after.verdict, after.reason) == (PermissionVerdict.ask, "no_matching_grant")
+
+
+@pytest.mark.parametrize("operation", ["authorize", "create", "widen", "approve"])
+def test_a_binding_changed_while_waiting_stops_the_call(
+    store_world: StoreWorld, migrated_db: DbEnv, operation: str
+) -> None:
+    w = store_world
+    actor = _human_actor(w.owner_id)
+    call: Callable[[Connection], object]
+    if operation == "authorize":
+        _in_tx(w, lambda c: _create_default_grant(c, w))
+        call = lambda c: _authorize(c, w, "waited")
+    elif operation == "create":
+        call = lambda c: _create_default_grant(c, w)
+    elif operation == "widen":
+        grant = _in_tx(w, lambda c: _create_default_grant(c, w))
+        call = lambda c: widen_grant(
+            c,
+            actor=actor,
+            grant_id=grant.id,
+            targets=(_OTHER_TARGET,),
+            reason="late",
+            limits=None,
+            expires_at=None,
+        )
+    else:
+        asked = _in_tx(w, lambda c: _authorize(c, w, "pending")).permission_request_id
+        assert asked is not None
+        call = lambda c: decide_permission_request(
+            c, actor=actor, request_id=asked, outcome="approved", reason="late"
+        )
+
+    result = _call_while_waiting(
+        w,
+        migrated_db,
+        hold=lambda c: c.execute(
+            text(
+                "UPDATE project_integration_bindings SET access = 'read' WHERE id = :id"
+            ),
+            {"id": w.bot_binding_id},
+        ),
+        call=call,
+    )
+
+    if operation == "authorize":
+        assert isinstance(result, AuthorizationResult)
+        assert (result.verdict, result.reason) == (
+            PermissionVerdict.refuse,
+            "binding_read_only",
+        )
+    elif operation == "create":
+        assert isinstance(result, PermissionValidationError)
+    else:
+        assert isinstance(result, PermissionConflictError)
+        assert "no longer matches" in str(result)
+
+
+@pytest.mark.parametrize("permission", ["grant", "approval"])
+def test_outside_writes_locked_while_waiting_refuse(
+    store_world: StoreWorld, migrated_db: DbEnv, permission: str
+) -> None:
+    w = store_world
+    unlocked = [True]
+    hold: Callable[[Connection], object]
+    if permission == "grant":
+        grant = _in_tx(w, lambda c: _create_default_grant(c, w))
+        hold = _advisory(f"perm_grant:{grant.id}")
+    else:
+        hold = _lock_request(_approved_request(w, "waited"))
+
+    def is_unlocked(_conn: Connection) -> bool:
+        return unlocked[0]
+
+    result = _call_while_waiting(
+        w,
+        migrated_db,
+        hold=hold,
+        call=lambda c: _authorize(c, w, "waited", require_unlocked=is_unlocked),
+        meanwhile=lambda: unlocked.__setitem__(0, False),
+    )
+
+    assert isinstance(result, AuthorizationResult)
+    assert (result.verdict, result.reason) == (
+        PermissionVerdict.refuse,
+        "restore_write_lock_active",
+    )
+    later = _in_tx(w, lambda c: _authorize(c, w, "waited"))
+    assert (later.verdict, later.replayed) == (PermissionVerdict.allow, False)
+
+
+@pytest.mark.parametrize("when", ["before", "while waiting"])
+def test_nobody_acts_as_a_deactivated_person(
+    store_world: StoreWorld, migrated_db: DbEnv, when: str
+) -> None:
+    w = store_world
+    person = {
+        "binding_id": w.person_binding_id,
+        "account_id": w.person_account_id,
+        "credential_id": w.person_credential_id,
+    }
+    grant = _in_tx(
+        w,
+        lambda c: _create_default_grant(
+            c, w, actor=_human_actor(w.other_user_id), binding_id=w.person_binding_id
+        ),
+    )
+    allowed = _in_tx(w, lambda c: _authorize(c, w, "active", **person))
+    assert allowed.verdict == PermissionVerdict.allow
+
+    def deactivate() -> None:
+        _owner_sql(
+            migrated_db,
+            "UPDATE public.users SET is_active = false WHERE id = %s",
+            [w.other_user_id],
+        )
+
+    result: object
+    if when == "before":
+        deactivate()
+        result = _in_tx(w, lambda c: _authorize(c, w, "inactive", **person))
+    else:
+        result = _call_while_waiting(
+            w,
+            migrated_db,
+            hold=_advisory(f"perm_grant:{grant.id}"),
+            call=lambda c: _authorize(c, w, "inactive", **person),
+            meanwhile=deactivate,
+        )
+
+    assert isinstance(result, AuthorizationResult)
+    assert (result.verdict, result.reason) == (
+        PermissionVerdict.refuse,
+        "represented_user_inactive",
+    )

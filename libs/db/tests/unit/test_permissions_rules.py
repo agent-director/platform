@@ -6,9 +6,17 @@ from functools import partial
 from typing import Any, override
 
 import pytest
-from _migration_support import DbEnv, connect, run_sql
+from _migration_support import DbEnv, connect
+from psycopg.types.json import Jsonb
 from sqlalchemy import Connection, text
-from test_permissions_races import _approved_request, _authorize, _in_tx
+from test_permissions_races import (
+    _approved_request,
+    _authorize,
+    _in_tx,
+    _owner_sql,
+    _replica_sql,
+    _revoke_credential,
+)
 from test_permissions_store import (  # noqa: F401 - ``store_world`` is a fixture
     _ALLOW_POLICY,
     _ASK_POLICY,
@@ -27,6 +35,9 @@ from test_permissions_store import (  # noqa: F401 - ``store_world`` is a fixtur
 
 from agent_director_db.ids import make_id
 from agent_director_db.permissions import (
+    MAX_GRANT_TARGETS,
+    AuthorizationResult,
+    GrantSpec,
     PermissionActor,
     PermissionConflictError,
     PermissionDeniedError,
@@ -34,7 +45,9 @@ from agent_director_db.permissions import (
     PermissionValidationError,
     create_grant,
     decide_permission_request,
+    inherit_parent_taint,
     mark_run_tainted,
+    record_outside_action_outcome,
     revoke_grant,
     widen_grant,
 )
@@ -46,6 +59,7 @@ from contracts.identity import (
 )
 from contracts.permissions import (
     ActionClass,
+    CallerKind,
     GrantLimits,
     PermissionVerdict,
     PolicyDecision,
@@ -87,15 +101,12 @@ def _ask(w: StoreWorld, key: str = "asked") -> str:
 
 
 def _expire(db: DbEnv, table: str, row_id: str) -> None:
-    with connect(db.superuser, autocommit=False) as conn:
-        run_sql(conn, "SET LOCAL session_replication_role = 'replica'")
-        run_sql(
-            conn,
-            f"UPDATE public.{table} SET created_at = now() - interval '2 hours',"
-            " expires_at = now() - interval '1 hour' WHERE id = %s",
-            [row_id],
-        )
-        conn.commit()
+    _replica_sql(
+        db,
+        f"UPDATE public.{table} SET created_at = now() - interval '2 hours',"
+        " expires_at = now() - interval '1 hour' WHERE id = %s",
+        [row_id],
+    )
 
 
 _ACTORS: dict[str, Callable[[StoreWorld], PermissionActor]] = {
@@ -127,7 +138,13 @@ def test_actors_without_the_right_cannot_create_widen_or_decide(
         _in_tx(
             w,
             lambda c: widen_grant(
-                c, actor=actor, grant_id=grant.id, targets=(_OTHER_TARGET,), reason="r"
+                c,
+                actor=actor,
+                grant_id=grant.id,
+                targets=(_OTHER_TARGET,),
+                reason="r",
+                limits=None,
+                expires_at=None,
             ),
         )
     for outcome in ("approved", "denied"):
@@ -152,6 +169,10 @@ def test_actors_without_the_right_cannot_create_widen_or_decide(
         ({"target": _OTHER_TARGET}, "proposal_envelope_mismatch"),
         ({"tool_ref": "github/other@1"}, "proposal_envelope_mismatch"),
         ({"action_class": ActionClass.tracker_write}, "proposal_envelope_mismatch"),
+        ({"run_id": "closed_run_id"}, "proposal_envelope_mismatch"),
+        ({"binding_id": "person_binding_id"}, "proposal_envelope_mismatch"),
+        ({"project_id": "other_project_id"}, "proposal_envelope_mismatch"),
+        ({"caller_kind": CallerKind.agent}, "proposal_envelope_mismatch"),
         ({"account_id": "person_account_id"}, "account_mismatch"),
         ({"credential_id": "person_credential_id"}, "credential_mismatch"),
     ],
@@ -162,7 +183,7 @@ def test_an_envelope_that_differs_is_refused(
     w = store_world
     _in_tx(w, lambda c: _create_default_grant(c, w))
     overrides = {
-        name: getattr(w, value) if name in ("account_id", "credential_id") else value
+        name: getattr(w, value) if name.endswith("_id") else value
         for name, value in overrides.items()
     }
     _, envelope, digest, _ = _make_pair(w, idempotency_key="differs", **overrides)
@@ -333,7 +354,13 @@ def test_an_expired_grant_does_not_authorize_and_cannot_be_widened(
 
 
 def _widen(conn: Connection, w: StoreWorld, grant_id: str, **overrides: Any) -> object:
-    kwargs: dict[str, Any] = {"targets": (_OTHER_TARGET,), "reason": "r", **overrides}
+    kwargs: dict[str, Any] = {
+        "targets": (_OTHER_TARGET,),
+        "limits": None,
+        "expires_at": None,
+        "reason": "r",
+        **overrides,
+    }
     return widen_grant(
         conn, actor=_human_actor(w.owner_id), grant_id=grant_id, **kwargs
     )
@@ -367,15 +394,12 @@ def test_revoked_and_imported_grants_cannot_change(
         with pytest.raises(PermissionConflictError, match="already revoked"):
             _in_tx(w, lambda c, change=change: change(c, w, grant.id))
 
-    with connect(migrated_db.superuser, autocommit=False) as conn:
-        run_sql(conn, "SET LOCAL session_replication_role = 'replica'")
-        run_sql(
-            conn,
-            "UPDATE public.permission_grants SET origin = 'import',"
-            " import_batch_id = %s, imported_at = now() WHERE id = %s",
-            [make_id("import"), grant.id],
-        )
-        conn.commit()
+    _replica_sql(
+        migrated_db,
+        "UPDATE public.permission_grants SET origin = 'import',"
+        " import_batch_id = %s, imported_at = now() WHERE id = %s",
+        [make_id("import"), grant.id],
+    )
     for change in (_widen, _revoke):
         with pytest.raises(PermissionConflictError, match="imported"):
             _in_tx(w, lambda c, change=change: change(c, w, grant.id))
@@ -399,12 +423,7 @@ def test_requests_that_are_decided_expired_or_lost_their_credential_stay_closed(
         _in_tx(w, lambda c: _decide(c, w, expired))
 
     orphaned = _ask(w, "orphaned")
-    with connect(migrated_db.owner) as conn:
-        run_sql(
-            conn,
-            "UPDATE public.credentials SET revoked_at = now() WHERE id = %s",
-            [w.credential_id],
-        )
+    _revoke_credential(w, migrated_db)
     with pytest.raises(PermissionConflictError, match="credential"):
         _in_tx(w, lambda c: _decide(c, w, orphaned))
     _in_tx(w, lambda c: _decide(c, w, orphaned, "denied"))
@@ -417,6 +436,7 @@ def test_requests_that_are_decided_expired_or_lost_their_credential_stay_closed(
         {"reason": "nul\x00"},
         {"targets": ()},
         {"targets": ("not a target",)},
+        {"targets": (_DEFAULT_TARGET,) * (MAX_GRANT_TARGETS + 1)},
         {"expires_at": datetime(2020, 1, 1, tzinfo=UTC)},
         {"expires_at": datetime(2999, 1, 1)},
         {"allow_when_tainted": 1},
@@ -580,15 +600,11 @@ def test_taint_never_moves_the_last_change_of_a_run_back(
     store_world: StoreWorld, migrated_db: DbEnv
 ) -> None:
     w = store_world
-    with connect(migrated_db.superuser, autocommit=False) as conn:
-        run_sql(conn, "SET LOCAL session_replication_role = 'replica'")
-        run_sql(
-            conn,
-            "UPDATE public.runs SET updated_at = now() + interval '1 hour'"
-            " WHERE id = %s",
-            [w.open_run_id],
-        )
-        conn.commit()
+    _replica_sql(
+        migrated_db,
+        "UPDATE public.runs SET updated_at = now() + interval '1 hour' WHERE id = %s",
+        [w.open_run_id],
+    )
 
     def updated_at(conn: Connection) -> datetime:
         return conn.execute(
@@ -600,3 +616,251 @@ def test_taint_never_moves_the_last_change_of_a_run_back(
         w, lambda c: mark_run_tainted(c, project_id=w.project_id, run_id=w.open_run_id)
     )
     assert _in_tx(w, updated_at) == before
+
+
+@pytest.mark.parametrize(
+    "changed", [{"step_key": "step-2"}, {"envelope_object_key": "other.json"}]
+)
+def test_a_changed_call_does_not_replay_an_allowed_one(
+    store_world: StoreWorld, changed: dict[str, str]
+) -> None:
+    w = store_world
+    _in_tx(w, lambda c: _create_default_grant(c, w))
+    assert _in_tx(w, lambda c: _authorize(c, w, "key")).verdict == "allow"
+
+    def again(conn: Connection) -> AuthorizationResult:
+        if "step_key" in changed:
+            proposal, *_ = _make_pair(
+                w, idempotency_key="key", step_key=changed["step_key"]
+            )
+            return _authorize(conn, w, "key", proposal=proposal)
+        object_key = _envelope_key(w.project_id, changed["envelope_object_key"])
+        return _authorize(conn, w, "key", envelope_object_key=object_key)
+
+    result = _in_tx(w, again)
+
+    assert (result.verdict, result.reason) == (
+        PermissionVerdict.refuse,
+        "idempotency_key_conflict",
+    )
+
+
+def test_a_pending_request_covers_one_stored_envelope(store_world: StoreWorld) -> None:
+    w = store_world
+    _ask(w, "key")
+
+    result = _in_tx(
+        w,
+        lambda c: _authorize(
+            c,
+            w,
+            "key",
+            envelope_object_key=_envelope_key(w.project_id, "other.json"),
+        ),
+    )
+
+    assert (result.verdict, result.reason) == (
+        PermissionVerdict.refuse,
+        "permission_request_mismatch",
+    )
+
+
+def _bad_sql(conn: Connection, /, **_arguments: str) -> bool:
+    conn.execute(text("SELECT 1 / 0"))
+    return True
+
+
+@pytest.mark.parametrize(
+    ("hook", "reason"),
+    [
+        ("tool_checker", "tool_check_failed"),
+        ("require_unlocked", "restore_lock_check_failed"),
+    ],
+)
+def test_a_database_error_in_a_hook_leaves_the_transaction_usable(
+    store_world: StoreWorld, hook: str, reason: str
+) -> None:
+    w = store_world
+
+    def call(conn: Connection) -> tuple[AuthorizationResult, int]:
+        result = _authorize(conn, w, "key", **{hook: _bad_sql})
+        return result, conn.execute(text("SELECT 1")).scalar_one()
+
+    result, usable = _in_tx(w, call)
+
+    assert (result.verdict, result.reason) == (PermissionVerdict.refuse, reason)
+    assert usable == 1
+
+
+def test_break_glass_does_not_let_a_project_admin_revoke(
+    store_world: StoreWorld,
+) -> None:
+    w = store_world
+    grant = _in_tx(w, lambda c: _create_default_grant(c, w))
+    actor = _human_actor(w.owner_id, surface=IdentitySurface.break_glass)
+    with pytest.raises(PermissionDeniedError):
+        _in_tx(w, lambda c: revoke_grant(c, actor=actor, grant_id=grant.id, reason="r"))
+    assert _in_tx(w, lambda c: _authorize(c, w, "key")).verdict == "allow"
+
+
+def test_an_account_outside_the_areas_of_the_project_gets_no_permission(
+    store_world: StoreWorld, migrated_db: DbEnv
+) -> None:
+    w = store_world
+    request_id = _ask(w)
+    grant = _in_tx(w, lambda c: _create_default_grant(c, w))
+    _replica_sql(
+        migrated_db,
+        "DELETE FROM public.project_areas WHERE project_id = %s AND area_id = %s",
+        [w.project_id, w.area_id],
+    )
+    attempts: list[Callable[[Connection], object]] = [
+        lambda c: _create_default_grant(c, w),
+        lambda c: _widen(c, w, grant.id),
+        lambda c: _decide(c, w, request_id),
+    ]
+    for attempt in attempts:
+        with pytest.raises(PermissionDeniedError):
+            _in_tx(w, attempt)
+    _in_tx(w, lambda c: _decide(c, w, request_id, "denied"))
+
+
+def test_an_approval_replaces_an_expired_grant(
+    store_world: StoreWorld, migrated_db: DbEnv
+) -> None:
+    w = store_world
+    request_id = _ask(w)
+    old = _in_tx(
+        w,
+        lambda c: _create_default_grant(
+            c, w, expires_at=datetime.now(UTC) + timedelta(hours=1)
+        ),
+    )
+    _expire(migrated_db, "permission_grants", old.id)
+
+    decided = _in_tx(
+        w,
+        lambda c: decide_permission_request(
+            c,
+            actor=_human_actor(w.owner_id),
+            request_id=request_id,
+            outcome="approved",
+            reason="always",
+            create_ongoing_grant=GrantSpec(
+                targets=(_DEFAULT_TARGET,),
+                limits=None,
+                expires_at=None,
+            ),
+        ),
+    )
+
+    assert decided.grant is not None
+    assert decided.grant.supersedes_grant_id is None
+    reason = _in_tx(
+        w,
+        lambda c: c.execute(
+            text("SELECT revoke_reason FROM permission_grants WHERE id = :id"),
+            {"id": old.id},
+        ).scalar_one(),
+    )
+    assert reason == "expired"
+
+
+def _mark_imported(db: DbEnv, table: str, row_id: str) -> None:
+    _replica_sql(
+        db,
+        f"UPDATE public.{table} SET origin = 'import', import_batch_id = %s,"
+        " imported_at = now() WHERE id = %s",
+        [make_id("import"), row_id],
+    )
+
+
+def test_imported_rows_authorize_nothing_and_cannot_change(
+    store_world: StoreWorld, migrated_db: DbEnv
+) -> None:
+    w = store_world
+    request_id = _ask(w, "asked")
+    grant = _in_tx(w, lambda c: _create_default_grant(c, w))
+    action_id = _in_tx(w, lambda c: _authorize(c, w, "used")).outside_action_id
+    assert action_id is not None
+    _mark_imported(migrated_db, "permission_requests", request_id)
+    _mark_imported(migrated_db, "permission_grants", grant.id)
+    _mark_imported(migrated_db, "outside_actions", action_id)
+
+    result = _in_tx(w, lambda c: _authorize(c, w, "new"))
+
+    assert (result.verdict, result.reason) == (
+        PermissionVerdict.ask,
+        "no_matching_grant",
+    )
+    with pytest.raises(PermissionConflictError, match="imported"):
+        _in_tx(w, lambda c: _decide(c, w, request_id))
+    with pytest.raises(PermissionConflictError, match="imported"):
+        _in_tx(
+            w,
+            lambda c: record_outside_action_outcome(
+                c,
+                project_id=w.project_id,
+                outside_action_id=action_id,
+                status="succeeded",
+            ),
+        )
+
+
+def test_taint_is_not_inherited_from_another_project(store_world: StoreWorld) -> None:
+    w = store_world
+    with pytest.raises(PermissionNotFoundError, match="parent run"):
+        _in_tx(
+            w,
+            lambda c: inherit_parent_taint(
+                c,
+                project_id=w.project_id,
+                child_run_id=w.open_run_id,
+                parent_run_id=w.other_project_run_id,
+            ),
+        )
+
+
+def test_a_grant_with_unreadable_targets_can_still_be_revoked(
+    store_world: StoreWorld, migrated_db: DbEnv
+) -> None:
+    grant = _in_tx(store_world, lambda c: _create_default_grant(c, store_world))
+    _replica_sql(
+        migrated_db,
+        "UPDATE public.permission_grants SET targets = %s WHERE id = %s",
+        [Jsonb([{"bad": "shape"}]), grant.id],
+    )
+
+    revoked = _in_tx(
+        store_world,
+        lambda c: revoke_grant(
+            c,
+            actor=_human_actor(store_world.owner_id),
+            grant_id=grant.id,
+            reason="stop",
+        ),
+    )
+
+    assert revoked.revoke_reason == "user_revoked"
+    assert revoked.targets == ()
+
+
+def test_another_run_with_the_same_key_cannot_use_the_grant_use(
+    store_world: StoreWorld, migrated_db: DbEnv
+) -> None:
+    w = store_world
+    _in_tx(w, lambda c: _create_default_grant(c, w))
+    other_run = make_id("run")
+    _owner_sql(
+        migrated_db,
+        "INSERT INTO public.runs (id, owner_id, project_id, temporal_workflow_id,"
+        " temporal_run_id, status) VALUES (%s, %s, %s, 'wf-b', 'tr-b', 'running')",
+        [other_run, w.owner_id, w.project_id],
+    )
+    first = _in_tx(w, lambda c: _authorize(c, w, "shared"))
+    second = _in_tx(w, lambda c: _authorize(c, w, "shared", run_id=other_run))
+
+    assert first.verdict == PermissionVerdict.allow
+    assert second.verdict == PermissionVerdict.refuse
+    assert second.reason == "idempotency_key_conflict"
+    assert second.grant_use_id is None
