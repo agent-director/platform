@@ -35,6 +35,7 @@ from sandbox_exec.runner import (
     EXIT_STILL_RUNNING,
     EXIT_UNKNOWN,
     EXIT_UPLOAD_INCOMPLETE,
+    MAX_UPLOAD_DEPTH,
     MAX_UPLOAD_ENTRIES,
     build_command_env,
     cancel_run,
@@ -110,6 +111,21 @@ def _orphan_a_command(runs_dir: Path, run_id: str, **options: Any) -> int:
     os.kill(supervisor_pid, signal.SIGKILL)
     assert _wait_for_status(runs_dir, run_id)["status"] == "lost"
     return command_pid
+
+
+def _dead_run(runs_dir: Path, run_id: str) -> Path:
+    """A run folder whose supervisor is gone without a result."""
+    run_dir = runs_dir / run_id
+    run_dir.mkdir(parents=True)
+    for name in ("stdout", "stderr", "runner.lock", "cancel.armed"):
+        (run_dir / name).touch()
+    meta = {
+        "id": run_id,
+        "group": "grp-1",
+        "started_at": "2026-12-29T00:00:00.000000Z",
+    }
+    (run_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return run_dir
 
 
 def _wait_for_status(
@@ -199,72 +215,19 @@ def test_run_directory_mode_and_symlink_refusal(tmp_path: Path) -> None:
 def test_upload_valid_and_failure_leaves_id_free(tmp_path: Path) -> None:
     runs_dir = tmp_path / "runs"
     tar_bytes = _make_tar([("sub/hello.txt", b"hello world")])
-    digest = hashlib.sha256(tar_bytes).hexdigest()
+    valid = _tar_upload(tar_bytes)
+    for fault in (
+        {"stdin_stream": io.BytesIO(tar_bytes[:-5])},
+        {"stdin_stream": io.BytesIO(tar_bytes + b"extra")},
+        {"files_sha256": "0" * 64, "stdin_stream": io.BytesIO(tar_bytes)},
+    ):
+        upload = {**valid, **fault}
+        assert _start(runs_dir, "up-1", "pass", **upload) == EXIT_UPLOAD_INCOMPLETE
+        assert not (runs_dir / "up-1").exists()
 
-    # 1. Cut upload (too short) -> exit 6, id stays free.
-    assert (
-        run_command(
-            runs_dir=runs_dir,
-            run_id="up-1",
-            group="grp-1",
-            timeout=10.0,
-            command=[sys.executable, "-c", "print('should not run')"],
-            files_bytes=len(tar_bytes),
-            files_sha256=digest,
-            stdin_stream=io.BytesIO(tar_bytes[:-5]),
-        )
-        == EXIT_UPLOAD_INCOMPLETE
-    )
-    assert not (runs_dir / "up-1").exists()
-
-    # 2. Too-long upload -> exit 6, id stays free.
-    assert (
-        run_command(
-            runs_dir=runs_dir,
-            run_id="up-1",
-            group="grp-1",
-            timeout=10.0,
-            command=[sys.executable, "-c", "print('should not run')"],
-            files_bytes=len(tar_bytes),
-            files_sha256=digest,
-            stdin_stream=io.BytesIO(tar_bytes + b"extra"),
-        )
-        == EXIT_UPLOAD_INCOMPLETE
-    )
-    assert not (runs_dir / "up-1").exists()
-
-    # 3. Wrong digest -> exit 6, id stays free.
-    assert (
-        run_command(
-            runs_dir=runs_dir,
-            run_id="up-1",
-            group="grp-1",
-            timeout=10.0,
-            command=[sys.executable, "-c", "print('should not run')"],
-            files_bytes=len(tar_bytes),
-            files_sha256="0" * 64,
-            stdin_stream=io.BytesIO(tar_bytes),
-        )
-        == EXIT_UPLOAD_INCOMPLETE
-    )
-    assert not (runs_dir / "up-1").exists()
-
-    # 4. Same id succeeds on the next valid try and files are extracted.
-    code = run_command(
-        runs_dir=runs_dir,
-        run_id="up-1",
-        group="grp-1",
-        timeout=10.0,
-        command=[
-            sys.executable,
-            "-c",
-            f"import pathlib; print(pathlib.Path({str(runs_dir / 'up-1' / 'files' / 'sub' / 'hello.txt')!r}).read_text())",
-        ],
-        files_bytes=len(tar_bytes),
-        files_sha256=digest,
-        stdin_stream=io.BytesIO(tar_bytes),
-    )
-    assert code == EXIT_OK
+    uploaded = runs_dir / "up-1" / "files" / "sub" / "hello.txt"
+    script = f"import pathlib; print(pathlib.Path({str(uploaded)!r}).read_text())"
+    assert _start(runs_dir, "up-1", script, **valid) == EXIT_OK
     result = _wait_for_status(runs_dir, "up-1")
     assert result["status"] == "exited"
     assert result["exit_code"] == 0
@@ -394,23 +357,7 @@ def test_malicious_or_oversized_tar_refused(tmp_path: Path, tar_builder: str) ->
 
 def test_crash_between_rename_and_start_reports_lost(tmp_path: Path) -> None:
     runs_dir = tmp_path / "runs"
-    run_dir = runs_dir / "crashed-1"
-    run_dir.mkdir(parents=True)
-    os.chmod(run_dir, 0o700)
-    (run_dir / "meta.json").write_text(
-        json.dumps(
-            {
-                "id": "crashed-1",
-                "group": "grp-1",
-                "started_at": "2026-12-29T00:00:00.000000Z",
-            }
-        ),
-        encoding="utf-8",
-    )
-    (run_dir / "stdout").write_bytes(b"")
-    (run_dir / "stderr").write_bytes(b"")
-    # Unlocked runner.lock and no result.json simulates crash right after rename.
-    (run_dir / "runner.lock").write_bytes(b"")
+    _dead_run(runs_dir, "crashed-1")
 
     code, payload = status_run(runs_dir, "crashed-1")
     assert code == EXIT_OK
@@ -1136,22 +1083,7 @@ def test_command_results_fixture_matches_real_runner_schema(tmp_path: Path) -> N
     real_by_key[("not_started", False)] = _wait_for_status(runs_dir, "fx-not-started")
 
     # 7. lost (unlocked runner.lock, no result.json)
-    lost_dir = runs_dir / "fx-lost"
-    lost_dir.mkdir(parents=True)
-    os.chmod(lost_dir, 0o700)
-    (lost_dir / "meta.json").write_text(
-        json.dumps(
-            {
-                "id": "fx-lost",
-                "group": "fx-grp",
-                "started_at": "2026-12-29T12:00:00.000000Z",
-            }
-        ),
-        encoding="utf-8",
-    )
-    (lost_dir / "stdout").write_bytes(b"part")
-    (lost_dir / "stderr").write_bytes(b"")
-    (lost_dir / "runner.lock").write_bytes(b"")
+    _dead_run(runs_dir, "fx-lost")
     lost_code, lost_res = status_run(runs_dir, "fx-lost")
     assert lost_code == EXIT_OK and lost_res is not None
     real_by_key[("lost", True)] = lost_res
@@ -1762,7 +1694,8 @@ def test_build_command_env_handles_non_dict_and_symlink_env_file(
 
     mixed_env = tmp_path / "mixed.json"
     mixed_env.write_text(json.dumps({"GOOD": "ok", "BAD": 123}), encoding="utf-8")
-    assert build_command_env(base_env={}, env_file=mixed_env) == {"GOOD": "ok"}
+    with pytest.raises(TypeError):
+        build_command_env(base_env={}, env_file=mixed_env)
 
     real_env = tmp_path / "real.json"
     real_env.write_text(json.dumps({"LEAK": "should-ignore"}), encoding="utf-8")
@@ -2005,7 +1938,18 @@ def _broken_archives() -> dict[str, bytes]:
     record = b"12 path=abc\n"
     pax.size = len(record)
     pax_block = pax.tobuf(tarfile.USTAR_FORMAT) + record.ljust(512, b"\0")
+    extended_sparse = bytearray(_sparse_tar(4096)[:512])
+    extended_sparse[482] = 1
+    extended_sparse[148:156] = b" " * 8
+    extended_sparse[148:156] = b"%06o\0 " % sum(extended_sparse)
+    negative = tarfile.TarInfo("x")
+    negative.type = tarfile.XHDTYPE
+    record = b"13 size=-512\n"
+    negative.size = len(record)
+    negative_size = negative.tobuf(tarfile.USTAR_FORMAT) + record.ljust(512, b"\0")
     return {
+        "sparse header without its extension": bytes(extended_sparse),
+        "only member has a negative size": negative_size + _make_tar([("a", b"")]),
         "damaged second header": bytes(bad_header),
         "cut second header": two_files[: 1024 + 300],
         "cut before the end marker": two_files[:2048],
@@ -2145,15 +2089,6 @@ def test_cancel_outlasts_a_command_that_keeps_forking(tmp_path: Path) -> None:
     size = log.stat().st_size
     time.sleep(0.3)
     assert log.stat().st_size == size
-
-
-def _dead_run(runs_dir: Path, run_id: str) -> Path:
-    """A run folder whose supervisor is gone without a result."""
-    run_dir = runs_dir / run_id
-    run_dir.mkdir(parents=True)
-    for name in ("stdout", "stderr", "runner.lock", "cancel.armed"):
-        (run_dir / name).touch()
-    return run_dir
 
 
 def test_follow_ends_when_the_supervisor_has_died(tmp_path: Path) -> None:
@@ -2319,9 +2254,20 @@ def test_an_upload_that_is_declared_too_large_is_refused_unread(tmp_path: Path) 
         ([(f"f{i}", b"") for i in range(MAX_UPLOAD_ENTRIES)], 0, True),
         ([(f"d/f{i}", b"") for i in range(MAX_UPLOAD_ENTRIES - 1)], 0, True),
         ([(f"d/f{i}", b"") for i in range(MAX_UPLOAD_ENTRIES)], 0, False),
-        ([("d/" * MAX_UPLOAD_ENTRIES + "f", b"")], 0, False),
+        ([("d/" * (MAX_UPLOAD_DEPTH - 1) + "f", b"")], 0, True),
+        ([("d/" * MAX_UPLOAD_DEPTH + "f", b"")], 0, False),
+        ([("d" * 200 + "/./" * 1400 + "f", b"")], 0, False),
     ],
-    ids=["size", "size+1", "files", "files in folder", "files in folder+1", "deep"],
+    ids=[
+        "size",
+        "size+1",
+        "files",
+        "files in folder",
+        "files in folder+1",
+        "depth",
+        "depth+1",
+        "long name",
+    ],
 )
 def test_upload_limits_are_exact(
     tmp_path: Path, entries: list[tuple[str, bytes]], max_bytes: int, accepted: bool
@@ -2442,3 +2388,12 @@ print(tree.gone, len(scans) > 3)
         timeout=30,
     )
     assert proc.stdout.split() == ["True", "True"], proc.stderr
+
+
+def test_a_dead_run_without_metadata_always_reports_the_same_start(
+    tmp_path: Path,
+) -> None:
+    (_dead_run(tmp_path / "runs", "bare-1") / "meta.json").unlink()
+    first = status_run(tmp_path / "runs", "bare-1")
+    assert first[1] is not None and first[1]["group"] == "unknown"
+    assert status_run(tmp_path / "runs", "bare-1") == first

@@ -1,7 +1,7 @@
 title = "The sandbox image holds a command helper instead of the Robyn stub"
 breaks = "A container of the sandbox image prints its version and exits instead of staying up, the image no longer holds Robyn or the sandbox_exec.daemon module, and contracts no longer exports HealthResponse, HydrateRequest and HydrateResponse."
 steps = [
-  "If you start the sandbox image yourself and need it to stay up, give it a long-running command of its own; nothing in the platform starts it.",
+  "If you start the sandbox image yourself and need it to stay up, replace its entrypoint with a long-running program that the image holds, such as /opt/agent-director/bin/python3; nothing in the platform starts it.",
   "Remove imports of HealthResponse, HydrateRequest and HydrateResponse from your own code; they have no replacement.",
   "Deploy the new version.",
 ]

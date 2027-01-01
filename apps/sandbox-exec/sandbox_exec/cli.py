@@ -212,8 +212,11 @@ def _dispatch(
     if subcommand == "exec":
         try:
             merged = build_command_env(_parse_env_pairs(ns.env), env_file=env_file)
+        except (TypeError, ValueError):
+            return EXIT_REFUSED
+        try:
             _exec_command(cmd_argv, cwd=ns.cwd, env=merged)
-        except (OSError, TypeError, ValueError):
+        except (OSError, ValueError):
             return EXIT_REFUSED
 
     raise AssertionError(f"unhandled subcommand {subcommand}")

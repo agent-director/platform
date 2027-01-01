@@ -34,6 +34,7 @@ DEFAULT_ENV_FILE = Path("/opt/agent-director/env.json")
 DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 MAX_UPLOAD_ENTRIES = 1000
+MAX_UPLOAD_DEPTH = 100
 DEFAULT_CANCEL_GRACE_SECONDS = 10.0
 DEFAULT_CANCEL_WAIT_SECONDS = 30.0
 ABANDONED_STAGING_MAX_AGE_SECONDS = 3600.0
@@ -55,8 +56,10 @@ _MAX_CHUNKS_PER_TURN = 8
 _MAX_FINAL_DRAIN_CHUNKS = 64
 _MAX_JSON_BYTES = 1024 * 1024
 _POLL_SECONDS = 0.02
+_CANCEL_POLL_SECONDS = 0.05
 _SCAN_INTERVAL_SECONDS = 0.1
 _TAR_BLOCK = 512
+_MAX_PATH_LENGTH = 4096
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # The entry is gone, or is not the kind of file the helper creates.
@@ -80,12 +83,12 @@ def is_valid_token(value: str) -> bool:
     return bool(_ID_RE.fullmatch(value))
 
 
+def _iso(moment: datetime.datetime) -> str:
+    return moment.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
 def _utc_now_iso() -> str:
-    return (
-        datetime.datetime.now(datetime.UTC)
-        .isoformat(timespec="microseconds")
-        .replace("+00:00", "Z")
-    )
+    return _iso(datetime.datetime.now(datetime.UTC))
 
 
 def _signal_pid(pid: int, sig: int) -> None:
@@ -154,13 +157,13 @@ def _open_dir_or_none(path: str | Path, *, dir_fd: int | None = None) -> int | N
         raise
 
 
-def _has_linked_parent(runs_dir: Path) -> bool:
+def _leads_through_link(runs_dir: Path) -> bool:
     """Return True if any component of the runs folder is a symbolic link."""
     return os.path.realpath(runs_dir) != os.path.abspath(runs_dir)
 
 
 def _open_runs_dir(runs_dir: Path) -> int | None:
-    return None if _has_linked_parent(runs_dir) else _open_dir_or_none(runs_dir)
+    return None if _leads_through_link(runs_dir) else _open_dir_or_none(runs_dir)
 
 
 def _open_run_dir(runs_dir: Path, run_id: str) -> int | None:
@@ -314,8 +317,11 @@ def build_command_env(
         if not isinstance(raw, dict):
             raise TypeError(f"Invalid env file {target_env_file}: expected object")
         for key, value in raw.items():
-            if isinstance(value, str):
-                merged[key] = value
+            if not isinstance(value, str):
+                raise TypeError(
+                    f"Invalid env file {target_env_file}: {key} is no string"
+                )
+            merged[key] = value
     if env_overrides:
         merged.update(env_overrides)
     return merged
@@ -358,11 +364,12 @@ def _resolve_tar_member_target(
         or "\x00" in raw_name
         or "\\" in raw_name
         or raw_name.startswith("/")
+        or len(raw_name) > _MAX_PATH_LENGTH
     ):
         return (False, None)
     parts = PurePosixPath(raw_name).parts
-    # The limit on depth also keeps resolve() from walking an endless path.
-    if ".." in parts or len(parts) > MAX_UPLOAD_ENTRIES:
+    # Every folder on the path costs work for every member below it.
+    if ".." in parts or len(parts) > MAX_UPLOAD_DEPTH:
         return (False, None)
     if not parts:
         return (True, None) if member.isdir() else (False, None)
@@ -425,7 +432,8 @@ def _validate_and_extract_tar(
     paths: set[Path] = set()
     try:
         with tarfile.open(tar_path, mode="r:") as tf:
-            end_offset = tf.offset
+            # Without a member, as for a bad first one, the whole file must be zero.
+            end_offset = 0
             for member in tf:
                 total_members += 1
                 total_bytes += member.size
@@ -449,7 +457,8 @@ def _validate_and_extract_tar(
                         return False
                 end_offset = tf.offset
         return _ends_with_zero_blocks(tar_path, end_offset)
-    except (tarfile.TarError, ValueError, EOFError, RecursionError):
+    except (tarfile.TarError, ValueError, IndexError, EOFError, RecursionError):
+        # tarfile lets some of these out for a damaged header.
         return False
     except OSError as exc:
         if exc.errno in _BAD_ARCHIVE_ERRNOS:
@@ -615,7 +624,7 @@ def run_command(
         max_upload_bytes=max_upload_bytes,
         env_file=env_file,
     )
-    if merged_env is None or _has_linked_parent(runs_dir):
+    if merged_env is None or _leads_through_link(runs_dir):
         return EXIT_REFUSED
     try:
         runs_dir.mkdir(parents=True, exist_ok=True)
@@ -758,7 +767,8 @@ class _ProcessTree:
             return
         # The second pass reaches what was forked during the first. Later processes may
         # be clean-up commands of a SIGTERM handler, which get the grace period too.
-        self._signal_all(signal.SIGTERM, skip=self._signal_all(signal.SIGTERM))
+        first_pass = self._signal_all(signal.SIGTERM)
+        self._signal_all(signal.SIGTERM, skip=first_pass)
         deadline = time.monotonic() + grace_seconds
         while not self.gone and time.monotonic() < deadline:
             wait(_POLL_SECONDS)
@@ -858,7 +868,9 @@ def _supervise_child(
                 break
             if any(capture.write_error for capture in captures):
                 break
-            drain_ready(min(0.05, max(0.0, deadline - time.monotonic())))
+            drain_ready(
+                min(_CANCEL_POLL_SECONDS, max(0.0, deadline - time.monotonic()))
+            )
 
         tree.terminate(cancel_grace, drain_ready)
     for capture in captures:
@@ -984,11 +996,15 @@ def status_run(runs_dir: Path, run_id: str) -> tuple[int, dict[str, Any] | None]
             return (EXIT_STILL_RUNNING, None)
 
         meta = _read_json_in_dir(dir_fd, "meta.json") or {}
+        # CommandResult needs a group and a time, also when meta.json is damaged.
+        changed_at = datetime.datetime.fromtimestamp(
+            os.fstat(dir_fd).st_mtime, datetime.UTC
+        )
         lost_result = _build_result(
             run_id=run_id,
             group=str(meta.get("group", "unknown")),
             status="lost",
-            started_at=str(meta.get("started_at", _utc_now_iso())),
+            started_at=str(meta.get("started_at", _iso(changed_at))),
             ended_at=None,
             stdout_bytes=_file_size_in_dir(dir_fd, "stdout"),
             stderr_bytes=_file_size_in_dir(dir_fd, "stderr"),
@@ -1085,13 +1101,37 @@ def _trigger_cancel(dir_fd: int) -> None:
             os.close(_create_file(dir_fd, "cancel.flag"))
 
 
-def _wait_for_result(dir_fd: int, deadline: float) -> bool:
+def _cancel_one(parent_fd: int, name: str, group: str | None) -> tuple[bool, bool]:
+    """Ask one run to end. Returns (it is meant, it still has to end)."""
+    dir_fd = _open_dir_or_none(name, dir_fd=parent_fd)
+    if dir_fd is None:
+        return (False, False)
+    try:
+        if group is not None:
+            meta = _read_json_in_dir(dir_fd, "meta.json")
+            if meta is None and _is_runner_alive(dir_fd):
+                raise OSError(errno.EINVAL, "meta.json of a running command is damaged")
+            if meta is None or meta.get("group") != group:
+                return (False, False)
+        if _exists_in_dir(dir_fd, "result.json"):
+            return (True, False)
+        _trigger_cancel(dir_fd)
+        return (True, True)
+    finally:
+        os.close(dir_fd)
+
+
+def _wait_for_result(parent_fd: int, name: str, deadline: float) -> bool:
     """Wait for the end of a run. True only if its supervisor says that all is gone."""
-    while not _is_run_finished(dir_fd):
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(_POLL_SECONDS)
-    return _exists_in_dir(dir_fd, "result.json")
+    dir_fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    try:
+        while not _is_run_finished(dir_fd):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(_POLL_SECONDS)
+        return _exists_in_dir(dir_fd, "result.json")
+    finally:
+        os.close(dir_fd)
 
 
 def cancel_run(
@@ -1121,39 +1161,21 @@ def cancel_run(
         found = False
         confirmed = True
         pending: list[str] = []
-        for name in names:
-            if not is_valid_token(name):
-                continue
+        for name in filter(is_valid_token, names):
             try:
-                dir_fd = _open_dir_or_none(name, dir_fd=parent_fd)
-                if dir_fd is None:
-                    continue
-                try:
-                    if group is not None:
-                        meta = _read_json_in_dir(dir_fd, "meta.json")
-                        if meta is None:
-                            # Of an unknown group; only a running one matters.
-                            confirmed &= not _is_runner_alive(dir_fd)
-                            continue
-                        if meta.get("group") != group:
-                            continue
-                    found = True
-                    if not _exists_in_dir(dir_fd, "result.json"):
-                        pending.append(name)
-                        _trigger_cancel(dir_fd)
-                finally:
-                    os.close(dir_fd)
+                is_meant, must_end = _cancel_one(parent_fd, name, group)
             except OSError:
                 confirmed = False
+                continue
+            found = found or is_meant
+            if must_end:
+                pending.append(name)
 
         deadline = time.monotonic() + wait_seconds
         for name in pending:
             try:
-                dir_fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
-                try:
-                    confirmed &= _wait_for_result(dir_fd, deadline)
-                finally:
-                    os.close(dir_fd)
+                if not _wait_for_result(parent_fd, name, deadline):
+                    confirmed = False
             except OSError:
                 confirmed = False
     finally:

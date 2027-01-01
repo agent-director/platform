@@ -116,7 +116,7 @@ def _cli(*argv: str, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
     )
 
 
-def _run_args(runs: Path, run_id: str, *options: str) -> list[str]:
+def _run_args(runs: Path | str, run_id: str, *options: str) -> list[str]:
     return [
         *(
             "run",
@@ -241,20 +241,12 @@ def test_cli_run_follow_status_list_round_trip(
 
     code = main(
         [
-            "run",
-            "--runs",
-            runs,
-            "--id",
-            "cli-1",
-            "--group",
-            "g1",
-            "--timeout",
-            "10",
-            "--env",
-            "OVERRIDE_ME=from-flag",
-            "--env",
-            "ONLY_FLAG=flag-val",
-            "--",
+            *_run_args(
+                runs,
+                "cli-1",
+                "--env=OVERRIDE_ME=from-flag",
+                "--env=ONLY_FLAG=flag-val",
+            ),
             sys.executable,
             "-c",
             "import json, os; print(json.dumps({k: os.environ.get(k) for k in ['FROM_IMAGE', 'OVERRIDE_ME', 'ONLY_FLAG']}))",
@@ -264,43 +256,10 @@ def test_cli_run_follow_status_list_round_trip(
     assert code == EXIT_OK
 
     # Second run with same id returns 3.
-    assert (
-        main(
-            [
-                "run",
-                "--runs",
-                runs,
-                "--id",
-                "cli-1",
-                "--group",
-                "g1",
-                "--timeout",
-                "10",
-                "--",
-                sys.executable,
-                "-c",
-                "print('dup')",
-            ],
-            env_file=env_file,
-        )
-        == EXIT_ALREADY_EXISTS
-    )
+    assert main([*_run_args(runs, "cli-1"), "true"]) == EXIT_ALREADY_EXISTS
 
     # Follow via CLI subprocess to verify raw stdout/stderr bytes with nothing extra.
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "sandbox_exec.cli",
-            "follow",
-            "--runs",
-            runs,
-            "--id",
-            "cli-1",
-        ],
-        capture_output=True,
-        check=False,
-    )
+    proc = _cli("follow", "--runs", runs, "--id", "cli-1")
     assert proc.returncode == EXIT_OK
     assert proc.stderr == b""
     env_seen = json.loads(proc.stdout.decode("utf-8"))
@@ -316,7 +275,7 @@ def test_cli_run_follow_status_list_round_trip(
     assert status["status"] == "exited"
     assert status["exit_code"] == 0
     assert status["id"] == "cli-1"
-    assert status["group"] == "g1"
+    assert status["group"] == "g"
 
 
 def test_cli_exec_applies_env_file_and_flag_overrides(tmp_path: Path) -> None:
@@ -358,27 +317,8 @@ def test_cli_exec_and_run_refuse_corrupt_env_file(tmp_path: Path) -> None:
         main(["exec", "--", sys.executable, "-c", "pass"], env_file=bad_env)
         == EXIT_REFUSED
     )
-    assert (
-        main(
-            [
-                "run",
-                "--runs",
-                str(tmp_path / "runs"),
-                "--id",
-                "env-err",
-                "--group",
-                "g1",
-                "--timeout",
-                "5",
-                "--",
-                sys.executable,
-                "-c",
-                "pass",
-            ],
-            env_file=bad_env,
-        )
-        == EXIT_REFUSED
-    )
+    args = _run_args(tmp_path / "runs", "env-err")
+    assert main([*args, "true"], env_file=bad_env) == EXIT_REFUSED
     assert not (tmp_path / "runs" / "env-err").exists()
 
 
@@ -396,29 +336,9 @@ def test_cli_rejects_trailing_command_on_non_command_subcommands(
 def test_cli_exec_cwd_and_missing_executable(tmp_path: Path) -> None:
     workdir = tmp_path / "sub"
     workdir.mkdir()
-    driver = (
-        "import sys; from sandbox_exec.cli import main; "
-        "raise SystemExit(main(sys.argv[1:]))"
-    )
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            driver,
-            "exec",
-            "--cwd",
-            str(workdir),
-            "--",
-            sys.executable,
-            "-c",
-            "import os; print(os.getcwd())",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _cli("exec", "--cwd", str(workdir), "--", "pwd", "-P")
     assert proc.returncode == 0, proc.stderr
-    assert Path(proc.stdout.strip()).resolve() == workdir.resolve()
+    assert proc.stdout.decode().strip() == os.path.realpath(workdir)
 
     missing = str(tmp_path / "missing")
     assert _cli("exec", "--cwd", missing, "--", "true").returncode == EXIT_REFUSED
@@ -429,47 +349,9 @@ def test_cli_list_returns_only_active_runs(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     runs = str(tmp_path / "runs")
-    assert (
-        main(
-            [
-                "run",
-                "--runs",
-                runs,
-                "--id",
-                "done-1",
-                "--group",
-                "g1",
-                "--timeout",
-                "10",
-                "--",
-                sys.executable,
-                "-c",
-                "print('done')",
-            ]
-        )
-        == EXIT_OK
-    )
+    assert main([*_run_args(runs, "done-1"), "true"]) == EXIT_OK
     assert main(["follow", "--runs", runs, "--id", "done-1"]) == EXIT_OK
-    assert (
-        main(
-            [
-                "run",
-                "--runs",
-                runs,
-                "--id",
-                "active-1",
-                "--group",
-                "g2",
-                "--timeout",
-                "30",
-                "--",
-                sys.executable,
-                "-c",
-                "import time; time.sleep(30)",
-            ]
-        )
-        == EXIT_OK
-    )
+    assert main([*_run_args(runs, "active-1"), "sleep", "30"]) == EXIT_OK
     try:
         capsys.readouterr()
         assert main(["status", "--runs", runs, "--id", "active-1"]) == (
@@ -480,6 +362,19 @@ def test_cli_list_returns_only_active_runs(
         assert main(["list", "--runs", runs]) == EXIT_OK
         entries = json.loads(capsys.readouterr().out)
         assert [item["id"] for item in entries] == ["active-1"]
-        assert entries[0]["group"] == "g2"
+        assert entries[0]["group"] == "g"
     finally:
         main(["cancel", "--runs", runs, "--id", "active-1"])
+
+
+@pytest.mark.parametrize("subcommand", ["run", "exec"])
+def test_cli_an_unreadable_env_file_is_a_failure(
+    tmp_path: Path, subcommand: str, capfd: pytest.CaptureFixture[str]
+) -> None:
+    env_file = tmp_path / "env.json"
+    env_file.mkdir()
+    runs = tmp_path / "runs"
+    args = _run_args(runs, "env-1") if subcommand == "run" else ["exec", "--"]
+    assert main([*args, "true"], env_file=env_file) == EXIT_FAILED
+    assert capfd.readouterr().err == "sandbox-exec: Is a directory\n"
+    assert not runs.exists()

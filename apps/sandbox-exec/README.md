@@ -16,11 +16,11 @@ Identifiers (`--id`, `--group`) must match `^[A-Za-z0-9_-]{1,64}$`. Write one th
 | `follow --id ID [--stdout-from N] [--stderr-from N] [--runs DIR]` | Streams saved output from the given byte offsets and then live output until the command ends. Writes nothing else to stdout or stderr. | `0` ended, `4` refused, `5` unknown id, `8` failed |
 | `status --id ID [--runs DIR]` | Prints the `CommandResult` JSON on stdout once the command has ended or been lost. | `0` ended or lost, `4` refused, `5` unknown id, `7` still running, `8` failed |
 | `cancel (--id ID \| --group G) [--runs DIR]` | Asks the supervisor of each run to end it, and waits up to 30 seconds. A `run` that still reads its upload does not count as a run yet and can start afterwards, so end it first. | `0` gone, `4` refused, `5` unknown, `8` not confirmed: processes may be left |
-| `list [--runs DIR]` | Prints currently running commands as a JSON array of `{"id", "group", "started_at"}`. A run whose folder cannot be read is listed too, with an empty group and start. | `0`, `8` failed |
-| `exec [--cwd DIR] [--env NAME=VALUE]... -- CMD...` | Applies `/opt/agent-director/env.json` (when present) and `--env`, then replaces the process with `CMD`. | `CMD`'s exit code (`4` if refused) |
-| `version` | Prints helper version and protocol metadata as JSON. | `0` |
+| `list [--runs DIR]` | Prints currently running commands as a JSON array of `{"id", "group", "started_at"}`. A run whose folder cannot be read is listed too, with an empty group and start. | `0`, `4` refused, `8` failed |
+| `exec [--cwd DIR] [--env NAME=VALUE]... -- CMD...` | Applies `/opt/agent-director/env.json` (when present) and `--env`, then replaces the process with `CMD`. | `CMD`'s, `4` refused, `8` failed |
+| `version` | Prints helper version and protocol metadata as JSON. | `0`, `4` refused |
 
-`4` means that the arguments or the archive are not acceptable. It comes without a message, because that could repeat a secret. `8` means that the helper could not do its work, for example because the disk is full; except for `follow`, the reason is on stderr.
+`4` means that the arguments, the archive or `env.json` are not acceptable, or that `exec` cannot start `CMD`. It comes without a message, because that could repeat a secret. `8` means that the helper could not do its work, for example because the disk is full; except for `follow`, the reason is on stderr.
 
 ### How a run ends
 
@@ -32,15 +32,15 @@ A supervisor process starts the command and adopts everything that the command l
 
 ### Environment layering
 
-A command receives the environment from the sandbox runtime, then `/opt/agent-director/env.json` (if present), then `--env NAME=VALUE` overrides. Python adds `LC_CTYPE` when the runtime sets no locale.
+A command receives the environment from the sandbox runtime, then `/opt/agent-director/env.json` (if present, an object with only string values), then `--env NAME=VALUE` overrides. Python adds `LC_CTYPE` when the runtime sets no locale.
 
 Other processes in the sandbox can see the arguments of `sandbox-exec`, so `--env` is no place for a secret that they must not read.
 
 ### Output and upload limits
 
-- `--max-output` defaults to 64 MiB per stream (`stdout` and `stderr` independently). Output beyond the limit is discarded while the command continues running, and the result marks `stdout_truncated` / `stderr_truncated` / `truncated`. A `lost` run is always marked as truncated.
+- `--max-output` defaults to 64 MiB per stream (`stdout` and `stderr` independently). Output beyond the limit is discarded while the command continues running, and the result marks `stdout_truncated` / `stderr_truncated` / `truncated`. A `lost` run is always marked as truncated. If its `meta.json` is damaged, its group is `unknown` and its start is the last change of its folder.
 - Close stdin after the tar stream: `run` waits for its end, to refuse a stream that is too long.
-- Tar uploads are uncompressed and capped at 64 MiB and 1,000 files and directories, counting those that only a path names. Absolute paths, `..` traversal, symlinks, hardlinks, FIFOs, device nodes and archives that are damaged or lack their end marker are refused.
+- Tar uploads are uncompressed and capped at 64 MiB and 1,000 files and directories, counting those that only a path names, with paths of at most 100 parts and 4,096 characters. Absolute paths, `..` traversal, symlinks, hardlinks, FIFOs, device nodes and archives that are damaged or lack their end marker are refused.
 - Staging directories that an interrupted `run` left behind are removed by later `run` invocations after an hour. Finished runs are never removed; they last as long as the volume.
 
 ## Files
