@@ -645,7 +645,7 @@ def test_upload_with_retries_stops_at_the_first_success(
     assert calls == 2
 
 
-def test_expected_stat_mismatch_fails_immediately_without_retries(
+def test_expected_file_mismatch_fails_immediately_without_retries(
     environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
@@ -670,7 +670,7 @@ def test_expected_stat_mismatch_fails_immediately_without_retries(
             backup.Budget(30.0),
             attempts=3,
             backoff_s=1.0,
-            expected_stat=(0, 0, 999_999),
+            expected_file=backup.FileIdentity(0, 0, 999_999),
         )
     assert built == 0
     assert sleeps == []
@@ -716,7 +716,7 @@ def test_a_writer_that_cannot_check_its_file_is_refused(tmp_path: Path) -> None:
             "0" * 64,
             base64.b64encode(b"\x00" * 16).decode(),
             backup.Budget(30.0),
-            expected_stat=(1, 2, 3),
+            expected_file=backup.FileIdentity(1, 2, 3),
         )
     assert writer.puts == []
 
@@ -761,18 +761,12 @@ def test_connect_timeout_s_forwarded_and_clamped_by_timeout_s(
 ) -> None:
     cfg = backup_config(environ)
     writer = backup.S3ObjectWriter(cfg, connect_timeout_s=2.5)
-    client = writer._build_client(timeout_s=10.0)
-    try:
+    with writer._connected(10.0) as client:
         assert client._client_config.connect_timeout == 2.5
         assert client._client_config.read_timeout == 10.0
-    finally:
-        client.close()
-    clamped = writer._build_client(timeout_s=1.0)
-    try:
+    with writer._connected(1.0) as clamped:
         assert clamped._client_config.connect_timeout == 1.0
         assert clamped._client_config.read_timeout == 1.0
-    finally:
-        clamped.close()
 
 
 # --- client/server preflight -------------------------------------------------

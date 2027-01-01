@@ -22,6 +22,13 @@ class UploadProof(StrEnum):
     CONTENT_MD5_ONLY = "content-md5-only"
 
 
+class Tier(StrEnum):
+    """Backup retention tier controlling destination buckets."""
+
+    RECENT = "recent"
+    DAILY = "daily"
+
+
 @dataclass(frozen=True)
 class BackupReceipt:
     """Proof that a pre-migration dump was verified, encrypted and uploaded."""

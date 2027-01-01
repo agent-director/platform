@@ -956,6 +956,7 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from agent_director_db import offsite
+    from agent_director_db.backup_types import UploadProof
 
     creds = _cred_dir(tmp_path / "creds", "ak", "sk")
     monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
@@ -969,29 +970,27 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
 
     def fake_probe(**kwargs: object) -> offsite.ProbeReport:
         seen.update(kwargs)
-        step = offsite.ProbeStep(status="ok", http_status=200)
+        step = offsite.ProbeStep(offsite.StepStatus.OK, 200)
         return offsite.ProbeReport(
             bucket="throwaway-probe",
             prefix="probe-20261230T000000Z-12345678/",
             versioning_enabled=True,
             etag_matches_md5=True,
             valid_md5_put=step,
-            bad_md5_put=offsite.ProbeStep(status="refused", http_status=400),
-            checksum_sha256_put=offsite.ProbeStep(status="refused", http_status=400),
-            if_none_match=offsite.ProbeStep(status="overwrote", http_status=200),
-            write_key_list=offsite.ProbeStep(status="denied", http_status=403),
-            write_key_get=offsite.ProbeStep(status="denied", http_status=403),
-            write_key_delete_version=offsite.ProbeStep(
-                status="denied", http_status=403
-            ),
+            bad_md5_put=offsite.ProbeStep(offsite.StepStatus.REFUSED, 400),
+            checksum_sha256_put=offsite.ProbeStep(offsite.StepStatus.REFUSED, 400),
+            if_none_match=offsite.ProbeStep(offsite.StepStatus.OVERWROTE, 200),
+            write_key_list=offsite.ProbeStep(offsite.StepStatus.DENIED, 403),
+            write_key_get=offsite.ProbeStep(offsite.StepStatus.DENIED, 403),
+            write_key_delete_version=offsite.ProbeStep(offsite.StepStatus.DENIED, 403),
             overwrite_put=step,
-            delete_by_name=offsite.ProbeStep(status="accepted", http_status=204),
+            delete_by_name=offsite.ProbeStep(offsite.StepStatus.ACCEPTED, 204),
             read_key_list_versions=step,
             read_key_get_v1=step,
             read_key_get_v2=step,
             read_key_get_retention=step,
-            object_lock="compliance",
-            recommended_proof="etag-md5",
+            object_lock=offsite.ObjectLock.COMPLIANCE,
+            recommended_proof=UploadProof.ETAG_MD5,
             passed=True,
         )
 
@@ -1009,9 +1008,16 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
             str(read_creds),
             "--timeout",
             "42",
+            "--region",
+            "eu-central-1",
+            "--ca-bundle",
+            "/ca.pem",
         ]
     )
     assert code == 0
+    assert seen["endpoint"] == "https://s3.example.test"
+    assert seen["region"] == "eu-central-1"
+    assert seen["ca_bundle"] == Path("/ca.pem")
     assert seen["bucket"] == "throwaway-probe"
     assert seen["credentials"] == offsite.S3Credentials("ak", "sk")
     assert seen["read_credentials"] == offsite.S3Credentials("rak", "rsk")
@@ -1037,3 +1043,24 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
         ]
     )
     assert code_fail == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "missing"),
+    [
+        (["upload", "--from", "/s", "--tier", "recent"], "DB_BACKUP_S3_ENDPOINT"),
+        (["upload", "--from", "/s", "--tier", "recent"], "DB_BACKUP_BUCKET"),
+        (["probe-target", "--bucket", "throwaway"], "DB_BACKUP_S3_ENDPOINT"),
+    ],
+)
+def test_off_site_commands_name_the_missing_setting(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+    missing: str,
+) -> None:
+    monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
+    monkeypatch.setenv("DB_BACKUP_BUCKET", "recent-bucket")
+    monkeypatch.delenv(missing)
+    assert cli.main(["backup", *command, "--credentials", "/c"]) == 1
+    assert f"{missing} is required" in capsys.readouterr().err

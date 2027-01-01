@@ -148,13 +148,16 @@ def _extract_access_key(headers: dict[str, str]) -> str | None:
     return match.group(1) if match else None
 
 
-def _xml_error(code: str, message: str, resource: str = "") -> bytes:
-    return (
+def _error(
+    status: int, code: str, message: str, resource: str
+) -> tuple[int, dict[str, str], bytes]:
+    body = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         f"<Error><Code>{escape(code)}</Code>"
         f"<Message>{escape(message)}</Message>"
         f"<Resource>{escape(resource)}</Resource></Error>"
     ).encode()
+    return status, {"Content-Type": "application/xml"}, body
 
 
 class FakeS3Server:
@@ -300,11 +303,7 @@ class FakeS3Server:
         injected = self._next_failure(req)
         if injected is not None:
             status, code, message = injected
-            return (
-                status,
-                {"Content-Type": "application/xml"},
-                _xml_error(code, message, f"/{bucket}/{key}"),
-            )
+            return _error(status, code, message, f"/{bucket}/{key}")
 
         if method == "PUT" and key:
             return self._handle_put(req)
@@ -320,11 +319,7 @@ class FakeS3Server:
         if method == "DELETE" and key:
             return self._handle_delete(req)
 
-        return (
-            403,
-            {"Content-Type": "application/xml"},
-            _xml_error("AccessDenied", f"unexpected {method}", f"/{bucket}/{key}"),
-        )
+        return _error(403, "AccessDenied", f"unexpected {method}", f"/{bucket}/{key}")
 
     def _is_write_only(self, access_key: str | None) -> bool:
         return (
@@ -338,42 +333,27 @@ class FakeS3Server:
 
     def _handle_put(self, req: FakeS3Request) -> tuple[int, dict[str, str], bytes]:
         if self._is_read_only(req.access_key):
-            return (
-                403,
-                {"Content-Type": "application/xml"},
-                _xml_error("AccessDenied", "read-only key cannot put", req.key),
-            )
+            return _error(403, "AccessDenied", "read-only key cannot put", req.key)
         if req.headers.get("if-none-match") == "*":
             if self.behavior.if_none_match_mode == "reject":
-                return (
-                    400,
-                    {"Content-Type": "application/xml"},
-                    _xml_error("InvalidArgument", "If-None-Match unsupported", req.key),
+                return _error(
+                    400, "InvalidArgument", "If-None-Match unsupported", req.key
                 )
             if self.behavior.if_none_match_mode == "honour":
                 with self._lock:
                     existing = self._store.get(req.bucket, {}).get(req.key, ())
                     if existing and not existing[-1].is_delete_marker:
-                        return (
-                            412,
-                            {"Content-Type": "application/xml"},
-                            _xml_error(
-                                "PreconditionFailed",
-                                "object already exists",
-                                req.key,
-                            ),
+                        return _error(
+                            412, "PreconditionFailed", "object already exists", req.key
                         )
 
         sent_sha = req.headers.get("x-amz-checksum-sha256")
         if sent_sha is not None and self.behavior.checksum_sha256_mode == "reject":
-            return (
+            return _error(
                 400,
-                {"Content-Type": "application/xml"},
-                _xml_error(
-                    "UnsupportedHeader",
-                    "x-amz-checksum-sha256 is not supported",
-                    req.key,
-                ),
+                "UnsupportedHeader",
+                "x-amz-checksum-sha256 is not supported",
+                req.key,
             )
 
         md5_digest = hashlib.md5(req.body, usedforsecurity=False).digest()
@@ -385,19 +365,11 @@ class FakeS3Server:
             and sent_md5 is not None
             and sent_md5 != md5_b64
         ):
-            return (
-                400,
-                {"Content-Type": "application/xml"},
-                _xml_error("BadDigest", "Content-MD5 mismatch", req.key),
-            )
+            return _error(400, "BadDigest", "Content-MD5 mismatch", req.key)
 
         sha256_b64 = base64.b64encode(hashlib.sha256(req.body).digest()).decode("ascii")
         if sent_sha is not None and sent_sha != sha256_b64:
-            return (
-                400,
-                {"Content-Type": "application/xml"},
-                _xml_error("BadDigest", "ChecksumSHA256 mismatch", req.key),
-            )
+            return _error(400, "BadDigest", "ChecksumSHA256 mismatch", req.key)
 
         etag = f'"{md5_hex}"' if self.behavior.etag_mode == "md5" else None
         version_id = uuid.uuid4().hex if self.behavior.versioned else "null"
@@ -426,11 +398,7 @@ class FakeS3Server:
 
     def _handle_list_v2(self, req: FakeS3Request) -> tuple[int, dict[str, str], bytes]:
         if self._is_write_only(req.access_key):
-            return (
-                403,
-                {"Content-Type": "application/xml"},
-                _xml_error("AccessDenied", "write-only key cannot list", req.bucket),
-            )
+            return _error(403, "AccessDenied", "write-only key cannot list", req.bucket)
         prefix = req.query.get("prefix", [""])[0]
         max_keys = int(req.query.get("max-keys", ["1000"])[0])
         contents: list[str] = []
@@ -467,12 +435,8 @@ class FakeS3Server:
         self, req: FakeS3Request
     ) -> tuple[int, dict[str, str], bytes]:
         if self._is_write_only(req.access_key):
-            return (
-                403,
-                {"Content-Type": "application/xml"},
-                _xml_error(
-                    "AccessDenied", "write-only key cannot list versions", req.bucket
-                ),
+            return _error(
+                403, "AccessDenied", "write-only key cannot list versions", req.bucket
             )
         prefix = req.query.get("prefix", [""])[0]
         max_keys = int(req.query.get("max-keys", ["1000"])[0])
@@ -517,11 +481,7 @@ class FakeS3Server:
 
     def _handle_get(self, req: FakeS3Request) -> tuple[int, dict[str, str], bytes]:
         if self._is_write_only(req.access_key):
-            return (
-                403,
-                {"Content-Type": "application/xml"},
-                _xml_error("AccessDenied", "write-only key cannot get", req.key),
-            )
+            return _error(403, "AccessDenied", "write-only key cannot get", req.key)
         version_id = req.query.get("versionId", [None])[0]
         with self._lock:
             versions = self._store.get(req.bucket, {}).get(req.key, ())
@@ -534,11 +494,7 @@ class FakeS3Server:
             elif versions and not versions[-1].is_delete_marker:
                 target = versions[-1]
         if target is None:
-            return (
-                404,
-                {"Content-Type": "application/xml"},
-                _xml_error("NoSuchKey", "not found", req.key),
-            )
+            return _error(404, "NoSuchKey", "not found", req.key)
         headers: dict[str, str] = {"Content-Type": "application/octet-stream"}
         if target.etag:
             headers["ETag"] = target.etag
@@ -549,9 +505,8 @@ class FakeS3Server:
     def _handle_get_retention(
         self, req: FakeS3Request
     ) -> tuple[int, dict[str, str], bytes]:
-        xml = {"Content-Type": "application/xml"}
         if self._is_write_only(req.access_key) or not self.behavior.retention_readable:
-            return 403, xml, _xml_error("AccessDenied", "no retention right", req.key)
+            return _error(403, "AccessDenied", "no retention right", req.key)
         version_id = req.query.get("versionId", [None])[0]
         with self._lock:
             locked = any(
@@ -559,11 +514,7 @@ class FakeS3Server:
                 for obj in self._store.get(req.bucket, {}).get(req.key, ())
             )
         if not locked:
-            return (
-                404,
-                xml,
-                _xml_error("NoSuchObjectLockConfiguration", "no lock", req.key),
-            )
+            return _error(404, "NoSuchObjectLockConfiguration", "no lock", req.key)
         retain_until = dt.datetime.now(dt.UTC) + dt.timedelta(
             seconds=self.behavior.object_lock_retain_seconds
         )
@@ -573,42 +524,29 @@ class FakeS3Server:
             f"<RetainUntilDate>{retain_until:%Y-%m-%dT%H:%M:%SZ}</RetainUntilDate>"
             "</Retention>"
         ).encode()
-        return 200, xml, body
+        return 200, {"Content-Type": "application/xml"}, body
 
     def _handle_delete(self, req: FakeS3Request) -> tuple[int, dict[str, str], bytes]:
         version_id = req.query.get("versionId", [None])[0]
         if version_id is not None:
             if self._is_write_only(req.access_key):
-                return (
-                    403,
-                    {"Content-Type": "application/xml"},
-                    _xml_error(
-                        "AccessDenied",
-                        "write-only key cannot delete version",
-                        req.key,
-                    ),
+                return _error(
+                    403, "AccessDenied", "write-only key cannot delete version", req.key
                 )
             with self._lock:
                 versions = self._store.get(req.bucket, {}).get(req.key, [])
                 for idx, obj in enumerate(versions):
                     if obj.version_id == version_id:
                         if obj.locked:
-                            return (
+                            return _error(
                                 403,
-                                {"Content-Type": "application/xml"},
-                                _xml_error(
-                                    "AccessDenied",
-                                    "object is locked by Object Lock",
-                                    req.key,
-                                ),
+                                "AccessDenied",
+                                "object is locked by Object Lock",
+                                req.key,
                             )
                         versions.pop(idx)
                         return 204, {}, b""
-            return (
-                404,
-                {"Content-Type": "application/xml"},
-                _xml_error("NoSuchVersion", "version not found", req.key),
-            )
+            return _error(404, "NoSuchVersion", "version not found", req.key)
 
         if self.behavior.versioned:
             marker_id = uuid.uuid4().hex

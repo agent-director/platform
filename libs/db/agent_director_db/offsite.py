@@ -14,21 +14,21 @@ import logging
 import math
 import os
 import secrets
-import stat
-from collections.abc import Generator
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from agent_director_db import backup, backup_set
+from agent_director_db import backup, backup_crypto, backup_set
 from agent_director_db.backup_types import (
     DEFAULT_UPLOAD_TIMEOUT_S,
     BackupConfigError,
     BackupSetError,
     BackupTimeoutError,
     BackupVerificationError,
+    Tier,
     UploadProof,
 )
 from agent_director_db.termination import write_termination_message
@@ -40,15 +40,9 @@ AGE_HEADER_MAGIC = b"age-encryption.org/v1\n"
 _MAX_UPLOAD_MANIFEST_BYTES = 64 * 1024
 _HASH_CHUNK_BYTES = 1024 * 1024
 _PROBE_MAX_KEYS = 10
+_PROBE_MAX_BODY_BYTES = 1024
 
 _logger = logging.getLogger("agent_director_db.offsite")
-
-
-class Tier(StrEnum):
-    """Backup retention tier controlling destination buckets."""
-
-    RECENT = "recent"
-    DAILY = "daily"
 
 
 @dataclass(frozen=True)
@@ -159,7 +153,7 @@ class UploadReport:
 @dataclass(frozen=True)
 class _VerifiedFile:
     entry: backup_set.UploadFile
-    stat_key: tuple[int, int, int]
+    identity: backup.FileIdentity
 
 
 @dataclass(frozen=True)
@@ -169,11 +163,40 @@ class _TargetSpec:
     credentials: S3Credentials
 
 
+class StepStatus(StrEnum):
+    """What one ``probe-target`` request showed."""
+
+    OK = "ok"
+    ERROR = "error"
+    ACCEPTED = "accepted"
+    REFUSED = "refused"
+    ALLOWED = "allowed"
+    DENIED = "denied"
+    ECHOED = "echoed"
+    IGNORED = "ignored"
+    HONOURED = "honoured"
+    OVERWROTE = "overwrote"
+    MISMATCH = "mismatch"
+    MISSING_VERSION = "missing_version"
+    NO_LOCK = "no_lock"
+    SKIPPED_NO_VERSION_ID = "skipped_no_version_id"
+
+
+class ObjectLock(StrEnum):
+    """The lock that the server reported for a version the probe wrote."""
+
+    COMPLIANCE = "compliance"
+    GOVERNANCE = "governance"
+    EXPIRED = "expired"
+    MISSING = "missing"
+    NOT_MEASURED = "not_measured"
+
+
 @dataclass(frozen=True)
 class ProbeStep:
     """Sanitized result of a single ``probe-target`` check."""
 
-    status: str
+    status: StepStatus
     http_status: int | None = None
     error_code: str | None = None
     error_type: str | None = None
@@ -200,8 +223,8 @@ class ProbeReport:
     read_key_get_v1: ProbeStep | None
     read_key_get_v2: ProbeStep | None
     read_key_get_retention: ProbeStep | None
-    object_lock: str
-    recommended_proof: str | None
+    object_lock: ObjectLock
+    recommended_proof: UploadProof | None
     passed: bool
 
 
@@ -222,20 +245,13 @@ def load_credentials(directory: Path) -> S3Credentials:
 
 
 def _open_regular_in_dir(dir_fd: int, name: str, folder_path: Path) -> int:
-    """Open ``name`` inside ``dir_fd`` without following symlinks or blocking on FIFOs."""
+    """Open the regular file ``name`` inside ``dir_fd``; never a link or a FIFO."""
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        return backup_crypto.open_regular_read(Path(name), dir_fd=dir_fd)
     except OSError as exc:
         raise BackupSetError(
             f"cannot read {name!a} in {folder_path}: {exc.strerror}"
         ) from None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise BackupSetError(f"{name!a} in {folder_path} is not a regular file")
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
 
 
 def _read_manifest(folder: backup_set.Folder) -> backup_set.UploadManifest:
@@ -305,7 +321,7 @@ def _verify_folder_files(
         verified.append(
             _VerifiedFile(
                 entry=entry,
-                stat_key=(info.st_dev, info.st_ino, info.st_size),
+                identity=backup.FileIdentity.of(info),
             )
         )
     return verified
@@ -397,7 +413,8 @@ def upload_set(
                 attempts=profile.upload_attempts,
                 backoff_s=profile.upload_backoff_s,
                 dir_fd=folder.fd,
-                expected_stat=item.stat_key,
+                expected_file=item.identity,
+                retry_unconfirmed=False,
             )
             uploaded_keys.append(key)
         uploads.append(
@@ -428,53 +445,33 @@ def _error_step(exc: BaseException) -> ProbeStep:
         code = error.get("Code")
         http_status = meta.get("HTTPStatusCode") if isinstance(meta, dict) else None
         return ProbeStep(
-            status="error",
+            status=StepStatus.ERROR,
             http_status=http_status if isinstance(http_status, int) else None,
             error_code=code if code is not None else "unknown",
             error_type=type(exc).__name__,
         )
-    return ProbeStep(status="error", error_type=type(exc).__name__)
+    return ProbeStep(status=StepStatus.ERROR, error_type=type(exc).__name__)
 
 
-def _is_denied(step: ProbeStep) -> bool:
-    return step.http_status == 403 or step.error_code in {
-        "AccessDenied",
-        "Forbidden",
-    }
+def _denied_step(exc: BaseException) -> ProbeStep:
+    step = _error_step(exc)
+    if step.http_status == 403 or step.error_code in {"AccessDenied", "Forbidden"}:
+        return replace(step, status=StepStatus.DENIED)
+    return step
 
 
-def _refused_client_step(exc: BaseException) -> ProbeStep:
+def _bad_digest_step(exc: BaseException) -> ProbeStep:
     step = _error_step(exc)
     if step.http_status == 400 and step.error_code in {"BadDigest", "InvalidDigest"}:
-        return replace(step, status="refused")
+        return replace(step, status=StepStatus.REFUSED)
     return step
 
 
 def _feature_refused_step(exc: BaseException) -> ProbeStep:
     step = _error_step(exc)
-    return replace(step, status="refused") if step.http_status in {400, 501} else step
-
-
-def _response_http_status(resp: Any, *, default: int = 200) -> int:
-    if isinstance(resp, dict):
-        meta = resp.get("ResponseMetadata")
-        if isinstance(meta, dict):
-            code = meta.get("HTTPStatusCode")
-            if isinstance(code, int):
-                return code
-    return default
-
-
-def _denied_step(exc: BaseException) -> ProbeStep:
-    step = _error_step(exc)
-    return replace(step, status="denied") if _is_denied(step) else step
-
-
-def _read_bounded_body(body: Any, max_bytes: int) -> bytes:
-    if body is None:
-        return b""
-    with contextlib.closing(body):
-        return bytes(body.read(max_bytes))
+    if step.http_status in {400, 501}:
+        return replace(step, status=StepStatus.REFUSED)
+    return step
 
 
 @dataclass(frozen=True)
@@ -485,8 +482,13 @@ class _ProbeContext:
     ca_bundle: Path | None
     budget: backup.Budget
 
-    @contextlib.contextmanager
-    def client(self, credentials: S3Credentials, step: str) -> Generator[Any]:
+    def _request(
+        self,
+        credentials: S3Credentials,
+        step: str,
+        operation: str,
+        parameters: dict[str, Any],
+    ) -> dict[str, Any]:
         remaining = self.budget.remaining(step)
         conn = backup.S3ConnectionConfig(
             endpoint=self.endpoint,
@@ -498,9 +500,33 @@ class _ProbeContext:
         )
         client = backup.build_s3_client(conn, timeout_s=remaining)
         try:
-            yield client
+            response = getattr(client, operation)(Bucket=self.bucket, **parameters)
+            if "Body" in response:
+                with contextlib.closing(response["Body"]) as body:
+                    response["Body"] = body.read(_PROBE_MAX_BODY_BYTES)
+            return response
         finally:
             backup.close_client(client)
+
+    def measure(
+        self,
+        credentials: S3Credentials,
+        step: str,
+        operation: str,
+        *,
+        success: StepStatus = StepStatus.OK,
+        failure: Callable[[BaseException], ProbeStep] = _error_step,
+        **parameters: Any,
+    ) -> tuple[dict[str, Any], ProbeStep]:
+        """Make one request. The response is empty when the request failed."""
+        try:
+            response = self._request(credentials, step, operation, parameters)
+        except BackupTimeoutError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- the report names only code and type
+            return {}, failure(exc)
+        http_status = response["ResponseMetadata"]["HTTPStatusCode"]
+        return response, ProbeStep(status=success, http_status=http_status)
 
     def put(
         self,
@@ -508,85 +534,32 @@ class _ProbeContext:
         step: str,
         key: str,
         payload: bytes,
+        *,
+        success: StepStatus = StepStatus.OK,
+        failure: Callable[[BaseException], ProbeStep] = _error_step,
         **extra: str,
-    ) -> Any:
+    ) -> tuple[dict[str, Any], ProbeStep]:
         """Put ``payload`` with its ``Content-MD5``, unless ``extra`` replaces it."""
         # MD5 is the S3 Content-MD5 wire format, not a security control.
         md5 = hashlib.md5(payload, usedforsecurity=False).digest()
         request = {"ContentMD5": base64.b64encode(md5).decode("ascii"), **extra}
-        with self.client(credentials, step) as client:
-            return client.put_object(
-                Bucket=self.bucket,
-                Key=key,
-                Body=payload,
-                ContentLength=len(payload),
-                **request,
-            )
-
-
-def _probe_checksums(
-    ctx: _ProbeContext,
-    credentials: S3Credentials,
-    prefix: str,
-    v1_key: str,
-    v1_payload: bytes,
-) -> tuple[str | None, bool, ProbeStep, ProbeStep, ProbeStep]:
-    v1_sha_b64 = base64.b64encode(hashlib.sha256(v1_payload).digest()).decode("ascii")
-    v1_md5_hex = hashlib.md5(v1_payload, usedforsecurity=False).hexdigest()
-    wrong_md5_b64 = base64.b64encode(b"\x00" * 16).decode("ascii")
-
-    v1_version_id: str | None = None
-    etag_matches_md5 = False
-    try:
-        resp = ctx.put(credentials, "valid_md5_put", v1_key, v1_payload)
-        v1_version_id = _version_id(resp)
-        etag_matches_md5 = backup.etag_matches_md5(resp.get("ETag"), v1_md5_hex)
-        valid_md5_put = ProbeStep(status="ok", http_status=_response_http_status(resp))
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
-        valid_md5_put = _error_step(exc)
-
-    try:
-        resp = ctx.put(
+        return self.measure(
             credentials,
-            "bad_md5_put",
-            f"{prefix}bad-md5.bin",
-            v1_payload,
-            ContentMD5=wrong_md5_b64,
+            step,
+            "put_object",
+            success=success,
+            failure=failure,
+            Key=key,
+            Body=payload,
+            ContentLength=len(payload),
+            **request,
         )
-        bad_md5_put = ProbeStep(
-            status="accepted", http_status=_response_http_status(resp)
-        )
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies refusal
-        bad_md5_put = _refused_client_step(exc)
 
-    try:
-        resp = ctx.put(
-            credentials,
-            "checksum_sha256_put",
-            f"{prefix}sha256.bin",
-            v1_payload,
-            ChecksumSHA256=v1_sha_b64,
-        )
-        status = "echoed" if resp.get("ChecksumSHA256") == v1_sha_b64 else "ignored"
-        checksum_sha256_put = ProbeStep(
-            status=status, http_status=_response_http_status(resp)
-        )
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
-        checksum_sha256_put = _feature_refused_step(exc)
 
-    return (
-        v1_version_id,
-        etag_matches_md5,
-        valid_md5_put,
-        bad_md5_put,
-        checksum_sha256_put,
-    )
+def _version_id(response: dict[str, Any]) -> str | None:
+    """The version that a put created; ``None`` from a bucket without versioning."""
+    raw = response.get("VersionId")
+    return raw if isinstance(raw, str) and raw and raw != "null" else None
 
 
 def _probe_if_none_match(
@@ -596,118 +569,28 @@ def _probe_if_none_match(
     v1_payload: bytes,
     v2_payload: bytes,
 ) -> ProbeStep:
-    try:
-        ctx.put(credentials, "if_none_match_first", key, v1_payload, IfNoneMatch="*")
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
-        return _feature_refused_step(exc)
-
-    try:
-        resp = ctx.put(
-            credentials, "if_none_match_second", key, v2_payload, IfNoneMatch="*"
-        )
-        return ProbeStep(status="overwrote", http_status=_response_http_status(resp))
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
-        step = _feature_refused_step(exc)
-        if step.http_status == 412 or step.error_code == "PreconditionFailed":
-            return ProbeStep(
-                status="honoured",
-                http_status=step.http_status,
-                error_code=step.error_code,
-            )
-        return step
-
-
-def _probe_write_key_restrictions(
-    ctx: _ProbeContext,
-    credentials: S3Credentials,
-    prefix: str,
-    v1_key: str,
-    v1_version_id: str | None,
-    max_body_bytes: int,
-) -> tuple[ProbeStep, ProbeStep, ProbeStep]:
-    try:
-        with ctx.client(credentials, "write_key_list") as client:
-            resp = client.list_objects_v2(
-                Bucket=ctx.bucket, Prefix=prefix, MaxKeys=_PROBE_MAX_KEYS
-            )
-        write_key_list = ProbeStep(
-            status="allowed", http_status=_response_http_status(resp)
-        )
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies denial
-        write_key_list = _denied_step(exc)
-
-    try:
-        with ctx.client(credentials, "write_key_get") as client:
-            resp = client.get_object(Bucket=ctx.bucket, Key=v1_key)
-            _read_bounded_body(resp.get("Body"), max_body_bytes)
-        write_key_get = ProbeStep(
-            status="allowed", http_status=_response_http_status(resp)
-        )
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies denial
-        write_key_get = _denied_step(exc)
-
-    if v1_version_id is not None:
-        try:
-            with ctx.client(credentials, "write_key_delete_version") as client:
-                resp = client.delete_object(
-                    Bucket=ctx.bucket, Key=v1_key, VersionId=v1_version_id
-                )
-            write_key_delete_version = ProbeStep(
-                status="allowed", http_status=_response_http_status(resp, default=204)
-            )
-        except BackupTimeoutError:
-            raise
-        except Exception as exc:  # noqa: BLE001 -- probe classifies denial
-            write_key_delete_version = _denied_step(exc)
-    else:
-        write_key_delete_version = ProbeStep(status="skipped_no_version_id")
-
-    return write_key_list, write_key_get, write_key_delete_version
-
-
-def _version_id(resp: Any) -> str | None:
-    """The version that a put created; ``None`` from a bucket without versioning."""
-    raw = resp.get("VersionId")
-    return raw if isinstance(raw, str) and raw and raw != "null" else None
-
-
-def _probe_overwrite_and_delete(
-    ctx: _ProbeContext,
-    credentials: S3Credentials,
-    v1_key: str,
-    v2_payload: bytes,
-) -> tuple[str | None, ProbeStep, ProbeStep]:
-    """Put ``v2`` over ``v1``, then delete the name while ``v2`` is current."""
-    v2_version_id: str | None = None
-    try:
-        resp = ctx.put(credentials, "overwrite_put", v1_key, v2_payload)
-        v2_version_id = _version_id(resp)
-        overwrite_put = ProbeStep(status="ok", http_status=_response_http_status(resp))
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
-        overwrite_put = _error_step(exc)
-
-    try:
-        with ctx.client(credentials, "delete_by_name") as client:
-            resp = client.delete_object(Bucket=ctx.bucket, Key=v1_key)
-        delete_by_name = ProbeStep(
-            status="accepted", http_status=_response_http_status(resp, default=204)
-        )
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies refusal
-        delete_by_name = _denied_step(exc)
-
-    return v2_version_id, overwrite_put, delete_by_name
+    _, first = ctx.put(
+        credentials,
+        "if_none_match_first",
+        key,
+        v1_payload,
+        failure=_feature_refused_step,
+        IfNoneMatch="*",
+    )
+    if first.status is not StepStatus.OK:
+        return first
+    _, second = ctx.put(
+        credentials,
+        "if_none_match_second",
+        key,
+        v2_payload,
+        success=StepStatus.OVERWROTE,
+        failure=_feature_refused_step,
+        IfNoneMatch="*",
+    )
+    if second.http_status == 412 or second.error_code == "PreconditionFailed":
+        return replace(second, status=StepStatus.HONOURED)
+    return second
 
 
 # What S3 servers answer for an object without retention, or a bucket without a lock.
@@ -720,105 +603,92 @@ _NO_LOCK_CODES = frozenset(
 )
 
 
-def _classify_retention(retention: Any, *, now: datetime) -> str:
-    """``compliance``, ``governance``, ``expired``, or ``missing``."""
+def _classify_retention(retention: Any, *, now: datetime) -> ObjectLock:
     fields = retention if isinstance(retention, dict) else {}
     mode = fields.get("Mode")
     retain_until = fields.get("RetainUntilDate")
     if mode not in ("COMPLIANCE", "GOVERNANCE") or not isinstance(
         retain_until, datetime
     ):
-        return "missing"
+        return ObjectLock.MISSING
     if retain_until.tzinfo is None:
         retain_until = retain_until.replace(tzinfo=UTC)
-    return str(mode).lower() if retain_until > now else "expired"
+    return ObjectLock(mode.lower()) if retain_until > now else ObjectLock.EXPIRED
 
 
 def _probe_object_lock(
     ctx: _ProbeContext,
     read_credentials: S3Credentials,
-    v1_key: str,
-    v1_version_id: str | None,
-) -> tuple[ProbeStep, str]:
-    """Read the retention that the bucket's default lock gave the ``v1`` version.
+    key: str,
+    version_id: str | None,
+) -> tuple[ProbeStep, ObjectLock]:
+    """Read the retention that the bucket's default lock gave the version.
 
     Only an answer from the server counts as a measurement: a key that may not
     read retention gives ``not_measured``, never ``missing``.
     """
-    if v1_version_id is None:
-        return ProbeStep(status="skipped_no_version_id"), "not_measured"
-    try:
-        with ctx.client(read_credentials, "read_key_get_retention") as client:
-            resp = client.get_object_retention(
-                Bucket=ctx.bucket, Key=v1_key, VersionId=v1_version_id
-            )
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe classifies the missing lock
-        step = _denied_step(exc)
-        if step.error_code in _NO_LOCK_CODES:
-            return replace(step, status="no_lock"), "missing"
-        return step, "not_measured"
-    return (
-        ProbeStep(status="ok", http_status=_response_http_status(resp)),
-        _classify_retention(resp.get("Retention"), now=datetime.now(UTC)),
+    if version_id is None:
+        return ProbeStep(StepStatus.SKIPPED_NO_VERSION_ID), ObjectLock.NOT_MEASURED
+    response, step = ctx.measure(
+        read_credentials,
+        "read_key_get_retention",
+        "get_object_retention",
+        failure=_denied_step,
+        Key=key,
+        VersionId=version_id,
     )
+    if step.error_code in _NO_LOCK_CODES:
+        return replace(step, status=StepStatus.NO_LOCK), ObjectLock.MISSING
+    if step.status is not StepStatus.OK:
+        return step, ObjectLock.NOT_MEASURED
+    return step, _classify_retention(response.get("Retention"), now=datetime.now(UTC))
 
 
 def _probe_list_versions(
     ctx: _ProbeContext,
     read_credentials: S3Credentials,
     prefix: str,
-    v1_key: str,
+    key: str,
     version_ids: set[str | None],
 ) -> ProbeStep:
-    try:
-        with ctx.client(read_credentials, "read_key_list_versions") as client:
-            listed = client.list_object_versions(
-                Bucket=ctx.bucket, Prefix=prefix, MaxKeys=_PROBE_MAX_KEYS
-            )
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
-        return _error_step(exc)
+    response, step = ctx.measure(
+        read_credentials,
+        "read_key_list_versions",
+        "list_object_versions",
+        Prefix=prefix,
+        MaxKeys=_PROBE_MAX_KEYS,
+    )
     found = {
         item.get("VersionId")
-        for item in listed.get("Versions", [])
-        if item.get("Key") == v1_key
+        for item in response.get("Versions", [])
+        if item.get("Key") == key
     }
-    return ProbeStep(
-        status="ok" if version_ids <= found else "missing_version",
-        http_status=_response_http_status(listed),
-    )
+    if step.status is StepStatus.OK and not version_ids <= found:
+        return replace(step, status=StepStatus.MISSING_VERSION)
+    return step
 
 
 def _probe_get_version(
     ctx: _ProbeContext,
     read_credentials: S3Credentials,
-    step: str,
+    name: str,
     key: str,
     version_id: str | None,
     payload: bytes,
 ) -> ProbeStep:
     """``ok`` only when the read key gets exactly ``payload`` for the version."""
     if version_id is None:
-        return ProbeStep(status="skipped_no_version_id")
-    try:
-        with ctx.client(read_credentials, step) as client:
-            got = client.get_object(Bucket=ctx.bucket, Key=key, VersionId=version_id)
-            data = _read_bounded_body(got.get("Body"), len(payload) + 1)
-    except BackupTimeoutError:
-        raise
-    except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
-        return _error_step(exc)
-    return ProbeStep(
-        status="ok" if data == payload else "mismatch",
-        http_status=_response_http_status(got),
+        return ProbeStep(StepStatus.SKIPPED_NO_VERSION_ID)
+    response, step = ctx.measure(
+        read_credentials, name, "get_object", Key=key, VersionId=version_id
     )
+    if step.status is StepStatus.OK and response.get("Body") != payload:
+        return replace(step, status=StepStatus.MISMATCH)
+    return step
 
 
 def _is_ok(step: ProbeStep | None) -> bool:
-    return step is not None and step.status == "ok"
+    return step is not None and step.status is StepStatus.OK
 
 
 def probe_target(
@@ -863,37 +733,84 @@ def probe_target(
     v2_payload = b"agent-director-probe-v2\n"
     v1_key = f"{prefix}step1.bin"
 
-    (
-        v1_version_id,
-        etag_matches_md5,
-        valid_md5_put,
-        bad_md5_put,
-        checksum_sha256_put,
-    ) = _probe_checksums(ctx, credentials, prefix, v1_key, v1_payload)
+    response, valid_md5_put = ctx.put(credentials, "valid_md5_put", v1_key, v1_payload)
+    v1_version_id = _version_id(response)
     versioning_enabled = v1_version_id is not None
-
+    etag_matches_md5 = backup.etag_matches_md5(
+        response.get("ETag"),
+        hashlib.md5(v1_payload, usedforsecurity=False).hexdigest(),
+    )
+    _, bad_md5_put = ctx.put(
+        credentials,
+        "bad_md5_put",
+        f"{prefix}bad-md5.bin",
+        v1_payload,
+        success=StepStatus.ACCEPTED,
+        failure=_bad_digest_step,
+        ContentMD5=base64.b64encode(b"\x00" * 16).decode("ascii"),
+    )
+    sha256 = base64.b64encode(hashlib.sha256(v1_payload).digest()).decode("ascii")
+    response, checksum_sha256_put = ctx.put(
+        credentials,
+        "checksum_sha256_put",
+        f"{prefix}sha256.bin",
+        v1_payload,
+        success=StepStatus.IGNORED,
+        failure=_feature_refused_step,
+        ChecksumSHA256=sha256,
+    )
+    if response.get("ChecksumSHA256") == sha256:
+        checksum_sha256_put = replace(checksum_sha256_put, status=StepStatus.ECHOED)
     if_none_match = _probe_if_none_match(
         ctx, credentials, f"{prefix}if-none-match.bin", v1_payload, v2_payload
     )
-    write_key_list, write_key_get, write_key_delete_version = (
-        _probe_write_key_restrictions(
-            ctx,
-            credentials,
-            prefix,
-            v1_key,
-            v1_version_id,
-            len(v1_payload) + 1,
-        )
+
+    _, write_key_list = ctx.measure(
+        credentials,
+        "write_key_list",
+        "list_objects_v2",
+        success=StepStatus.ALLOWED,
+        failure=_denied_step,
+        Prefix=prefix,
+        MaxKeys=_PROBE_MAX_KEYS,
     )
-    v2_version_id, overwrite_put, delete_by_name = _probe_overwrite_and_delete(
-        ctx, credentials, v1_key, v2_payload
+    _, write_key_get = ctx.measure(
+        credentials,
+        "write_key_get",
+        "get_object",
+        success=StepStatus.ALLOWED,
+        failure=_denied_step,
+        Key=v1_key,
+    )
+    write_key_delete_version = ProbeStep(StepStatus.SKIPPED_NO_VERSION_ID)
+    if v1_version_id is not None:
+        _, write_key_delete_version = ctx.measure(
+            credentials,
+            "write_key_delete_version",
+            "delete_object",
+            success=StepStatus.ALLOWED,
+            failure=_denied_step,
+            Key=v1_key,
+            VersionId=v1_version_id,
+        )
+
+    # Put v2 over v1, then delete the name while v2 is current.
+    response, overwrite_put = ctx.put(credentials, "overwrite_put", v1_key, v2_payload)
+    v2_version_id = _version_id(response)
+    _, delete_by_name = ctx.measure(
+        credentials,
+        "delete_by_name",
+        "delete_object",
+        success=StepStatus.ACCEPTED,
+        failure=_denied_step,
+        Key=v1_key,
     )
 
     read_key_list_versions: ProbeStep | None = None
     read_key_get_v1: ProbeStep | None = None
     read_key_get_v2: ProbeStep | None = None
     read_key_get_retention: ProbeStep | None = None
-    object_lock = "not_measured"
+    object_lock = ObjectLock.NOT_MEASURED
     if read_credentials is not None:
         read_key_list_versions = _probe_list_versions(
             ctx, read_credentials, prefix, v1_key, {v1_version_id, v2_version_id}
@@ -908,29 +825,29 @@ def probe_target(
             ctx, read_credentials, v1_key, v1_version_id
         )
 
-    recommended_proof: str | None = None
-    if checksum_sha256_put.status == "echoed":
-        recommended_proof = UploadProof.SHA256_ECHO.value
+    recommended_proof: UploadProof | None = None
+    if checksum_sha256_put.status is StepStatus.ECHOED:
+        recommended_proof = UploadProof.SHA256_ECHO
     elif etag_matches_md5:
-        recommended_proof = UploadProof.ETAG_MD5.value
-    elif _is_ok(valid_md5_put) and bad_md5_put.status == "refused":
-        recommended_proof = UploadProof.CONTENT_MD5_ONLY.value
+        recommended_proof = UploadProof.ETAG_MD5
+    elif _is_ok(valid_md5_put) and bad_md5_put.status is StepStatus.REFUSED:
+        recommended_proof = UploadProof.CONTENT_MD5_ONLY
 
     passed = (
-        valid_md5_put.status == "ok"
+        _is_ok(valid_md5_put)
         and versioning_enabled
-        and bad_md5_put.status == "refused"
-        and checksum_sha256_put.status != "error"
-        and if_none_match.status != "error"
-        and _is_denied(write_key_list)
-        and _is_denied(write_key_get)
-        and _is_denied(write_key_delete_version)
-        and overwrite_put.status == "ok"
-        and delete_by_name.status in {"accepted", "denied"}
+        and bad_md5_put.status is StepStatus.REFUSED
+        and checksum_sha256_put.status is not StepStatus.ERROR
+        and if_none_match.status is not StepStatus.ERROR
+        and write_key_list.status is StepStatus.DENIED
+        and write_key_get.status is StepStatus.DENIED
+        and write_key_delete_version.status is StepStatus.DENIED
+        and _is_ok(overwrite_put)
+        and delete_by_name.status in {StepStatus.ACCEPTED, StepStatus.DENIED}
         and _is_ok(read_key_list_versions)
         and _is_ok(read_key_get_v1)
         and _is_ok(read_key_get_v2)
-        and object_lock == "compliance"
+        and object_lock is ObjectLock.COMPLIANCE
     )
     return ProbeReport(
         bucket=bucket,

@@ -566,6 +566,8 @@ The buckets need versioning and a default Object Lock in compliance mode: 2 days
 - `etag-md5`: requires a single-part ETag (after stripping one optional pair of surrounding double quotes and lowercasing, containing no `-`) matching the MD5 of the uploaded bytes.
 - `content-md5-only`: accepts a bare 2xx response without an echoed checksum or matching ETag. Use it only if a target offers nothing stronger and is proven (for example by `probe-target`) to refuse a wrong `Content-MD5`.
 
+A file that the server accepts without this proof ends the run at once. It is not sent again, because in a bucket with Object Lock each try would store another copy that nobody can delete. Other failures are tried up to three times.
+
 **Backblaze B2 profile.** Provider-specific S3 defaults live in `OffsiteProfile` / `B2_DEFAULT_PROFILE` in `agent_director_db/offsite.py`. Defaults marked *not measured yet* are conservative placeholders until measured against a real Backblaze B2 bucket with `probe-target`:
 
 | Field | Default | Status |

@@ -38,6 +38,7 @@ from agent_director_db.backup_types import (
     BackupHook,
     BackupNotConfigured,
     LazyBackupHook,
+    Tier,
     UploadProof,
 )
 from agent_director_db.engine import create_sync
@@ -580,11 +581,11 @@ def _cmd_backup_upload(args: argparse.Namespace) -> int:
     bucket = args.bucket or os.environ.get(backup.BUCKET_VARIABLE, "")
     if not bucket:
         raise BackupNotConfigured(backup.BUCKET_VARIABLE)
-    tier = offsite.Tier(args.tier)
+    tier = Tier(args.tier)
     monthly_bucket: str | None
     if args.monthly_bucket is not None:
         monthly_bucket = args.monthly_bucket
-    elif tier is offsite.Tier.DAILY:
+    elif tier is Tier.DAILY:
         monthly_bucket = os.environ.get(backup.MONTHLY_BUCKET_VARIABLE) or None
     else:
         monthly_bucket = None
@@ -665,6 +666,25 @@ def _cmd_backup_probe_target(args: argparse.Namespace) -> int:
     sys.stdout.write(json.dumps(dataclasses.asdict(report), indent=2, sort_keys=True))
     sys.stdout.write("\n")
     return EXIT_OK if report.passed else EXIT_ERROR
+
+
+def _add_s3_connection_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--endpoint",
+        metavar="URL",
+        help="S3 https:// endpoint URL (default: $DB_BACKUP_S3_ENDPOINT)",
+    )
+    parser.add_argument(
+        "--region",
+        metavar="REGION",
+        help="S3 signing region (default: $AWS_REGION or us-east-1)",
+    )
+    parser.add_argument(
+        "--ca-bundle",
+        metavar="PATH",
+        help="absolute path to a custom CA bundle (default: $AWS_CA_BUNDLE, "
+        "or the public CAs shipped with botocore when unset)",
+    )
 
 
 def _add_backup_parser(
@@ -809,7 +829,7 @@ def _add_backup_parser(
     )
     upload.add_argument(
         "--tier",
-        choices=("recent", "daily"),
+        choices=tuple(tier.value for tier in Tier),
         required=True,
         help="retention tier; 'daily' also copies UTC days 1-3 to --monthly-bucket",
     )
@@ -820,22 +840,13 @@ def _add_backup_parser(
         metavar="DIR",
         help="folder holding 'accessKey' and 'secretKey' for the primary bucket",
     )
+    _add_s3_connection_arguments(upload)
     upload.add_argument(
         "--monthly-credentials",
         type=_parse_folder,
         metavar="DIR",
         help="folder holding 'accessKey' and 'secretKey' for the monthly bucket "
         "(required on every 'daily' run)",
-    )
-    upload.add_argument(
-        "--endpoint",
-        metavar="URL",
-        help="S3 https:// endpoint URL (default: $DB_BACKUP_S3_ENDPOINT)",
-    )
-    upload.add_argument(
-        "--region",
-        metavar="REGION",
-        help="S3 signing region (default: $AWS_REGION or us-east-1)",
     )
     upload.add_argument(
         "--bucket",
@@ -847,12 +858,6 @@ def _add_backup_parser(
         metavar="NAME",
         help="monthly destination bucket name (default: $DB_BACKUP_MONTHLY_BUCKET; "
         "required on every 'daily' run)",
-    )
-    upload.add_argument(
-        "--ca-bundle",
-        metavar="PATH",
-        help="absolute path to a custom CA bundle (default: $AWS_CA_BUNDLE, "
-        "or the public CAs shipped with botocore when unset)",
     )
     upload.add_argument(
         "--proof",
@@ -887,6 +892,7 @@ def _add_backup_parser(
         metavar="DIR",
         help="folder holding 'accessKey' and 'secretKey' for the write-only key",
     )
+    _add_s3_connection_arguments(probe)
     probe.add_argument(
         "--read-credentials",
         type=_parse_folder,
@@ -896,27 +902,11 @@ def _add_backup_parser(
         "compliance-mode Object Lock; without it the probe cannot pass",
     )
     probe.add_argument(
-        "--endpoint",
-        metavar="URL",
-        help="S3 https:// endpoint URL (default: $DB_BACKUP_S3_ENDPOINT)",
-    )
-    probe.add_argument(
         "--bucket",
         required=True,
         metavar="NAME",
         help="throwaway bucket name (required explicitly; never falls back to "
         "$DB_BACKUP_BUCKET)",
-    )
-    probe.add_argument(
-        "--region",
-        metavar="REGION",
-        help="S3 signing region (default: $AWS_REGION or us-east-1)",
-    )
-    probe.add_argument(
-        "--ca-bundle",
-        metavar="PATH",
-        help="absolute path to a custom CA bundle (default: $AWS_CA_BUNDLE, "
-        "or the public CAs shipped with botocore when unset)",
     )
     probe.add_argument(
         "--timeout",
