@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -573,30 +574,143 @@ def test_db_migrator_ships_a_director_db_wrapper() -> None:
     assert any(re.search(r"^ENV .*\bPYTHONPATH=/app\b", line) for line in final)
 
 
-def test_the_director_db_wrapper_runs_the_cli_without_the_current_directory(
+def _run_isolated_launcher(
     tmp_path: Path,
-) -> None:
+    *,
+    script_relpath: str,
+    replacements: dict[str, str],
+    args: list[str],
+    shadow_module: str,
+    pythonpath_poison: bool = False,
+) -> subprocess.CompletedProcess[str]:
     root = Path(__file__).resolve().parents[2]
-    text = (root / "images/db-migrator/director-db").read_text(encoding="utf-8")
-    # The image's interpreter lives at a fixed path; run the same line with this one.
-    wrapper = tmp_path / "director-db"
-    wrapper.write_text(
-        text.replace("/app/.venv/bin/python", sys.executable), encoding="utf-8"
-    )
+    text = (root / script_relpath).read_text(encoding="utf-8")
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    wrapper = tmp_path / Path(script_relpath).name
+    wrapper.write_text(text, encoding="utf-8")
     wrapper.chmod(0o755)
-    shadow = tmp_path / "bundle"
+
+    shadow = tmp_path / "shadow"
     shadow.mkdir()
-    (shadow / "argparse.py").write_text(
-        "raise SystemExit('imported from the current directory')\n", encoding="utf-8"
+    (shadow / shadow_module).write_text(
+        "raise SystemExit('imported from current directory')\n", encoding="utf-8"
     )
-    result = subprocess.run(
-        [str(wrapper), "--help"],
+    env: dict[str, str] = {"PATH": os.defpath}
+    if pythonpath_poison:
+        poison = tmp_path / "poison"
+        poison.mkdir()
+        (poison / shadow_module).write_text(
+            "raise SystemExit('imported from PYTHONPATH')\n", encoding="utf-8"
+        )
+        env["PYTHONPATH"] = str(poison)
+
+    return subprocess.run(
+        [str(wrapper), *args],
         cwd=shadow,
-        env={"PATH": os.defpath},
+        env=env,
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+def test_the_director_db_wrapper_runs_the_cli_without_the_current_directory(
+    tmp_path: Path,
+) -> None:
+    # The image's interpreter lives at a fixed path; run the same line with this one.
+    result = _run_isolated_launcher(
+        tmp_path,
+        script_relpath="images/db-migrator/director-db",
+        replacements={"/app/.venv/bin/python": sys.executable},
+        args=["--help"],
+        shadow_module="argparse.py",
+    )
     assert result.returncode == 0, result.stderr
     assert "upgrade" in result.stdout
     assert "current directory" not in result.stderr
+
+
+def test_sandbox_image_installs_isolated_helper_without_robyn() -> None:
+    root = Path(__file__).resolve().parents[2]
+    dockerfile = root / "images/sandbox/Dockerfile"
+    text = dockerfile.read_text(encoding="utf-8")
+    assert "robyn" not in text.lower()
+    assert "maturin" not in text.lower()
+    assert "contracts" not in text
+
+    stages = dockerfile_stages(dockerfile)
+    assert len(stages) == 2
+    builder, final = stages
+    assert (
+        "COPY apps/sandbox-exec/sandbox_exec /opt/agent-director/lib/sandbox_exec"
+        in builder
+    )
+    assert (
+        "COPY apps/sandbox-exec/pyproject.toml /opt/agent-director/lib/pyproject.toml"
+        in builder
+    )
+    assert (
+        "COPY --chmod=0755 images/sandbox/sandbox-exec /opt/agent-director/bin/sandbox-exec"
+        in builder
+    )
+    assert "COPY --from=builder /opt/agent-director /opt/agent-director" in final
+    assert "USER 65532:65532" in final
+    assert 'ENTRYPOINT ["/opt/agent-director/bin/sandbox-exec"]' in final
+    assert 'CMD ["version"]' in final
+
+    launcher = root / "images/sandbox/sandbox-exec"
+    assert launcher.stat().st_mode & 0o111 == 0o111
+    lines = launcher.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "#!/opt/agent-director/bin/python3 -I"
+
+
+def test_sandbox_exec_launcher_ignores_cwd_and_pythonpath(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    result = _run_isolated_launcher(
+        tmp_path,
+        script_relpath="images/sandbox/sandbox-exec",
+        replacements={
+            "/opt/agent-director/bin/python3": sys.executable,
+            "/opt/agent-director/lib": str(root / "apps/sandbox-exec"),
+        },
+        args=["version"],
+        shadow_module="json.py",
+        pythonpath_poison=True,
+    )
+    assert result.returncode == 0, result.stderr
+    parsed = json.loads(result.stdout)
+    assert parsed["name"] == "sandbox-exec"
+    assert "imported from" not in result.stderr
+
+
+def test_sandbox_exec_runs_a_command_with_only_the_files_of_the_image(
+    tmp_path: Path,
+) -> None:
+    """The supervisor starts Python again and has to find the package without the venv."""
+    root = Path(__file__).resolve().parents[2]
+    lib = tmp_path / "lib"
+    shutil.copytree(
+        root / "apps/sandbox-exec/sandbox_exec",
+        lib / "sandbox_exec",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    shutil.copy(root / "apps/sandbox-exec/pyproject.toml", lib)
+    python = Path(sys.base_prefix) / "bin/python3"
+    launcher = tmp_path / "sandbox-exec"
+    text = (root / "images/sandbox/sandbox-exec").read_text(encoding="utf-8")
+    text = text.replace("/opt/agent-director/bin/python3", str(python))
+    launcher.write_text(text.replace("/opt/agent-director/lib", str(lib)))
+    launcher.chmod(0o755)
+    runs = f"--runs={tmp_path / 'runs'}"
+
+    def call(*args: str) -> str:
+        result = subprocess.run(
+            [str(launcher), *args], capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    call("run", runs, "--id=a", "--group=g", "--timeout=30", "--", "echo", "hello")
+    assert call("follow", runs, "--id=a") == "hello\n"
+    assert json.loads(call("status", runs, "--id=a"))["status"] == "exited"

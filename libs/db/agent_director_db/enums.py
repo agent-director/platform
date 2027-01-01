@@ -21,6 +21,7 @@ from contracts.permissions import (
     CallerKind,
     SubjectKind,
 )
+from contracts.tools import PublisherStatus
 
 _COLUMN_PATTERN = re.compile(r"[a-z][a-z0-9_]*")
 # A value is wholly lowercase or wholly uppercase, never mixed: some value sets
@@ -120,6 +121,9 @@ __all__ = [
     "SYMBOL_KIND",
     "TAINT_OPT_IN_ACTION_CLASS",
     "TASK_ORIGIN",
+    "TOOL_APPROVAL_ACTION",
+    "TOOL_EFFECT",
+    "TOOL_REPLAY",
     "USER_IDENTITY_SURFACE",
     "VERIFICATION_ORACLE",
     "WORKFLOW_PROFILE",
@@ -160,6 +164,7 @@ __all__ = [
     "PolicyLayer",
     "ProjectRole",
     "ProjectState",
+    "PublisherStatus",
     "RiskTier",
     "RoutingMode",
     "RunStatus",
@@ -170,6 +175,9 @@ __all__ = [
     "TaintOptInActionClass",
     "TaskOrigin",
     "TextEnum",
+    "ToolApprovalAction",
+    "ToolEffect",
+    "ToolReplay",
     "TransportKind",
     "UserIdentitySurface",
     "VerificationOracle",
@@ -385,6 +393,15 @@ GRANT_REVOKE_REASON = TextEnum(
         "restored",
     ],
 )
+
+# Tool registry enums (local to libs/db; PublisherStatus belongs to contracts.tools).
+TOOL_APPROVAL_ACTION = TextEnum("ToolApprovalAction", ["approve", "reject", "revoke"])
+TOOL_EFFECT = TextEnum("ToolEffect", ["read_only", "workspace", "external"])
+TOOL_REPLAY = TextEnum("ToolReplay", ["safe", "unsafe"])
+
+ToolApprovalAction = TOOL_APPROVAL_ACTION.enum
+ToolEffect = TOOL_EFFECT.enum
+ToolReplay = TOOL_REPLAY.enum
 
 GrantableActionClass = GRANTABLE_ACTION_CLASS.enum
 TaintOptInActionClass = TAINT_OPT_IN_ACTION_CLASS.enum

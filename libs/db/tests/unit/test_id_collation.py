@@ -20,8 +20,14 @@ NOT_FIRST_PARTY_IDS = frozenset(
 )
 
 # Foreign-key columns that hold no id: the origin that a correction and the grade
-# it replaces share.
-NOT_IDS_IN_A_FOREIGN_KEY = frozenset({("pr_operator_grades", "origin")})
+# it replaces share, and the tool SHA-256 fingerprint pinned by an approval.
+NOT_IDS_IN_A_FOREIGN_KEY = frozenset(
+    {
+        ("pr_operator_grades", "origin"),
+        ("integration_tools", "fingerprint"),
+        ("integration_tool_approvals", "tool_fingerprint"),
+    }
+)
 
 # Columns that hold a first-party id without ``id`` in their name.
 NAMED_OTHERWISE = frozenset({("credentials", "secret_name")})

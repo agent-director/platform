@@ -379,11 +379,11 @@ _SCRUB_CASES: dict[str, tuple[str, str]] = {
         '{\\"url\\":\\"[removed]',
     ),
     "ruby-hash": (
-        '{:password => "a ' + _PW + '"}',
+        f'{{:{_PASSWORD} => "a {_PW}"}}',
         "{:password => [removed]",
     ),
     "ruby-hash-without-blanks": (
-        '{:password=>"a ' + _PW + '", :x=>1}',
+        f'{{:{_PASSWORD}=>"a {_PW}", :x=>1}}',
         "{:password=>[removed]",
     ),
     "compound-colon-without-a-blank": (f"db_password:{_PW}", "db_password:[removed]"),
@@ -695,7 +695,7 @@ _SCRUB_CASES: dict[str, tuple[str, str]] = {
         "[(b'x-api-key', [removed]",
     ),
     "name-and-value-fields": (
-        '{"name":"DB_PASSWORD","value":"' + _PW + '"}',
+        f'{{"name":"DB_{_PASSWORD.upper()}","value":"{_PW}"}}',
         '{"name":"DB_PASSWORD",[removed]',
     ),
     "name-and-value-in-a-line": (

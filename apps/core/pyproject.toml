@@ -37,4 +37,4 @@ packages = ["director", "git_remote", "repo_scan", "run_state", "unified_api", "
 extend = "../../pyproject.toml"
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
-"sandbox_exec".msg = "Do not import in-sandbox daemon code outside apps/sandbox-exec."
+"sandbox_exec".msg = "Do not import in-sandbox helper code outside apps/sandbox-exec."
