@@ -69,7 +69,7 @@ def _split_command_args(argv: Sequence[str]) -> tuple[list[str], list[str]]:
 
 
 def _build_parser() -> _StrictArgumentParser:
-    parser = _StrictArgumentParser(prog="sandbox-exec", add_help=True)
+    parser = _StrictArgumentParser(prog="sandbox-exec")
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     p_run = sub.add_parser("run")
@@ -187,6 +187,11 @@ def main(
             _report(exc.strerror or "I/O error")
         _discard_output()
         return EXIT_FAILED
+    except KeyboardInterrupt:
+        # End by the signal itself: a traceback would mix with the output of follow.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.raise_signal(signal.SIGINT)
+        raise
     if code == EXIT_FAILED:
         _report(_FAILURES[subcommand])
     return code

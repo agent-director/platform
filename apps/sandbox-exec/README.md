@@ -18,7 +18,7 @@ Identifiers (`--id`, `--group`) must match `^[A-Za-z0-9_-]{1,64}$`. Write one th
 | `cancel (--id ID \| --group G) [--runs DIR]` | Asks the supervisor of each run to end it, and waits up to 30 seconds. A `run` that still reads its upload does not count as a run yet and can start afterwards, so end it first. | `0` gone, `4` refused, `5` unknown, `8` not confirmed: processes may be left |
 | `list [--runs DIR]` | Prints currently running commands as a JSON array of `{"id", "group", "started_at"}`. A run whose folder cannot be read is listed too, with an empty group and start. | `0`, `4` refused, `8` failed |
 | `exec [--cwd DIR] [--env NAME=VALUE]... -- CMD...` | Applies `/opt/agent-director/env.json` (when present) and `--env`, then replaces the process with `CMD`. | `CMD`'s, `4` refused, `8` failed |
-| `version` | Prints helper version and protocol metadata as JSON. | `0`, `4` refused |
+| `version` | Prints helper version and protocol metadata as JSON. | `0`, `4` refused, `8` failed |
 
 `4` means that the arguments, the archive or `env.json` are not acceptable, or that `exec` cannot start `CMD`. It comes without a message, because that could repeat a secret. `8` means that the helper could not do its work, for example because the disk is full; except for `follow`, the reason is on stderr.
 

@@ -438,3 +438,25 @@ def test_cli_reason_that_cannot_be_written_keeps_the_exit_code(tmp_path: Path) -
     (tmp_path / "dead-1").mkdir()
     proc = _cli_in_shell("2>&-", "cancel", f"--runs={tmp_path}", "--id=dead-1")
     assert proc.returncode == EXIT_FAILED
+
+
+def test_cli_interrupted_follow_adds_nothing_to_the_output(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    script = "echo out; echo err >&2; exec sleep 60"
+    assert main([*_run_args(runs, "int-1"), "sh", "-c", script]) == EXIT_OK
+    command = [sys.executable, "-m", "sandbox_exec.cli", "follow"]
+    try:
+        with subprocess.Popen(
+            [*command, f"--runs={runs}", "--id=int-1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as proc:
+            assert proc.stdout is not None
+            assert proc.stderr is not None
+            assert proc.stdout.readline() == b"out\n"
+            assert proc.stderr.readline() == b"err\n"
+            proc.send_signal(signal.SIGINT)
+            assert proc.communicate(timeout=30) == (b"", b"")
+        assert proc.returncode == -signal.SIGINT
+    finally:
+        assert main(["cancel", f"--runs={runs}", "--id=int-1"]) == EXIT_OK
