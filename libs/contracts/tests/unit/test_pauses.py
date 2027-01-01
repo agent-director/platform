@@ -841,6 +841,22 @@ def test_a_killed_run_has_the_code_killed(code: RunErrorCode) -> None:
             validate_event_payload(RunEventType.run_killed, payload)
 
 
+@pytest.mark.parametrize(
+    ("event_type", "fields"),
+    [
+        (RunEventType.run_failed, {}),
+        (RunEventType.run_refused, {}),
+        (RunEventType.step_failed, {"attempts": 1, "output_bytes": 0}),
+    ],
+)
+def test_no_other_event_has_the_code_killed(
+    event_type: RunEventType, fields: dict[str, int]
+) -> None:
+    validate_event_payload(event_type, fields | {"error": {"code": "terminated"}})
+    with pytest.raises(ValidationError, match="belongs to run.killed"):
+        validate_event_payload(event_type, fields | {"error": {"code": "killed"}})
+
+
 # Exports
 
 

@@ -6,9 +6,10 @@ stored unencrypted, so it belongs in an encrypted object. The database write pat
 and the records import validate every event against these models.
 
 A run records an event when it or one of its steps starts, ends or is skipped, when it
-pauses or a pause ends, and after each turn of an agent. The event type is stored beside
-the payload, not inside it: `RUN_EVENT_PAYLOADS` maps each type to the model of its
-payload. To write an event, dump the payload with
+pauses or a pause ends, and after each turn of an agent. A run that ends also ends its
+open pauses, and `run.killed` and `run.failed` stand for all of them. The event type is
+stored beside the payload, not inside it: `RUN_EVENT_PAYLOADS` maps each type to the
+model of its payload. To write an event, dump the payload with
 `model_dump(mode="json", exclude_none=True)`. To read one, validate the stored payload
 with the model of its type.
 
@@ -792,6 +793,15 @@ class RunDefinitionRef(GuardedModel):
 # Payloads
 
 
+def _refuse_killed(error: RunError) -> RunError:
+    if error.code == RunErrorCode.killed:
+        raise ValueError("the code killed belongs to run.killed")
+    return error
+
+
+_UnkilledError = Annotated[RunError, AfterValidator(_refuse_killed)]
+
+
 class _EventPayload(GuardedModel):
     model_config = ConfigDict(frozen=True)
 
@@ -825,7 +835,7 @@ class RunRefusedPayload(_FirstPayload):
     once, and is set exactly when the code is `invalid_reference`.
     """
 
-    error: RunError
+    error: _UnkilledError
     fields: Annotated[
         tuple[RunReferenceField, ...],
         Field(json_schema_extra={"uniqueItems": True}),
@@ -849,7 +859,7 @@ class RunSucceededPayload(_EventPayload):
 class RunFailedPayload(_FirstPayload):
     """The run ended with an error."""
 
-    error: RunError
+    error: _UnkilledError
 
 
 class RunCancelledPayload(_FirstPayload):
@@ -873,7 +883,9 @@ class RunResumedPayload(_PausePayload):
     """The pause was answered, and the run goes on from there.
 
     `verdict` is what the answer decided and `answer_ref` the encrypted answer. After a
-    verdict such as `abort_run` the run can still end with `run.failed`.
+    verdict such as `abort_run` the run can still end with `run.failed`. The size and
+    the `mac` of a stored object can tell equal or short answers apart, so the writer
+    pads the object and puts the pause's id into it (ADR 019).
     """
 
     verdict: PauseAnswerVerdict
@@ -926,7 +938,7 @@ class StepFailedPayload(_EventPayload):
 
     attempts: Count
     output_bytes: Count
-    error: RunError
+    error: _UnkilledError
 
 
 class StepSkippedPayload(_EventPayload):

@@ -4,7 +4,7 @@
 Accepted. Only the shared contracts exist: the prompts, answers and answer hash in `contracts.pauses`, and the event types `run.paused`, `run.resumed`, `run.pause_expired`, `run.pause_cancelled` and `run.killed` with the error code `killed` in `contracts.run_events`. The `run_pauses` table, the outbox, the API routes, the workflow code and the UI are not built yet. The rest of this record says how they must work.
 
 ## Context
-A run must be able to wait for a person: for the answer to a question, a permission decision ([ADR 018](018-unified-permissions.md)), a review of an artifact or a plan, or a finding on whether an outside action happened. An operator must be able to stop a run and let it go on later. Such a wait can last minutes or weeks, and has to survive restarts, deploys and a restore.
+A run must be able to wait for a person: for the answer to a question, a permission decision ([ADR 018](018-unified-permissions.md)), a review of an artifact or a plan, or a finding on whether an outside action happened. An operator must be able to stop a run and let it go on later. Such a wait can last minutes or weeks, and has to survive restarts and deploys. After a restore, it must be clear what was still open.
 
 Temporal can hold a waiting workflow for that long, but it is a poor place for the decision itself. Whoever reaches its frontend can signal any workflow ([ADR 012](012-temporal-access.md)), its history is not encrypted, and a backup of the platform does not restore workflows in progress. Today `AgentWorkflow.update_status` accepts the word `paused` from any caller and records nothing.
 
@@ -13,7 +13,11 @@ Temporal can hold a waiting workflow for that long, but it is a poor place for t
 ### PostgreSQL holds every pause
 Each pause is one row of `run_pauses`, with the id `pause-<cuid2>`, its run, node key, an idempotency key set when it opens, `PauseKind`, `PauseStatus` and optional expiry, the envelope hash that a permission decision must match, and, once answered, the `PauseAnswerVerdict`, the decision record, who answered and when, the idempotency key of the answer and its hash. Prompts and body-bearing answers can hold private text, so they are stored as encrypted run objects: `run_pauses` holds nullable object keys (`prompt_object_key`, `answer_object_key`), and `run_events` payloads hold the `ObjectRef` to each. The row alone decides whether a pause is open and what the answer was. Temporal only waits.
 
-A pause starts as `open` and changes once, to `answered`, `cancelled`, `expired` or `interrupted`. Every change is an `UPDATE` that requires `status = 'open'`, serialized under row locks. If an answer, an expiry and a cancel arrive together, the first to commit wins and the others change nothing. An answer comes with an idempotency key. Sending the same key with the same answer again returns the first result; every other answer to an answered pause is a conflict, also an equal one with another key. The answer's hash (`hash_pause_answer`: RFC 8785 canonical JSON, SHA-256, domain `ad-pause-v1`) tells whether two answers are equal. It has no key, so whoever can read the table or a backup can test guesses for a short answer; longer texts are protected by their encryption.
+A pause starts as `open` and changes once, to `answered`, `cancelled`, `expired` or `interrupted`. Every change is an `UPDATE` that requires `status = 'open'`, serialized under row locks. If an answer, an expiry and a cancel arrive together, the first to commit wins and the others change nothing. An answer comes with an idempotency key. Sending the same key with the same answer again returns the first result; every other answer to an answered pause is a conflict, also an equal one with another key. If a pause has an expiry, the workflow's timer marks it `expired` and records `run.pause_expired`; the step then fails with `timed_out` or follows the edge for its failure. Without one, the run waits for as long as it takes.
+
+The run itself has the status `paused` while it is not closed and at least one of its pauses is open, even if a parallel branch still works. It returns to `running` when none is open any more. Every such change locks the row of the run.
+
+The answer's hash (`hash_pause_answer`: RFC 8785 canonical JSON, SHA-256, domain `ad-pause-v1`) tells whether two answers are equal. It has no key, so whoever can read the table or a backup can test guesses for a short answer; longer texts are protected by their encryption.
 
 ### Database first, then a signal through an outbox
 Metadata-only answers (`operator_pause`, `permission_decision`, `plan_approval`, `outcome_unknown`, and `artifact_approval` without annotations) leave `answer_object_key` null. The API checks them against the row (kind, permission request and envelope hash) and commits them directly to PostgreSQL (`run_pauses`, `decisions`, `audit_events`), even when Temporal is unreachable. Body-bearing answers (`question` and annotated `artifact_approval`) are validated against the stored prompt (`validate_pause_answer`). They first write an AEAD-encrypted write-once object to object storage (failing closed while the store helper is unreachable), then commit the object key, new status, decision and audit row in one PostgreSQL transaction. `run_pauses` is delete-guarded with no separate outbox table: a dispatcher sweeps the rows that were not imported and where `status = 'answered' AND delivered_at IS NULL`, sends the Temporal Signal until Temporal accepts it, and stamps `delivered_at`. A crash before the commit leaves the pause open (with an unreferenced orphan object for body-bearing answers); a crash after the commit delays the run until the dispatcher retries, losing no answer. When the workflow wakes and validates the committed answer, it records `run.resumed`. A signal can arrive twice, or before the workflow starts to wait, so handlers only remember the pause id and must accept repeats.
@@ -31,7 +35,7 @@ An answer also never replaces another gate. After an approved `permission_decisi
 ### Four operations
 | Operation | Effect | Ends with |
 |-----------|--------|-----------|
-| `pause` | Opens an `operator_pause`. Steps that are running finish, and no new step starts. If the signal cannot be sent, the API cancels the pause again and reports an error, and the run goes on | `run.paused` |
+| `pause` | Opens an `operator_pause`. Steps that are running finish, and no new step starts. If the signal cannot be sent, the API cancels the pause again and reports an error, and the run goes on. If the API stops before it could do either, the pause stays `open` without effect, so a repeated `pause` sends the signal again | `run.paused` |
 | `answer` / `resume` | Answers an open pause. `resume` is the answer to an `operator_pause` | `run.resumed` |
 | `cancel` | Asks the run to stop. The workflow cleans up and records the end itself. Its open pauses become `cancelled` | `run.pause_cancelled` for each open pause, then `run.cancelled` |
 | `kill` | Ends the run at once. The control plane commits audit, closes the run, and marks open pauses `cancelled`, then calls Temporal `terminate()` and dispatches a release workflow to free the workspace (with a maintenance sweep fallback) | `run.killed` |
@@ -40,14 +44,14 @@ An answer also never replaces another gate. After an approved `permission_decisi
 
 Who may do this is checked on every request, and the database checks again that a person answered:
 
-- Only an active, verified person on an interactive surface (`ui`, `cli`, `acp` or `slack`) answers, never an agent, an event, the `api` surface or a break-glass session. The same break-glass rule holds for `pause` and for reading a prompt or an answer.
+- Only an active, verified person on an interactive surface (`ui`, which is a `tailscale` sign-in, `cli`, `acp` or `slack`) answers, never an agent, an event, the `api` surface or a break-glass session. The same break-glass rule holds for `pause` and for reading a prompt or an answer.
 - `pause`, `resume`, `cancel`, the answer to a `question` and reading a prompt or an answer need `project.operate`. Every other answer needs `approvals.decide`, and a permission decision for a person's outside account can come only from that person. `kill` needs `project.manage`.
 - A platform admin can `cancel` or `kill` any run through a permission of its own, `platform.runs.stop`, which a break-glass session keeps. It allows nothing else.
 
 Resuming does not always mean that the work goes on: after `abort_run` or a rejected plan the workflow resumes, reads the verdict and ends the run.
 
 ### Events hold metadata only
-A pause event holds the pause id, the kind, a closed `PauseAnswerVerdict` and an `ObjectRef`, and no text. It does not hold the answer's hash either: the hash has no key, so anyone could guess a short answer such as "yes" from it. The `mac` of an `ObjectRef` is keyed.
+A pause event holds the pause id, the kind, a closed `PauseAnswerVerdict` and an `ObjectRef`, and no text. It does not hold the answer's hash either: the hash has no key, so anyone could guess a short answer such as "yes" from it. The `mac` of an `ObjectRef` is keyed, but equal contents have the same `mac`, and `size` is the length of the content: it alone tells `true` from `false`. So the stored form of a prompt or an answer contains the id of its pause and is padded to a fixed block size before it is stored.
 
 ### `workflow.patched()`, not Worker Versioning
 Workflow code that adds or changes a wait is guarded with `workflow.patched()`, and the replay fixtures cover both branches. Worker Versioning would keep the old worker build running until its last run ends. With pauses of weeks, that means several worker builds side by side on a host that has room for one. The price is that old branches stay in the code until no open run needs them; then `workflow.deprecate_patch()` and a later removal follow.
@@ -74,6 +78,6 @@ The whole platform must fit on one host with 64 GB of memory, so a waiting run m
 - An answer counts as soon as it is committed, even while Temporal or the worker is down. The run continues later.
 - Every resume costs one more activity and database read.
 - The outbox needs a dispatcher, and an alert when its oldest undelivered row gets too old.
-- After a restore, waiting runs are closed as `interrupted` and have to be started again. Their prompts and answers stay readable.
+- After a restore, waiting runs are closed as `interrupted` and have to be started again. Their prompts and answers stay readable only while the run-state bucket and its key exist. That bucket is not backed up ([ADR 013](013-backup-and-restore.md)), so after the loss of the machine only the metadata of a pause is left: its kind, verdict, decision and hash.
 - The change that adds `run_pauses` also registers the id prefix `pause` in `contracts.uids`, which is a schema change (see [CONTRIBUTING.md](../../CONTRIBUTING.md), "Adding an id prefix").
 - A release that knows these event types must be deployed before one writes them, because an older reader refuses unknown types.

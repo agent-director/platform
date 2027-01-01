@@ -2689,7 +2689,7 @@ def test_a_reference_takes_only_ids_of_its_own_kind(kind: str, prefix: str) -> N
 # run.refused
 
 
-@pytest.mark.parametrize("code", list(RunErrorCode))
+@pytest.mark.parametrize("code", [c for c in RunErrorCode if c != RunErrorCode.killed])
 def test_fields_are_set_exactly_when_the_code_is_invalid_reference(
     code: RunErrorCode,
 ) -> None:
