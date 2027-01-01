@@ -16,7 +16,7 @@ import sys
 import threading
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Literal, Self, TypeVar
@@ -38,6 +38,7 @@ else:  # pragma: no cover
 
 
 _CREDENTIAL_RE = re.compile(r"Credential=([^/,]+)/")
+_READ_KEY = "read-key"
 
 
 @dataclass(frozen=True)
@@ -49,41 +50,23 @@ class FakeS3Behavior:
     object_lock_mode: Literal["COMPLIANCE", "GOVERNANCE"] = "COMPLIANCE"
     object_lock_retain_seconds: int = 86_400
     retention_readable: bool = True
-    verify_content_md5: bool = True
     accept_bad_md5: bool = False
     checksum_sha256_mode: Literal["echo", "omit", "reject"] = "echo"
-    etag_mode: Literal["md5", "md5_unquoted", "wrong", "multipart", "omit"] = "md5"
+    etag_mode: Literal["md5", "omit"] = "md5"
     if_none_match_mode: Literal["honour", "ignore", "reject"] = "honour"
     enforce_key_permissions: bool = True
     write_keys: frozenset[str] = frozenset({"write-key"})
-    read_keys: frozenset[str] = frozenset({"read-key"})
-    reject_tagging: bool = True
 
 
 def rustfs_behavior(**overrides: Any) -> FakeS3Behavior:
     """RustFS-like server: versioned, echoes SHA-256, honours If-None-Match."""
-    return replace(
-        FakeS3Behavior(
-            versioned=True,
-            object_lock=True,
-            checksum_sha256_mode="echo",
-            etag_mode="md5",
-            if_none_match_mode="honour",
-        ),
-        **overrides,
-    )
+    return FakeS3Behavior(**overrides)
 
 
 def b2_etag_behavior(**overrides: Any) -> FakeS3Behavior:
     """Backblaze B2-like server: rejects ChecksumSHA256, returns MD5 ETag."""
     return replace(
-        FakeS3Behavior(
-            versioned=True,
-            object_lock=True,
-            checksum_sha256_mode="reject",
-            etag_mode="md5",
-            if_none_match_mode="ignore",
-        ),
+        FakeS3Behavior(checksum_sha256_mode="reject", if_none_match_mode="ignore"),
         **overrides,
     )
 
@@ -105,12 +88,9 @@ class FakeS3Request:
 class StoredObject:
     """One stored object version (or delete marker) in the fake bucket."""
 
-    key: str
     version_id: str
     body: bytes
     etag: str
-    sha256_b64: str | None
-    storage_class: str | None
     is_delete_marker: bool = False
     locked: bool = False
 
@@ -122,7 +102,6 @@ class _FailureRule:
     code: str
     message: str
     remaining: int | None = None
-    triggered: int = field(default=0)
 
 
 def _generate_self_signed_tls(directory: Path) -> tuple[Path, Path]:
@@ -281,7 +260,6 @@ class FakeS3Server:
                 if rule.remaining is not None and rule.remaining <= 0:
                     continue
                 if rule.predicate(req):
-                    rule.triggered += 1
                     if rule.remaining is not None:
                         rule.remaining -= 1
                     return rule.status, rule.code, rule.message
@@ -290,18 +268,6 @@ class FakeS3Server:
     def _record(self, req: FakeS3Request) -> None:
         with self._lock:
             self._requests.append(req)
-
-    def _compute_etag(self, md5_hex: str) -> str | None:
-        mode = self.behavior.etag_mode
-        if mode == "md5":
-            return f'"{md5_hex}"'
-        if mode == "md5_unquoted":
-            return md5_hex
-        if mode == "wrong":
-            return f'"{"0" * 32}"'
-        if mode == "multipart":
-            return f'"{md5_hex}-2"'
-        return None
 
     def _handle_request(
         self,
@@ -368,11 +334,7 @@ class FakeS3Server:
         )
 
     def _is_read_only(self, access_key: str | None) -> bool:
-        return (
-            self.behavior.enforce_key_permissions
-            and access_key is not None
-            and access_key in self.behavior.read_keys
-        )
+        return self.behavior.enforce_key_permissions and access_key == _READ_KEY
 
     def _handle_put(self, req: FakeS3Request) -> tuple[int, dict[str, str], bytes]:
         if self._is_read_only(req.access_key):
@@ -380,14 +342,6 @@ class FakeS3Server:
                 403,
                 {"Content-Type": "application/xml"},
                 _xml_error("AccessDenied", "read-only key cannot put", req.key),
-            )
-        if self.behavior.reject_tagging and (
-            "x-amz-tagging" in req.headers or "tagging" in req.query
-        ):
-            return (
-                403,
-                {"Content-Type": "application/xml"},
-                _xml_error("AccessDenied", "tagging is forbidden", req.key),
             )
         if req.headers.get("if-none-match") == "*":
             if self.behavior.if_none_match_mode == "reject":
@@ -424,11 +378,10 @@ class FakeS3Server:
 
         md5_digest = hashlib.md5(req.body, usedforsecurity=False).digest()
         md5_b64 = base64.b64encode(md5_digest).decode("ascii")
-        md5_hex = md5_digest.hex().lower()
+        md5_hex = md5_digest.hex()
         sent_md5 = req.headers.get("content-md5")
         if (
-            self.behavior.verify_content_md5
-            and not self.behavior.accept_bad_md5
+            not self.behavior.accept_bad_md5
             and sent_md5 is not None
             and sent_md5 != md5_b64
         ):
@@ -446,16 +399,12 @@ class FakeS3Server:
                 _xml_error("BadDigest", "ChecksumSHA256 mismatch", req.key),
             )
 
-        etag = self._compute_etag(md5_hex)
+        etag = f'"{md5_hex}"' if self.behavior.etag_mode == "md5" else None
         version_id = uuid.uuid4().hex if self.behavior.versioned else "null"
         stored = StoredObject(
-            key=req.key,
             version_id=version_id,
             body=req.body,
             etag=etag or "",
-            sha256_b64=sha256_b64 if sent_sha is not None else None,
-            storage_class=req.headers.get("x-amz-storage-class"),
-            is_delete_marker=False,
             locked=self.behavior.object_lock,
         )
         with self._lock:
@@ -667,14 +616,10 @@ class FakeS3Server:
                 bucket_store = self._store.setdefault(req.bucket, {})
                 bucket_store.setdefault(req.key, []).append(
                     StoredObject(
-                        key=req.key,
                         version_id=marker_id,
                         body=b"",
                         etag="",
-                        sha256_b64=None,
-                        storage_class=None,
                         is_delete_marker=True,
-                        locked=False,
                     )
                 )
             return (

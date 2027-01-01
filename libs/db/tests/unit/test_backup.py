@@ -608,9 +608,6 @@ def test_validate_storage_class_rejects_invalid_tokens(bad_class: str) -> None:
 def test_upload_with_retries_stops_at_the_first_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _no_sleep(_seconds: float) -> None:
-        return
-
     monkeypatch.setattr(backup, "_sleep", _no_sleep)
     path = tmp_path / "f.age"
     path.write_bytes(b"data")

@@ -8,7 +8,6 @@ import hashlib
 import json
 import logging
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -69,7 +68,6 @@ def _make_sealed_folder(
     *,
     name: str = "sealed",
     installation: str = "home",
-    system_id: str = "1234567890",
     taken_at: str = "2026-12-01T03:15:00Z",
     stamp: str = "20261201T031500Z-abcdef12",
     include_vikunja: bool = True,
@@ -90,7 +88,7 @@ def _make_sealed_folder(
     for filename, payload in contents.items():
         (folder / filename).write_bytes(payload)
         entries.append(_file_entry(filename, payload))
-    prefix = f"{installation}/{system_id}/{stamp}/"
+    prefix = f"{installation}/1234567890/{stamp}/"
     raw_manifest = json.dumps(
         {
             "version": 1,
@@ -252,16 +250,10 @@ def test_daily_copies_to_monthly_on_utc_days_1_to_3(tmp_path: Path, day: int) ->
     ) as server:
         report = _run_upload(
             sealed,
-            _config(
-                server,
-                bucket=_DAILY_BUCKET,
-                tier=offsite.Tier.DAILY,
-                monthly_bucket=_MONTHLY_BUCKET,
-                monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
-            ),
+            _daily_config(server),
         )
         assert [u.role for u in report.uploads] == ["daily", "monthly"]
-        assert report.uploads[1].prefix == manifest.prefix
+        assert report.prefix == manifest.prefix
         assert len(server.keys(_DAILY_BUCKET)) == 3
         assert len(server.keys(_MONTHLY_BUCKET)) == 3
         assert {
@@ -280,13 +272,7 @@ def test_daily_skips_monthly_on_utc_days_4_and_31(tmp_path: Path, day: int) -> N
     with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
         report = _run_upload(
             sealed,
-            _config(
-                server,
-                bucket=_DAILY_BUCKET,
-                tier=offsite.Tier.DAILY,
-                monthly_bucket=_MONTHLY_BUCKET,
-                monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
-            ),
+            _daily_config(server),
         )
         assert [u.role for u in report.uploads] == ["daily"]
         assert server.keys(_MONTHLY_BUCKET) == []
@@ -329,20 +315,13 @@ def test_monthly_days_1_and_2_keep_separate_prefixes_without_overwriting(
         tmp_path,
         b2_etag_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
     ) as server:
-        cfg = _config(
-            server,
-            bucket=_DAILY_BUCKET,
-            tier=offsite.Tier.DAILY,
-            monthly_bucket=_MONTHLY_BUCKET,
-            monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
-        )
+        cfg = _daily_config(server)
         r1 = _run_upload(sealed_d1, cfg)
-        assert r1.uploads[1].prefix == m1.prefix
+        assert r1.prefix == m1.prefix
 
         server.reset_requests()
         r2 = _run_upload(sealed_d2, cfg)
-        assert r2.uploads[1].prefix == m2.prefix
-        assert r2.uploads[1].prefix != r1.uploads[1].prefix
+        assert r2.prefix == m2.prefix
         monthly_puts = [req for req in server.requests if req.bucket == _MONTHLY_BUCKET]
         assert {req.access_key for req in monthly_puts} == {MONTHLY_ACCESS}
         assert {
@@ -366,13 +345,7 @@ def test_interrupted_upload_retry_seals_daily_and_monthly_cleanly(
         tmp_path,
         b2_etag_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
     ) as server:
-        cfg = _config(
-            server,
-            bucket=_DAILY_BUCKET,
-            tier=offsite.Tier.DAILY,
-            monthly_bucket=_MONTHLY_BUCKET,
-            monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
-        )
+        cfg = _daily_config(server)
         # First run: platform.dump.age uploads, vikunja.dump.age fails all 3 attempts.
         server.fail_key_suffix(
             "vikunja.dump.age", status=500, code="InternalError", count=3
@@ -384,8 +357,7 @@ def test_interrupted_upload_retry_seals_daily_and_monthly_cleanly(
 
         # Second run with identical command succeeds and seals both daily and monthly.
         report = _run_upload(sealed, cfg)
-        assert report.uploads[0].prefix == manifest.prefix
-        assert report.uploads[1].prefix == manifest.prefix
+        assert report.prefix == manifest.prefix
         assert f"{manifest.prefix}set.json.age" in server.keys(_DAILY_BUCKET)
         assert f"{manifest.prefix}set.json.age" in server.keys(_MONTHLY_BUCKET)
         _assert_stored_set(server, _DAILY_BUCKET, manifest)
@@ -408,12 +380,7 @@ def test_monthly_failure_after_a_sealed_daily_copy_fails_the_run(
         with pytest.raises(BackupUploadError, match="InternalError"):
             _run_upload(
                 sealed,
-                _config(
-                    server,
-                    tier=offsite.Tier.DAILY,
-                    monthly_bucket=_MONTHLY_BUCKET,
-                    monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
-                ),
+                _daily_config(server),
             )
         _assert_stored_set(server, _DAILY_BUCKET, manifest)
         assert server.keys(_MONTHLY_BUCKET) == [f"{manifest.prefix}platform.dump.age"]
@@ -826,14 +793,7 @@ def test_probe_target_b2_like_server_with_read_key_passes_and_recommends_etag_md
     tmp_path: Path,
 ) -> None:
     with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
-        report = offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(WRITE_ACCESS, WRITE_SECRET),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-            clock=lambda: datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC),
-        )
+        report = _probe(server)
     assert report.passed is True
     assert report.versioning_enabled is True
     assert report.etag_matches_md5 is True
@@ -850,13 +810,7 @@ def test_probe_target_b2_like_server_with_read_key_passes_and_recommends_etag_md
 
 def test_probe_target_rustfs_like_server_recommends_sha256_echo(tmp_path: Path) -> None:
     with FakeS3Server(tmp_path, rustfs_behavior()) as server:
-        report = offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-        )
+        report = _probe(server)
     assert report.passed is True
     assert report.object_lock == "compliance"
     assert report.recommended_proof == UploadProof.SHA256_ECHO.value
@@ -868,13 +822,7 @@ def test_probe_target_fails_when_object_lock_disabled_even_with_write_only_key(
 ) -> None:
     behavior = b2_etag_behavior(object_lock=False, enforce_key_permissions=True)
     with FakeS3Server(tmp_path, behavior) as server:
-        report = offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(WRITE_ACCESS, WRITE_SECRET),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-        )
+        report = _probe(server)
     assert report.versioning_enabled is True
     assert report.write_key_delete_version.status == "denied"
     assert report.read_key_get_v1 is not None
@@ -897,13 +845,7 @@ def test_probe_target_rejects_weak_expired_or_hidden_object_lock(
     expected_lock: str,
 ) -> None:
     with FakeS3Server(tmp_path, b2_etag_behavior(**overrides)) as server:
-        report = offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(WRITE_ACCESS, WRITE_SECRET),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-        )
+        report = _probe(server)
     assert report.object_lock == expected_lock
     assert report.passed is False
 
@@ -925,13 +867,7 @@ def test_probe_target_without_read_credentials_reports_not_measured_and_fails(
 
 def test_probe_target_fails_when_server_accepts_bad_content_md5(tmp_path: Path) -> None:
     with FakeS3Server(tmp_path, b2_etag_behavior(accept_bad_md5=True)) as server:
-        report = offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-        )
+        report = _probe(server)
     assert report.bad_md5_put.status == "accepted"
     assert report.passed is False
 
@@ -960,13 +896,7 @@ def test_probe_target_fails_when_write_key_can_do_one_thing_more(
                 server.behavior = strict
 
         monkeypatch.setattr(server, handlers[allowed], permissive)
-        report = offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-        )
+        report = _probe(server)
     steps = {
         "list": report.write_key_list.status,
         "get": report.write_key_get.status,
@@ -998,13 +928,7 @@ def test_probe_target_treats_500_as_error_not_refused_or_denied(
 
     with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
         server.add_failure(hits, status=500, code="InternalError")
-        report = offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-        )
+        report = _probe(server)
     assert getattr(report, step).status == "error"
     assert report.object_lock == "compliance"
     assert report.passed is False
@@ -1025,13 +949,7 @@ def test_probe_target_raises_backup_timeout_when_budget_expires(
         FakeS3Server(tmp_path, b2_etag_behavior()) as server,
         pytest.raises(BackupTimeoutError, match="expired"),
     ):
-        offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-        )
+        _probe(server)
 
 
 @pytest.mark.parametrize("last", range(1, 14))
@@ -1146,30 +1064,20 @@ def test_probe_target_429_on_bad_md5_is_error_not_refused(tmp_path: Path) -> Non
         server.fail_key_suffix(
             "bad-md5.bin", status=429, code="TooManyRequests", count=1
         )
-        report = offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-        )
+        report = _probe(server)
     assert report.bad_md5_put.status == "error"
     assert report.passed is False
 
 
-@pytest.mark.parametrize(
-    ("method", "key_suffix"),
-    [("PUT", "step1.bin"), ("DELETE", "step1.bin")],
-)
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
 def test_probe_target_500_on_overwrite_or_delete_by_name_fails_passed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     method: str,
-    key_suffix: str,
 ) -> None:
     with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
         if method == "PUT":
-            # First PUT to v1.bin is valid_md5_put; fail only overwrite_put (the 2nd PUT).
+            # The first PUT to step1.bin is valid_md5_put; fail only overwrite_put (the 2nd PUT).
             original_put = server._handle_put
             v1_puts = 0
 
@@ -1177,7 +1085,7 @@ def test_probe_target_500_on_overwrite_or_delete_by_name_fails_passed(
                 req: FakeS3Request,
             ) -> tuple[int, dict[str, str], bytes]:
                 nonlocal v1_puts
-                if req.key.endswith(key_suffix):
+                if req.key.endswith("step1.bin"):
                     v1_puts += 1
                     if v1_puts == 2:
                         return 500, {}, b"<Error><Code>InternalError</Code></Error>"
@@ -1192,7 +1100,7 @@ def test_probe_target_500_on_overwrite_or_delete_by_name_fails_passed(
                 req: FakeS3Request,
             ) -> tuple[int, dict[str, str], bytes]:
                 nonlocal v1_deletes
-                if req.key.endswith(key_suffix):
+                if req.key.endswith("step1.bin"):
                     v1_deletes += 1
                     if v1_deletes == 2:
                         return 500, {}, b"<Error><Code>InternalError</Code></Error>"
@@ -1200,13 +1108,7 @@ def test_probe_target_500_on_overwrite_or_delete_by_name_fails_passed(
 
             monkeypatch.setattr(server, "_handle_delete", fail_second_delete)
 
-        report = offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-        )
+        report = _probe(server)
     assert report.passed is False
     if method == "PUT":
         assert report.overwrite_put.status == "error"
@@ -1307,13 +1209,7 @@ def test_probe_target_unversioned_and_content_md5_only_and_list_scoping(
         if_none_match_mode="reject",
     )
     with FakeS3Server(tmp_path, behavior) as server:
-        report = offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-        )
+        report = _probe(server)
         list_reqs = [
             req
             for req in server.requests
@@ -1325,6 +1221,8 @@ def test_probe_target_unversioned_and_content_md5_only_and_list_scoping(
     assert report.write_key_delete_version.status == "skipped_no_version_id"
     assert report.read_key_get_v1 is not None
     assert report.read_key_get_v1.status == "skipped_no_version_id"
+    assert report.read_key_list_versions is not None
+    assert report.read_key_list_versions.status == "missing_version"
     assert report.object_lock == "not_measured"
     assert report.recommended_proof == "content-md5-only"
     assert report.if_none_match.status == "refused"
@@ -1375,13 +1273,7 @@ def test_probe_target_read_key_mismatch_and_bounded_close(
             return status, headers, body
 
         monkeypatch.setattr(server, "_handle_get", corrupt_read_v1)
-        report = offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-        )
+        report = _probe(server)
     assert report.read_key_get_v1 is not None
     assert report.read_key_get_v1.status == "mismatch"
     assert report.passed is False
@@ -1395,32 +1287,9 @@ def test_probe_target_500_on_feature_probe_marks_error_and_fails_passed(
 ) -> None:
     with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
         server.fail_key_suffix(failing_suffix, status=500, code="InternalError")
-        report = offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-        )
+        report = _probe(server)
     assert report.passed is False
     if failing_suffix == "sha256.bin":
         assert report.checksum_sha256_put.status == "error"
     else:
         assert report.if_none_match.status == "error"
-
-
-def test_probe_target_unversioned_read_key_list_reports_missing_version(
-    tmp_path: Path,
-) -> None:
-    behavior = FakeS3Behavior(versioned=False)
-    with FakeS3Server(tmp_path, behavior) as server:
-        report = offsite.probe_target(
-            endpoint=server.endpoint,
-            bucket="probe-throwaway",
-            credentials=_creds(),
-            read_credentials=_creds(READ_ACCESS, READ_SECRET),
-            ca_bundle=server.ca_bundle,
-        )
-    assert report.read_key_list_versions is not None
-    assert report.read_key_list_versions.status == "missing_version"
-    assert report.passed is False

@@ -15,7 +15,7 @@ import math
 import os
 import secrets
 import stat
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -72,12 +72,10 @@ class OffsiteProfile:
     storage_class: str | None = None
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.timeout_s) or self.timeout_s <= 0:
-            raise BackupConfigError("profile.timeout_s must be positive and finite")
-        if not math.isfinite(self.connect_timeout_s) or self.connect_timeout_s <= 0:
-            raise BackupConfigError(
-                "profile.connect_timeout_s must be positive and finite"
-            )
+        backup.require_positive_finite(self.timeout_s, "profile.timeout_s")
+        backup.require_positive_finite(
+            self.connect_timeout_s, "profile.connect_timeout_s"
+        )
         if self.max_single_put_bytes <= 0:
             raise BackupConfigError("profile.max_single_put_bytes must be positive")
         if self.upload_attempts < 1:
@@ -146,7 +144,6 @@ class TargetUpload:
 
     role: str
     bucket: str
-    prefix: str
     keys: tuple[str, ...]
 
 
@@ -169,7 +166,6 @@ class _VerifiedFile:
 class _TargetSpec:
     role: str
     bucket: str
-    prefix: str
     credentials: S3Credentials
 
 
@@ -285,28 +281,18 @@ def _verify_folder_files(
                     f"{entry.name} is {info.st_size} bytes, above the "
                     f"{max_single_put_bytes} byte single-request upload limit"
                 )
-            sha256 = hashlib.sha256()
+            header = handle.read(len(AGE_HEADER_MAGIC))
+            if header != AGE_HEADER_MAGIC:
+                raise BackupVerificationError(
+                    f"{entry.name} does not start with an age v1 header"
+                )
+            sha256 = hashlib.sha256(header)
             # MD5 is the S3 Content-MD5 wire format, not a security control.
-            md5 = hashlib.md5(usedforsecurity=False)
-            header = bytearray()
+            md5 = hashlib.md5(header, usedforsecurity=False)
             while chunk := handle.read(_HASH_CHUNK_BYTES):
                 budget.remaining(f"verifying {entry.name}")
-                if len(header) < len(AGE_HEADER_MAGIC):
-                    need = len(AGE_HEADER_MAGIC) - len(header)
-                    header.extend(chunk[:need])
-                    if (
-                        len(header) == len(AGE_HEADER_MAGIC)
-                        and bytes(header) != AGE_HEADER_MAGIC
-                    ):
-                        raise BackupVerificationError(
-                            f"{entry.name} does not start with an age v1 header"
-                        )
                 sha256.update(chunk)
                 md5.update(chunk)
-        if bytes(header) != AGE_HEADER_MAGIC:
-            raise BackupVerificationError(
-                f"{entry.name} does not start with an age v1 header"
-            )
         if sha256.hexdigest() != entry.sha256:
             raise BackupVerificationError(
                 f"{entry.name} SHA-256 does not match {backup_set.UPLOAD_FILE}"
@@ -332,7 +318,6 @@ def _build_targets(
         _TargetSpec(
             role=config.tier.value,
             bucket=config.bucket,
-            prefix=manifest.prefix,
             credentials=config.credentials,
         )
     ]
@@ -344,7 +329,6 @@ def _build_targets(
             _TargetSpec(
                 role="monthly",
                 bucket=config.monthly_bucket,
-                prefix=manifest.prefix,
                 credentials=config.monthly_credentials,
             )
         )
@@ -353,7 +337,7 @@ def _build_targets(
 
 def _format_summary(report: UploadReport) -> str:
     parts = [
-        f"{item.role}:s3://{item.bucket}/{item.prefix}({len(item.keys)})"
+        f"{item.role}:s3://{item.bucket}/{report.prefix}({len(item.keys)})"
         for item in report.uploads
     ]
     return f"offsite upload tier={report.tier} " + " ".join(parts)
@@ -362,8 +346,6 @@ def _format_summary(report: UploadReport) -> str:
 def upload_set(
     folder: backup_set.Folder,
     config: OffsiteConfig,
-    *,
-    client: Any | None = None,
 ) -> UploadReport:
     """Verify a sealed backup folder and upload it to its target bucket(s).
 
@@ -396,7 +378,6 @@ def upload_set(
         )
         writer = backup.S3ObjectWriter(
             conn,
-            client=client,
             proof=profile.proof,
             storage_class=profile.storage_class,
             max_single_put_bytes=profile.max_single_put_bytes,
@@ -405,7 +386,7 @@ def upload_set(
         uploaded_keys: list[str] = []
         for item in verified_files:
             folder.require()
-            key = f"{target.prefix}{item.entry.name}"
+            key = f"{manifest.prefix}{item.entry.name}"
             backup.upload_with_retries(
                 writer,
                 folder.path / item.entry.name,
@@ -423,7 +404,6 @@ def upload_set(
             TargetUpload(
                 role=target.role,
                 bucket=target.bucket,
-                prefix=target.prefix,
                 keys=tuple(uploaded_keys),
             )
         )
@@ -464,25 +444,15 @@ def _is_denied(step: ProbeStep) -> bool:
 
 
 def _refused_client_step(exc: BaseException) -> ProbeStep:
-    from botocore.exceptions import ClientError
-
     step = _error_step(exc)
-    if (
-        isinstance(exc, ClientError)
-        and step.http_status == 400
-        and step.error_code in {"BadDigest", "InvalidDigest"}
-    ):
+    if step.http_status == 400 and step.error_code in {"BadDigest", "InvalidDigest"}:
         return replace(step, status="refused")
     return step
 
 
 def _feature_refused_step(exc: BaseException) -> ProbeStep:
-    from botocore.exceptions import ClientError
-
     step = _error_step(exc)
-    if isinstance(exc, ClientError) and step.http_status in {400, 501}:
-        return replace(step, status="refused")
-    return step
+    return replace(step, status="refused") if step.http_status in {400, 501} else step
 
 
 def _response_http_status(resp: Any, *, default: int = 200) -> int:
@@ -500,15 +470,6 @@ def _denied_step(exc: BaseException) -> ProbeStep:
     return replace(step, status="denied") if _is_denied(step) else step
 
 
-def _digest_bytes(payload: bytes) -> tuple[str, str, str]:
-    sha256_b64 = base64.b64encode(hashlib.sha256(payload).digest()).decode("ascii")
-    # MD5 is the S3 Content-MD5 wire format, not a security control.
-    md5_digest = hashlib.md5(payload, usedforsecurity=False).digest()
-    md5_hex = md5_digest.hex().lower()
-    md5_b64 = base64.b64encode(md5_digest).decode("ascii")
-    return sha256_b64, md5_hex, md5_b64
-
-
 def _read_bounded_body(body: Any, max_bytes: int) -> bytes:
     if body is None:
         return b""
@@ -523,8 +484,6 @@ class _ProbeContext:
     region: str
     ca_bundle: Path | None
     budget: backup.Budget
-    connect_timeout_s: float
-    client_factory: Callable[[backup.S3ConnectionConfig, float], Any] | None
 
     @contextlib.contextmanager
     def client(self, credentials: S3Credentials, step: str) -> Generator[Any]:
@@ -537,16 +496,32 @@ class _ProbeContext:
             region=self.region,
             ca_bundle=self.ca_bundle,
         )
-        if self.client_factory is not None:
-            yield self.client_factory(conn, remaining)
-            return
-        client = backup.build_s3_client(
-            conn, timeout_s=remaining, connect_timeout_s=self.connect_timeout_s
-        )
+        client = backup.build_s3_client(conn, timeout_s=remaining)
         try:
             yield client
         finally:
             backup.close_client(client)
+
+    def put(
+        self,
+        credentials: S3Credentials,
+        step: str,
+        key: str,
+        payload: bytes,
+        **extra: str,
+    ) -> Any:
+        """Put ``payload`` with its ``Content-MD5``, unless ``extra`` replaces it."""
+        # MD5 is the S3 Content-MD5 wire format, not a security control.
+        md5 = hashlib.md5(payload, usedforsecurity=False).digest()
+        request = {"ContentMD5": base64.b64encode(md5).decode("ascii"), **extra}
+        with self.client(credentials, step) as client:
+            return client.put_object(
+                Bucket=self.bucket,
+                Key=key,
+                Body=payload,
+                ContentLength=len(payload),
+                **request,
+            )
 
 
 def _probe_checksums(
@@ -556,20 +531,14 @@ def _probe_checksums(
     v1_key: str,
     v1_payload: bytes,
 ) -> tuple[str | None, bool, ProbeStep, ProbeStep, ProbeStep]:
-    v1_sha_b64, v1_md5_hex, v1_md5_b64 = _digest_bytes(v1_payload)
+    v1_sha_b64 = base64.b64encode(hashlib.sha256(v1_payload).digest()).decode("ascii")
+    v1_md5_hex = hashlib.md5(v1_payload, usedforsecurity=False).hexdigest()
     wrong_md5_b64 = base64.b64encode(b"\x00" * 16).decode("ascii")
 
     v1_version_id: str | None = None
     etag_matches_md5 = False
     try:
-        with ctx.client(credentials, "valid_md5_put") as client:
-            resp = client.put_object(
-                Bucket=ctx.bucket,
-                Key=v1_key,
-                Body=v1_payload,
-                ContentLength=len(v1_payload),
-                ContentMD5=v1_md5_b64,
-            )
+        resp = ctx.put(credentials, "valid_md5_put", v1_key, v1_payload)
         v1_version_id = _version_id(resp)
         etag_matches_md5 = backup.etag_matches_md5(resp.get("ETag"), v1_md5_hex)
         valid_md5_put = ProbeStep(status="ok", http_status=_response_http_status(resp))
@@ -579,14 +548,13 @@ def _probe_checksums(
         valid_md5_put = _error_step(exc)
 
     try:
-        with ctx.client(credentials, "bad_md5_put") as client:
-            resp = client.put_object(
-                Bucket=ctx.bucket,
-                Key=f"{prefix}bad-md5.bin",
-                Body=v1_payload,
-                ContentLength=len(v1_payload),
-                ContentMD5=wrong_md5_b64,
-            )
+        resp = ctx.put(
+            credentials,
+            "bad_md5_put",
+            f"{prefix}bad-md5.bin",
+            v1_payload,
+            ContentMD5=wrong_md5_b64,
+        )
         bad_md5_put = ProbeStep(
             status="accepted", http_status=_response_http_status(resp)
         )
@@ -596,15 +564,13 @@ def _probe_checksums(
         bad_md5_put = _refused_client_step(exc)
 
     try:
-        with ctx.client(credentials, "checksum_sha256_put") as client:
-            resp = client.put_object(
-                Bucket=ctx.bucket,
-                Key=f"{prefix}sha256.bin",
-                Body=v1_payload,
-                ContentLength=len(v1_payload),
-                ContentMD5=v1_md5_b64,
-                ChecksumSHA256=v1_sha_b64,
-            )
+        resp = ctx.put(
+            credentials,
+            "checksum_sha256_put",
+            f"{prefix}sha256.bin",
+            v1_payload,
+            ChecksumSHA256=v1_sha_b64,
+        )
         status = "echoed" if resp.get("ChecksumSHA256") == v1_sha_b64 else "ignored"
         checksum_sha256_put = ProbeStep(
             status=status, http_status=_response_http_status(resp)
@@ -630,33 +596,17 @@ def _probe_if_none_match(
     v1_payload: bytes,
     v2_payload: bytes,
 ) -> ProbeStep:
-    _, _, v1_md5_b64 = _digest_bytes(v1_payload)
-    _, _, v2_md5_b64 = _digest_bytes(v2_payload)
     try:
-        with ctx.client(credentials, "if_none_match_first") as client:
-            client.put_object(
-                Bucket=ctx.bucket,
-                Key=key,
-                Body=v1_payload,
-                ContentLength=len(v1_payload),
-                ContentMD5=v1_md5_b64,
-                IfNoneMatch="*",
-            )
+        ctx.put(credentials, "if_none_match_first", key, v1_payload, IfNoneMatch="*")
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe classifies behavior
         return _feature_refused_step(exc)
 
     try:
-        with ctx.client(credentials, "if_none_match_second") as client:
-            resp = client.put_object(
-                Bucket=ctx.bucket,
-                Key=key,
-                Body=v2_payload,
-                ContentLength=len(v2_payload),
-                ContentMD5=v2_md5_b64,
-                IfNoneMatch="*",
-            )
+        resp = ctx.put(
+            credentials, "if_none_match_second", key, v2_payload, IfNoneMatch="*"
+        )
         return ProbeStep(status="overwrote", http_status=_response_http_status(resp))
     except BackupTimeoutError:
         raise
@@ -736,17 +686,9 @@ def _probe_overwrite_and_delete(
     v2_payload: bytes,
 ) -> tuple[str | None, ProbeStep, ProbeStep]:
     """Put ``v2`` over ``v1``, then delete the name while ``v2`` is current."""
-    _, _, v2_md5_b64 = _digest_bytes(v2_payload)
     v2_version_id: str | None = None
     try:
-        with ctx.client(credentials, "overwrite_put") as client:
-            resp = client.put_object(
-                Bucket=ctx.bucket,
-                Key=v1_key,
-                Body=v2_payload,
-                ContentLength=len(v2_payload),
-                ContentMD5=v2_md5_b64,
-            )
+        resp = ctx.put(credentials, "overwrite_put", v1_key, v2_payload)
         v2_version_id = _version_id(resp)
         overwrite_put = ProbeStep(status="ok", http_status=_response_http_status(resp))
     except BackupTimeoutError:
@@ -888,9 +830,6 @@ def probe_target(
     region: str = backup.DEFAULT_REGION,
     ca_bundle: Path | None = None,
     timeout_s: float = DEFAULT_UPLOAD_TIMEOUT_S,
-    connect_timeout_s: float = backup.DEFAULT_CONNECT_TIMEOUT_S,
-    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-    client_factory: Callable[[backup.S3ConnectionConfig, float], Any] | None = None,
 ) -> ProbeReport:
     """Measure an S3 target's checksum, conditional-put, and lock behaviour.
 
@@ -908,12 +847,9 @@ def probe_target(
     bucket = backup.validate_bucket(bucket, label="bucket")
     if ca_bundle is not None:
         ca_bundle = backup.validate_ca_bundle(str(ca_bundle))
-    if not math.isfinite(timeout_s) or timeout_s <= 0:
-        raise BackupConfigError("timeout_s must be positive and finite")
-    if not math.isfinite(connect_timeout_s) or connect_timeout_s <= 0:
-        raise BackupConfigError("connect_timeout_s must be positive and finite")
+    backup.require_positive_finite(timeout_s, "timeout_s")
 
-    stamp = clock().astimezone(UTC).strftime(backup.STAMP_FORMAT)
+    stamp = datetime.now(UTC).strftime(backup.STAMP_FORMAT)
     prefix = f"probe-{stamp}-{secrets.token_hex(4)}/"
     ctx = _ProbeContext(
         endpoint=endpoint,
@@ -921,8 +857,6 @@ def probe_target(
         region=region,
         ca_bundle=ca_bundle,
         budget=backup.Budget(timeout_s),
-        connect_timeout_s=connect_timeout_s,
-        client_factory=client_factory,
     )
 
     v1_payload = b"agent-director-probe-v1\n"

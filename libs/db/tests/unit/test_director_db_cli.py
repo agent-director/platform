@@ -1,5 +1,7 @@
 """The ``director-db`` console script: exit codes, redaction, and revision creation."""
 
+import dataclasses
+import json
 import os
 import secrets
 import subprocess
@@ -741,15 +743,19 @@ def test_backup_upload_and_probe_invalid_arguments_exit_2(args: list[str]) -> No
     assert excinfo.value.code == 2
 
 
+def _cred_dir(path: Path, access: str, secret: str) -> Path:
+    path.mkdir(mode=0o700)
+    (path / "accessKey").write_text(f"{access}\n", encoding="utf-8")
+    (path / "secretKey").write_text(f"{secret}\n", encoding="utf-8")
+    return path
+
+
 def test_backup_upload_daily_requires_monthly_bucket_and_credentials(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    creds = tmp_path / "creds"
-    creds.mkdir(mode=0o700)
-    (creds / "accessKey").write_text("ak\n", encoding="utf-8")
-    (creds / "secretKey").write_text("sk\n", encoding="utf-8")
+    creds = _cred_dir(tmp_path / "creds", "ak", "sk")
     src = tmp_path / "src"
     src.mkdir(mode=0o700)
     monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
@@ -780,14 +786,8 @@ def test_backup_upload_cli_and_env_precedence(
     from agent_director_db import offsite
     from agent_director_db.backup_types import UploadProof
 
-    creds = tmp_path / "creds"
-    creds.mkdir(mode=0o700)
-    (creds / "accessKey").write_text("ak\n", encoding="utf-8")
-    (creds / "secretKey").write_text("sk\n", encoding="utf-8")
-    mcreds = tmp_path / "mcreds"
-    mcreds.mkdir(mode=0o700)
-    (mcreds / "accessKey").write_text("mak\n", encoding="utf-8")
-    (mcreds / "secretKey").write_text("msk\n", encoding="utf-8")
+    creds = _cred_dir(tmp_path / "creds", "ak", "sk")
+    mcreds = _cred_dir(tmp_path / "mcreds", "mak", "msk")
     ca_file = tmp_path / "ca.pem"
     ca_file.write_text("dummy\n", encoding="utf-8")
     other_ca = tmp_path / "other-ca.pem"
@@ -905,10 +905,7 @@ def test_backup_upload_happy_path_and_error_mappings(
     from agent_director_db import offsite
     from agent_director_db.backup_types import BackupUploadError
 
-    creds = tmp_path / "creds"
-    creds.mkdir(mode=0o700)
-    (creds / "accessKey").write_text("ak\n", encoding="utf-8")
-    (creds / "secretKey").write_text("sk\n", encoding="utf-8")
+    creds = _cred_dir(tmp_path / "creds", "ak", "sk")
     src = tmp_path / "src"
     src.mkdir(mode=0o700)
     monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
@@ -922,7 +919,6 @@ def test_backup_upload_happy_path_and_error_mappings(
                 offsite.TargetUpload(
                     role="recent",
                     bucket="recent-bucket",
-                    prefix="home/1/20261230T000000Z-abcdef12/",
                     keys=("home/1/20261230T000000Z-abcdef12/platform.dump.age",),
                 ),
             ),
@@ -961,10 +957,7 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
 ) -> None:
     from agent_director_db import offsite
 
-    creds = tmp_path / "creds"
-    creds.mkdir(mode=0o700)
-    (creds / "accessKey").write_text("ak\n", encoding="utf-8")
-    (creds / "secretKey").write_text("sk\n", encoding="utf-8")
+    creds = _cred_dir(tmp_path / "creds", "ak", "sk")
     monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
     monkeypatch.setenv("DB_BACKUP_BUCKET", "must-be-ignored")
 
@@ -1003,10 +996,7 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
         )
 
     monkeypatch.setattr(offsite, "probe_target", fake_probe)
-    read_creds = tmp_path / "read-creds"
-    read_creds.mkdir(mode=0o700)
-    (read_creds / "accessKey").write_text("rak\n", encoding="utf-8")
-    (read_creds / "secretKey").write_text("rsk\n", encoding="utf-8")
+    read_creds = _cred_dir(tmp_path / "read-creds", "rak", "rsk")
     code = cli.main(
         [
             "backup",
@@ -1026,8 +1016,6 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
     assert seen["credentials"] == offsite.S3Credentials("ak", "sk")
     assert seen["read_credentials"] == offsite.S3Credentials("rak", "rsk")
     assert seen["timeout_s"] == 42
-    import json
-
     payload = json.loads(capsys.readouterr().out)
     assert payload["bucket"] == "throwaway-probe"
     assert payload["passed"] is True
@@ -1035,8 +1023,6 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
 
     def fake_probe_fail(**kwargs: object) -> offsite.ProbeReport:
         report = fake_probe(**kwargs)
-        import dataclasses
-
         return dataclasses.replace(report, passed=False)
 
     monkeypatch.setattr(offsite, "probe_target", fake_probe_fail)

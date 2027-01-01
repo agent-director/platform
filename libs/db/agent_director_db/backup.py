@@ -142,7 +142,7 @@ class BackupConfig:
     """Validated backup settings. The secret key never appears in ``repr``."""
 
     endpoint: str
-    ca_bundle: Path | None
+    ca_bundle: Path
     recipients: tuple[str, ...]
     bucket: str
     scratch_dir: Path
@@ -179,33 +179,37 @@ def _required(environ: Mapping[str, str], name: str) -> str:
     return value
 
 
-def validate_endpoint(value: str, *, label: str = ENDPOINT_VARIABLE) -> str:
+def validate_endpoint(value: str) -> str:
     if any(char.isspace() for char in value) or "?" in value or "#" in value:
-        raise BackupConfigError(f"{label} must not contain whitespace, '?' or '#'")
+        raise BackupConfigError(
+            f"{ENDPOINT_VARIABLE} must not contain whitespace, '?' or '#'"
+        )
     try:
         parts = urlsplit(value)
         port = parts.port
     except ValueError:
-        raise BackupConfigError(f"{label} is not a valid URL") from None
+        raise BackupConfigError(f"{ENDPOINT_VARIABLE} is not a valid URL") from None
     if parts.scheme != "https":
-        raise BackupConfigError(f"{label} must be an https:// URL")
+        raise BackupConfigError(f"{ENDPOINT_VARIABLE} must be an https:// URL")
     if not parts.hostname:
-        raise BackupConfigError(f"{label} must include a host")
+        raise BackupConfigError(f"{ENDPOINT_VARIABLE} must include a host")
     if parts.username is not None or parts.password is not None:
-        raise BackupConfigError(f"{label} must not contain credentials")
+        raise BackupConfigError(f"{ENDPOINT_VARIABLE} must not contain credentials")
     if parts.query or parts.fragment or parts.path not in ("", "/"):
-        raise BackupConfigError(f"{label} must be a bare scheme://host[:port] URL")
+        raise BackupConfigError(
+            f"{ENDPOINT_VARIABLE} must be a bare scheme://host[:port] URL"
+        )
     if port is not None and not 0 < port < 65536:
-        raise BackupConfigError(f"{label} has an invalid port")
+        raise BackupConfigError(f"{ENDPOINT_VARIABLE} has an invalid port")
     return value.rstrip("/")
 
 
-def validate_ca_bundle(value: str, *, label: str = CA_BUNDLE_VARIABLE) -> Path:
+def validate_ca_bundle(value: str) -> Path:
     path = Path(value)
     if not path.is_absolute():
-        raise BackupConfigError(f"{label} must be an absolute path")
+        raise BackupConfigError(f"{CA_BUNDLE_VARIABLE} must be an absolute path")
     if not path.is_file():
-        raise BackupConfigError(f"{label} does not name an existing file")
+        raise BackupConfigError(f"{CA_BUNDLE_VARIABLE} does not name an existing file")
     return path
 
 
@@ -219,10 +223,10 @@ def validate_bucket(value: str, *, label: str = BUCKET_VARIABLE) -> str:
     return value
 
 
-def validate_storage_class(value: str, *, label: str = "storage_class") -> str:
+def validate_storage_class(value: str) -> str:
     if not _STORAGE_CLASS_PATTERN.fullmatch(value):
         raise BackupConfigError(
-            f"{label} must be a non-empty printable ASCII token without whitespace"
+            "storage_class must be a non-empty printable ASCII token without whitespace"
         )
     return value
 
@@ -247,10 +251,9 @@ class ObjectWriter(Protocol):
         ...
 
 
-def _require_positive_finite(value: float, label: str) -> float:
+def require_positive_finite(value: float, label: str) -> None:
     if not math.isfinite(value) or value <= 0:
         raise BackupConfigError(f"{label} must be a positive finite number")
-    return value
 
 
 def build_s3_client(
@@ -271,13 +274,13 @@ def build_s3_client(
     import boto3
     from botocore.config import Config
 
-    _require_positive_finite(connect_timeout_s, "connect_timeout_s")
+    require_positive_finite(connect_timeout_s, "connect_timeout_s")
     retries: Any = {"mode": "standard"}
     if timeout_s is None:
         retries["max_attempts"] = 3
         connect, read = connect_timeout_s, DEFAULT_UPLOAD_TIMEOUT_S
     else:
-        _require_positive_finite(timeout_s, "timeout_s")
+        require_positive_finite(timeout_s, "timeout_s")
         retries["total_max_attempts"] = 1
         connect, read = min(connect_timeout_s, timeout_s), timeout_s
     verify: str | bool = str(config.ca_bundle) if config.ca_bundle is not None else True
@@ -338,12 +341,11 @@ def etag_matches_md5(etag: Any, expected_hex: str) -> bool:
     unquoted = (
         etag[1:-1] if len(etag) >= 2 and etag[0] == '"' and etag[-1] == '"' else etag
     )
-    normalized = unquoted.lower()
-    return bool(normalized) and "-" not in normalized and normalized == expected_hex
+    return unquoted.lower() == expected_hex
 
 
 def _verify_etag_md5(key: str, response: Mapping[str, Any], md5_b64: str) -> None:
-    expected_hex = base64.b64decode(md5_b64, validate=True).hex().lower()
+    expected_hex = base64.b64decode(md5_b64, validate=True).hex()
     etag = response.get("ETag")
     if not isinstance(etag, str):
         raise BackupUploadError(
@@ -433,7 +435,7 @@ class S3ObjectWriter:
             raise BackupConfigError("max_single_put_bytes must be positive")
         if storage_class is not None:
             storage_class = validate_storage_class(storage_class)
-        _require_positive_finite(connect_timeout_s, "connect_timeout_s")
+        require_positive_finite(connect_timeout_s, "connect_timeout_s")
         self._config = config
         self._bucket = config.bucket
         self._client = client
@@ -1090,20 +1092,6 @@ class PgDumpBackup:
                 "could not record the backup receipt: %s", type(exc).__name__
             )
 
-    def _upload(
-        self, cipher: Path, key: str, sha256_hex: str, md5_b64: str, budget: Budget
-    ) -> None:
-        upload_with_retries(
-            self._writer,
-            cipher,
-            key,
-            sha256_hex,
-            md5_b64,
-            budget,
-            attempts=UPLOAD_ATTEMPTS,
-            backoff_s=UPLOAD_BACKOFF_S,
-        )
-
     def _backup(
         self,
         pg_dump: str,
@@ -1131,7 +1119,9 @@ class PgDumpBackup:
             f"{database}/{from_rev}_to_{to_rev}/"
             f"{stamp}-{digests.sha256_hex[:12]}.dump.age"
         )
-        self._upload(cipher, key, digests.sha256_hex, digests.md5_b64, budget)
+        upload_with_retries(
+            self._writer, cipher, key, digests.sha256_hex, digests.md5_b64, budget
+        )
         receipt = BackupReceipt(
             key=key,
             cipher_sha256=digests.sha256_hex,
