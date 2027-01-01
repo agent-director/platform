@@ -5553,46 +5553,6 @@ CADDY_MODULE = "github.com/caddyserver/caddy/v2"
 CADDY_PLUGIN_MODULE = "github.com/tailscale/caddy-tailscale"
 
 
-def _mise_env_for_cache_vars(
-    tmp_path: Path, names: tuple[str, ...], ci: str | None, xdg: str | None
-) -> tuple[Path, dict[str, str]]:
-    mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
-    tables = {"vars": mise["vars"], "env": {k: mise["env"][k] for k in names}}
-    (tmp_path / "mise.toml").write_text(
-        "".join(
-            f"[{table}]\n"
-            + "".join(f"{k} = {json.dumps(v)}\n" for k, v in entries.items())
-            for table, entries in tables.items()
-        ),
-        encoding="utf-8",
-    )
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("MISE_", "__MISE_", "XDG_")) and k not in ("CI", *names)
-    }
-    env |= {
-        "HOME": str(tmp_path),
-        "MISE_TRUSTED_CONFIG_PATHS": str(tmp_path),
-        # Keeps mise from also reading the mise.toml of the checkout around this directory.
-        "MISE_CEILING_PATHS": str(tmp_path.parent),
-    }
-    if xdg is not None:
-        env["XDG_CACHE_HOME"] = str(tmp_path / xdg) if xdg else ""
-    if ci is not None:
-        env["CI"] = ci
-    result = subprocess.run(
-        ["mise", "env", "--json"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    root = tmp_path.resolve() if ci == "true" else tmp_path
-    return root, json.loads(result.stdout)
-
-
 def test_go_is_locked_for_every_platform() -> None:
     entry = _assert_mise_tool_locked("go")
     mise = tomllib.loads((ROOT / "mise.toml").read_text())
@@ -5890,12 +5850,52 @@ def test_image_exceptions_changes_no_issue_without_a_full_report(
     ]
 
 
+def _mise_env_for_cache_vars(
+    tmp_path: Path, names: tuple[str, ...], ci: str | None, xdg: str | None
+) -> tuple[Path, dict[str, str]]:
+    mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
+    tables = {"vars": mise["vars"], "env": {k: mise["env"][k] for k in names}}
+    (tmp_path / "mise.toml").write_text(
+        "".join(
+            f"[{table}]\n"
+            + "".join(f"{k} = {json.dumps(v)}\n" for k, v in entries.items())
+            for table, entries in tables.items()
+        ),
+        encoding="utf-8",
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("MISE_", "__MISE_", "XDG_")) and k not in ("CI", *names)
+    }
+    env |= {
+        "HOME": str(tmp_path / "home"),
+        "MISE_TRUSTED_CONFIG_PATHS": str(tmp_path),
+        # Keeps mise from also reading the mise.toml of the checkout around this directory.
+        "MISE_CEILING_PATHS": str(tmp_path.parent),
+    }
+    if xdg is not None:
+        env["XDG_CACHE_HOME"] = str(tmp_path / xdg) if xdg else ""
+    if ci is not None:
+        env["CI"] = ci
+    result = subprocess.run(
+        ["mise", "env", "--json"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    root = tmp_path.resolve() if ci == "true" else tmp_path
+    return root, json.loads(result.stdout)
+
+
 @pytest.mark.parametrize(
     ("ci", "xdg", "base"),
     [
         (None, "xdg", "xdg/agent-director-platform"),
-        (None, None, ".cache/agent-director-platform"),
-        (None, "", ".cache/agent-director-platform"),
+        (None, None, "home/.cache/agent-director-platform"),
+        (None, "", "home/.cache/agent-director-platform"),
         ("", "xdg", "xdg/agent-director-platform"),
         ("false", "xdg", "xdg/agent-director-platform"),
         ("1", "xdg", "xdg/agent-director-platform"),
@@ -5934,13 +5934,15 @@ def test_shared_caches_are_used_by_local_worktrees_and_stay_in_the_workspace_in_
     )
 
 
-def test_pyproject_keeps_uv_cache_unpinned_and_retains_only_failed_pytest_tmp() -> None:
+def test_pyproject_does_not_pin_the_uv_cache_to_the_checkout() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert "cache-dir" not in pyproject["tool"]["uv"]
-    assert (
-        pyproject["tool"]["pytest"]["ini_options"]["tmp_path_retention_policy"]
-        == "failed"
-    )
+
+
+def test_pytest_keeps_only_the_tmp_path_of_failed_tests() -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    options = pyproject["tool"]["pytest"]["ini_options"]
+    assert options["tmp_path_retention_policy"] == "failed"
 
 
 def test_ci_workflows_cache_uv_and_pnpm_under_workspace_cache() -> None:
@@ -6033,14 +6035,15 @@ def test_shared_pnpm_store_isolates_dependency_edits_across_worktrees(
     method = "pnpm_config_package_import_method"
     _, found = _mise_env_for_cache_vars(mise_dir, (method,), None, None)
 
-    with tarfile.open(tmp_path / "demo.tgz", "w:gz") as tarball:
-        for name, text in (
-            ("package.json", '{"name": "demo", "version": "0.1.0"}'),
-            ("index.js", "module.exports = 1\n"),
-        ):
-            info = tarfile.TarInfo(f"package/{name}")
-            info.size = len(text)
-            tarball.addfile(info, io.BytesIO(text.encode()))
+    (tmp_path / "demo.tgz").write_bytes(
+        _tar(
+            {
+                "package/package.json": b'{"name": "demo", "version": "0.1.0"}',
+                "package/index.js": b"module.exports = 1\n",
+            },
+            mode="w:gz",
+        )
+    )
 
     env = {
         k: v

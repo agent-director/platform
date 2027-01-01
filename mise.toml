@@ -34,14 +34,14 @@ python.uv_venv_auto = "source"
 python.compile = false
 
 [vars]
-# Cache root of the uv, Go and pnpm entries below: shared by local worktrees, in CI the workspace's .cache.
+# Cache root of the uv, Go and pnpm entries below. Local worktrees share it; CI saves and restores the workspace's .cache.
 shared_cache = "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache{% elif env.XDG_CACHE_HOME %}{{ env.XDG_CACHE_HOME }}/agent-director-platform{% else %}{{ env.HOME }}/.cache/agent-director-platform{% endif %}"
 
 [env]
 UV_NO_CONFIG = "1"
 UV_PYTHON_DOWNLOADS = "never"
 UV_PROJECT_ENVIRONMENT = "{{ config_root }}/.venv"
-# Local worktrees share this cache, which uv locks for concurrent use. CI saves and restores .cache.
+# uv locks this cache for concurrent use.
 UV_CACHE_DIR = "{{ vars.shared_cache }}/uv"
 # Avoid hardlinks into the shared local cache; uv's clone falls back to hardlinks on Linux without reflinks.
 UV_LINK_MODE = "{% if os() == 'macos' or env.CI | default(value='false') == 'true' %}clone{% else %}copy{% endif %}"
@@ -49,7 +49,7 @@ PREK_HOME = "{{ config_root }}/.cache/prek"
 GOTOOLCHAIN = "local"
 # Without -modcacherw Go writes a read-only module cache, which rm and git worktree remove cannot delete.
 GOFLAGS = "-mod=readonly -modcacherw"
-# Local worktrees share these caches, which Go locks for concurrent use. CI saves and restores .cache.
+# Go locks these caches for concurrent use.
 GOMODCACHE = "{{ vars.shared_cache }}/go/mod"
 GOCACHE = "{{ vars.shared_cache }}/go/build"
 RUFF_CACHE_DIR = "{{ config_root }}/.cache/ruff"
@@ -59,7 +59,7 @@ HELM_CONFIG_HOME = "{{ config_root }}/.cache/helm/config"
 HELM_DATA_HOME = "{{ config_root }}/.cache/helm/data"
 TRIVY_CACHE_DIR = "{{ config_root }}/.cache/trivy"
 RIPWIRE_CACHE_DIR = "{{ config_root }}/.cache"
-# Local worktrees share the pnpm store, cache, and state; pnpm's locks coordinate installs into one store. CI saves and restores .cache.
+# pnpm's locks coordinate concurrent installs into one store.
 pnpm_config_store_dir = "{{ vars.shared_cache }}/pnpm/store"
 pnpm_config_cache_dir = "{{ vars.shared_cache }}/pnpm/cache"
 pnpm_config_state_dir = "{{ vars.shared_cache }}/pnpm/state"
