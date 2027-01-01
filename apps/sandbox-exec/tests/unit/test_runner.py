@@ -2069,6 +2069,21 @@ def test_ended_orphans_do_not_pile_up_while_the_command_runs(tmp_path: Path) -> 
 
 
 @_LINUX_TREES
+def test_scan_finds_a_child_missing_from_the_proc_listing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replacement can already be our child by the time the scan ends."""
+
+    def empty_listing(path: str) -> list[str]:
+        assert path == "/proc"
+        return []
+
+    with subprocess.Popen(["cat"], stdin=subprocess.PIPE) as child:
+        monkeypatch.setattr(os, "listdir", empty_listing)
+        assert child.pid in runner._descendant_pids(os.getpid())
+
+
+@_LINUX_TREES
 def test_cancel_outlasts_a_command_that_keeps_forking(tmp_path: Path) -> None:
     """Each process replaces itself, in a new session, so no list of PIDs stays right."""
     runs_dir = tmp_path / "runs"
@@ -2360,7 +2375,7 @@ def test_a_process_left_behind_gets_the_grace_period(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("on_sigterm", "missed_scans", "grace", "ended_by"),
     [
-        ("lambda *_: (print('SIGTERM', flush=True), sys.exit())", 1, 10.0, "SIGTERM"),
+        ("lambda *_: (os.write(1, b'SIGTERM\\n'), sys.exit())", 1, 10.0, "SIGTERM"),
         # Both scans for SIGTERM, and the first one for SIGKILL.
         ("signal.SIG_IGN", 3, 0.0, "SIGKILL"),
     ],
@@ -2371,9 +2386,9 @@ def test_signals_are_repeated_for_a_process_that_a_scan_missed(
 ) -> None:
     """In a process of its own, because it becomes the reaper of everything below it."""
     grandchild = (
-        "import signal, sys, time; "
+        "import os, signal, sys, time; "
         f"signal.signal(signal.SIGTERM, {on_sigterm}); "
-        "print('ready', flush=True); time.sleep(60)"
+        "os.write(1, b'ready\\n'); time.sleep(60)"
     )
     child = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {grandchild!r}])"
     driver = f"""
