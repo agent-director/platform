@@ -59,7 +59,7 @@ HELM_CONFIG_HOME = "{{ config_root }}/.cache/helm/config"
 HELM_DATA_HOME = "{{ config_root }}/.cache/helm/data"
 TRIVY_CACHE_DIR = "{{ config_root }}/.cache/trivy"
 RIPWIRE_CACHE_DIR = "{{ config_root }}/.cache"
-# pnpm writes store files atomically, so installs can overlap; its store lock keeps a prune out while they run.
+# pnpm supports overlapping installs into one store; its store lock keeps a prune out while they run.
 pnpm_config_store_dir = "{{ vars.shared_cache }}/pnpm/store"
 pnpm_config_cache_dir = "{{ vars.shared_cache }}/pnpm/cache"
 pnpm_config_state_dir = "{{ vars.shared_cache }}/pnpm/state"
