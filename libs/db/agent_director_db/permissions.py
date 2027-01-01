@@ -6,10 +6,11 @@ be ``READ COMMITTED``: a later statement must see what other sessions committed
 while an earlier one waited for a lock. Whoever may act is therefore read after the
 last wait. Timestamps come from the PostgreSQL clock. ``now()`` dates stored
 decisions, but it stands still while a transaction waits, so
-``statement_timestamp()`` dates a grant use and a revocation and judges whether a grant, a request or
-an approval may still be used. Only the automatic revocations follow ``now()``, as
-their triggers do: for an expired grant and for a changed binding. A use can
-therefore carry a later time than a revocation for a changed binding.
+``statement_timestamp()`` dates a grant use and a revocation and judges whether a
+grant, a request or an approval may still be used. Only the automatic revocations
+follow ``now()``, as their triggers do: for an expired grant and for a changed
+binding. A use can therefore carry a later time than a revocation for a changed
+binding.
 
 One global lock order matches the database triggers:
 
@@ -1859,10 +1860,10 @@ def decide_permission_request(
     Optionally creates or supersedes an ongoing grant in the same transaction
     when ``outcome == "approved"`` and the action class is grantable.
 
-    Raises ``PermissionConflictError`` if the request is imported, not pending or
-    expired, or if its binding or credential has changed; ``PermissionDeniedError``
-    for an actor without the right to decide; ``PermissionNotFoundError`` and
-    ``PermissionValidationError``.
+    Raises ``PermissionConflictError`` if the request is imported or not pending, and
+    for an approval also if the request has expired, its binding has changed or its
+    credential is not active; ``PermissionDeniedError`` for an actor without the
+    right to decide; ``PermissionNotFoundError`` and ``PermissionValidationError``.
     """
     _require_read_committed(conn, "decide_permission_request")
     _require_id(request_id, "permission_request", "request_id")
