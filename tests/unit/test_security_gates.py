@@ -16,6 +16,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import zipfile
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, NamedTuple, cast
@@ -5552,55 +5553,6 @@ CADDY_MODULE = "github.com/caddyserver/caddy/v2"
 CADDY_PLUGIN_MODULE = "github.com/tailscale/caddy-tailscale"
 
 
-@pytest.mark.parametrize(
-    ("ci", "xdg", "base"),
-    [
-        (None, "xdg", "xdg/agent-director-platform"),
-        (None, None, ".cache/agent-director-platform"),
-        (None, "", ".cache/agent-director-platform"),
-        ("false", "xdg", "xdg/agent-director-platform"),
-        ("true", "xdg", ".cache"),
-    ],
-)
-def test_go_caches_are_shared_by_local_worktrees_and_stay_in_the_workspace_in_ci(
-    tmp_path: Path, ci: str | None, xdg: str | None, base: str
-) -> None:
-    mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
-    config = tmp_path / "mise.toml"
-    names = ("GOMODCACHE", "GOCACHE")
-    config.write_text(
-        "[env]\n" + "".join(f"{k} = {json.dumps(mise['env'][k])}\n" for k in names),
-        encoding="utf-8",
-    )
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("MISE_", "__MISE_", "XDG_")) and k not in ("CI", *names)
-    }
-    env |= {
-        "HOME": str(tmp_path),
-        "MISE_TRUSTED_CONFIG_PATHS": str(tmp_path),
-        # Keeps mise from also reading the mise.toml of the checkout around this directory.
-        "MISE_CEILING_PATHS": str(tmp_path.parent),
-    }
-    if xdg is not None:
-        env["XDG_CACHE_HOME"] = str(tmp_path / xdg) if xdg else ""
-    if ci is not None:
-        env["CI"] = ci
-    result = subprocess.run(
-        ["mise", "env", "--json"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    found = json.loads(result.stdout)
-    root = tmp_path.resolve() if ci == "true" else tmp_path
-    assert Path(found["GOMODCACHE"]) == root / base / "go/mod"
-    assert Path(found["GOCACHE"]) == root / base / "go/build"
-
-
 def test_go_is_locked_for_every_platform() -> None:
     entry = _assert_mise_tool_locked("go")
     mise = tomllib.loads((ROOT / "mise.toml").read_text())
@@ -5896,3 +5848,231 @@ def test_image_exceptions_changes_no_issue_without_a_full_report(
     assert not [
         c for c in commands if c.startswith("issue") and not c.startswith("issue list")
     ]
+
+
+def _mise_env_for_cache_vars(
+    tmp_path: Path, names: tuple[str, ...], ci: str | None, xdg: str | None
+) -> tuple[Path, dict[str, str]]:
+    mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
+    tables = {"vars": mise["vars"], "env": {k: mise["env"][k] for k in names}}
+    (tmp_path / "mise.toml").write_text(
+        "".join(
+            f"[{table}]\n"
+            + "".join(f"{k} = {json.dumps(v)}\n" for k, v in entries.items())
+            for table, entries in tables.items()
+        ),
+        encoding="utf-8",
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("MISE_", "__MISE_", "XDG_")) and k not in ("CI", *names)
+    }
+    env |= {
+        "HOME": str(tmp_path / "home"),
+        "MISE_TRUSTED_CONFIG_PATHS": str(tmp_path),
+        # Keeps mise from also reading the mise.toml of the checkout around this directory.
+        "MISE_CEILING_PATHS": str(tmp_path.parent),
+    }
+    if xdg is not None:
+        env["XDG_CACHE_HOME"] = str(tmp_path / xdg) if xdg else ""
+    if ci is not None:
+        env["CI"] = ci
+    result = subprocess.run(
+        ["mise", "env", "--json"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    root = tmp_path.resolve() if ci == "true" else tmp_path
+    return root, json.loads(result.stdout)
+
+
+@pytest.mark.parametrize(
+    ("ci", "xdg", "base"),
+    [
+        (None, "xdg", "xdg/agent-director-platform"),
+        (None, None, "home/.cache/agent-director-platform"),
+        (None, "", "home/.cache/agent-director-platform"),
+        ("", "xdg", "xdg/agent-director-platform"),
+        ("false", "xdg", "xdg/agent-director-platform"),
+        ("1", "xdg", "xdg/agent-director-platform"),
+        ("true", "xdg", ".cache"),
+    ],
+)
+def test_shared_caches_are_used_by_local_worktrees_and_stay_in_the_workspace_in_ci(
+    tmp_path: Path, ci: str | None, xdg: str | None, base: str
+) -> None:
+    root, found = _mise_env_for_cache_vars(
+        tmp_path,
+        (
+            "GOMODCACHE",
+            "GOCACHE",
+            "UV_CACHE_DIR",
+            "UV_LINK_MODE",
+            "pnpm_config_store_dir",
+            "pnpm_config_cache_dir",
+            "pnpm_config_state_dir",
+            "pnpm_config_package_import_method",
+        ),
+        ci,
+        xdg,
+    )
+    assert Path(found["GOMODCACHE"]) == root / base / "go/mod"
+    assert Path(found["GOCACHE"]) == root / base / "go/build"
+    assert Path(found["UV_CACHE_DIR"]) == root / base / "uv"
+    assert found["UV_LINK_MODE"] == (
+        "clone" if sys.platform == "darwin" or ci == "true" else "copy"
+    )
+    assert Path(found["pnpm_config_store_dir"]) == root / base / "pnpm/store"
+    assert Path(found["pnpm_config_cache_dir"]) == root / base / "pnpm/cache"
+    assert Path(found["pnpm_config_state_dir"]) == root / base / "pnpm/state"
+    assert found["pnpm_config_package_import_method"] == (
+        "auto" if ci == "true" else "clone-or-copy"
+    )
+
+
+def test_pyproject_does_not_pin_the_uv_cache_to_the_checkout() -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "cache-dir" not in pyproject["tool"]["uv"]
+
+
+def test_pytest_keeps_only_the_tmp_path_of_failed_tests() -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    options = pyproject["tool"]["pytest"]["ini_options"]
+    assert options["tmp_path_retention_policy"] == "failed"
+
+
+def test_ci_workflows_cache_uv_and_pnpm_under_workspace_cache() -> None:
+    expected = {
+        "infra-ci.yml": ("project-cache-", {"scan-and-lint", "kind-integration"}),
+        "update-schemas.yml": ("project-cache-", {"update-schemas"}),
+        "toolkit-template.yml": ("toolkit-template-cache-", {"e2e"}),
+    }
+    for workflow, (key_prefix, jobs) in expected.items():
+        shared = {
+            job: step["with"]["path"].splitlines()
+            for job, _, step in _cache_steps(workflow)
+            if step["with"]["key"].startswith(key_prefix)
+        }
+        assert set(shared) == jobs, f"{workflow}: unexpected cache jobs {set(shared)}"
+        for paths in shared.values():
+            assert {".cache/uv", ".cache/pnpm"} <= set(paths)
+
+
+def test_shared_uv_cache_isolates_venv_edits_across_worktrees(tmp_path: Path) -> None:
+    mise_dir = tmp_path / "mise"
+    mise_dir.mkdir()
+    _, found = _mise_env_for_cache_vars(mise_dir, ("UV_LINK_MODE",), None, None)
+
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    with zipfile.ZipFile(wheelhouse / "demo-0.1.0-py3-none-any.whl", "w") as wheel:
+        wheel.writestr("demo/__init__.py", "VALUE = 1\n")
+        wheel.writestr(
+            "demo-0.1.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: demo\nVersion: 0.1.0\n",
+        )
+        wheel.writestr(
+            "demo-0.1.0.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        wheel.writestr("demo-0.1.0.dist-info/RECORD", "")
+
+    env = {
+        k: v for k, v in os.environ.items() if not k.startswith(("UV_", "VIRTUAL_ENV"))
+    } | {
+        "UV_CACHE_DIR": str(tmp_path / "cache"),
+        "UV_LINK_MODE": found["UV_LINK_MODE"],
+        "UV_NO_CONFIG": "1",
+        "UV_PYTHON_DOWNLOADS": "never",
+    }
+
+    uv = _tool_binary("uv")
+    installed: list[Path] = []
+    for name in ("v1", "v2"):
+        venv = tmp_path / name
+        subprocess.run(
+            [uv, "venv", "--quiet", "--python", sys.executable, str(venv)],
+            env=env,
+            check=True,
+        )
+        python_bin = venv / "bin" / "python"
+        subprocess.run(
+            [
+                uv,
+                "pip",
+                "install",
+                "--quiet",
+                "--python",
+                str(python_bin),
+                "--no-deps",
+                "--no-index",
+                "--find-links",
+                str(wheelhouse),
+                "demo",
+            ],
+            env=env,
+            check=True,
+        )
+        (pkg_file,) = venv.glob("lib/python*/site-packages/demo/__init__.py")
+        installed.append(pkg_file)
+
+    first, second = installed
+    assert first.stat().st_nlink == 1
+    assert second.stat().st_nlink == 1
+    first.write_text("VALUE = 999\n", encoding="utf-8")
+    assert second.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_shared_pnpm_store_isolates_dependency_edits_across_worktrees(
+    tmp_path: Path,
+) -> None:
+    mise_dir = tmp_path / "mise"
+    mise_dir.mkdir()
+    method = "pnpm_config_package_import_method"
+    _, found = _mise_env_for_cache_vars(mise_dir, (method,), None, None)
+
+    (tmp_path / "demo.tgz").write_bytes(
+        _tar(
+            {
+                "package/package.json": b'{"name": "demo", "version": "0.1.0"}',
+                "package/index.js": b"module.exports = 1\n",
+            },
+            mode="w:gz",
+        )
+    )
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.lower().startswith(("pnpm_", "npm_config_", "xdg_"))
+    } | {
+        "HOME": str(tmp_path / "home"),
+        "pnpm_config_store_dir": str(tmp_path / "store"),
+        method: found[method],
+    }
+
+    pnpm = _tool_binary("pnpm")
+    installed: list[Path] = []
+    for name in ("p1", "p2"):
+        project = tmp_path / name
+        project.mkdir()
+        (project / "package.json").write_text(
+            '{"dependencies": {"demo": "file:../demo.tgz"}}', encoding="utf-8"
+        )
+        subprocess.run(
+            [pnpm, "install", "--offline", "--ignore-workspace"],
+            cwd=project,
+            env=env,
+            check=True,
+        )
+        installed.append(project / "node_modules/demo/index.js")
+
+    first, second = installed
+    assert first.stat().st_nlink == 1
+    assert second.stat().st_nlink == 1
+    first.write_text("module.exports = 999\n", encoding="utf-8")
+    assert second.read_text(encoding="utf-8") == "module.exports = 1\n"
