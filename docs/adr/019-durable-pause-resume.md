@@ -35,7 +35,7 @@ An answer also never replaces another gate. After an approved `permission_decisi
 ### Four operations
 | Operation | Effect | Ends with |
 |-----------|--------|-----------|
-| `pause` | Opens an `operator_pause`. Steps that are running finish, and no new step starts. If the signal cannot be sent, the API cancels the pause again and reports an error, and the run goes on. If the API stops before it could do either, the pause stays `open` without effect, so a repeated `pause` sends the signal again | `run.paused` |
+| `pause` | Opens an `operator_pause`. Steps that are running finish, and no new step starts. If Temporal refuses the signal or cannot be reached, the API cancels the pause again and reports an error, and the run goes on. If it is unknown whether Temporal accepted the signal, as after a timeout or a crash of the API, the pause stays `open`, because the workflow may already wait for it. A repeated `pause` then sends the signal again, and `resume` ends the pause either way | `run.paused` |
 | `answer` / `resume` | Answers an open pause. `resume` is the answer to an `operator_pause` | `run.resumed` |
 | `cancel` | Asks the run to stop. The workflow cleans up and records the end itself. Its open pauses become `cancelled` | `run.pause_cancelled` for each open pause, then `run.cancelled` |
 | `kill` | Ends the run at once. The control plane commits audit, closes the run, and marks open pauses `cancelled`, then calls Temporal `terminate()` and dispatches a release workflow to free the workspace (with a maintenance sweep fallback) | `run.killed` |

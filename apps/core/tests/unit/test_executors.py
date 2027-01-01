@@ -450,6 +450,8 @@ def test_step_result_invariants_deep_freeze_and_repr_privacy() -> None:
             status="failed",
             error=RunError(code=RunErrorCode.outcome_unknown),
         )
+    with pytest.raises(ValueError, match="only a run can be killed"):
+        StepResult(status="failed", error=RunError(code=RunErrorCode.killed))
     with pytest.raises(ValueError):
         StepResult(
             status="unknown",
@@ -812,6 +814,8 @@ async def test_standin_handles_status_seconds_and_errors() -> None:
             "error": {"code": "no_such_code"},
         },
         {"status": "failed", "error": {"code": "outcome_unknown"}},
+        {"status": "failed", "error": "killed"},
+        {"status": "failed", "error": {"code": "killed"}},
         {"status": "failed", "error": {"exit_code": True}},
         {"status": "failed", "error": {"exit_code": 2**32}},
         {"status": "failed", "error": {"detail": 42}},
