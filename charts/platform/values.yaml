@@ -14,6 +14,12 @@ networkPolicy:
       port: 53
     - namespace: openshift-dns
       port: 5353
+  # IPv4/IPv6 CIDR blocks and TCP port of the Kubernetes API server endpoints.
+  # cidrs is required when temporal.enabled is true; find the endpoints with:
+  #   kubectl get endpointslice -n default -l kubernetes.io/service-name=kubernetes -o jsonpath='{.items[*].endpoints[*].addresses[*]}'
+  kubeApiServer:
+    cidrs: []
+    port: 6443
 
 database:
   teamId: agent-director
@@ -22,12 +28,12 @@ database:
   substrateUser: agent_substrate
   substrateDatabase: agent_substrate
   # Flagless Zalando login roles. Zalando grants them nothing: their privileges come only from the
-  # migrator's 0001_baseline revision. Every migrator run re-asserts their CONNECT, schema USAGE and
-  # alembic_version grants and revokes TEMPORARY and schema CREATE from them by name, and refuses a
+  # migrator's role baseline and per-revision grants. Every migrator run re-asserts their CONNECT, schema
+  # USAGE and alembic_version grants and revokes TEMPORARY and schema CREATE from them by name, and refuses a
   # runtime role whose other privileges differ from the baseline's (RuntimeGrantsError). The app role is
-  # reserved for operator-run export/import pods; the worker role may read definitions (including projects and
-  # tasks) and write runs and run events and nothing else (no workload uses it yet); the probe role may only
-  # read alembic_version (worker readiness).
+  # reserved for operator-run export/import pods; the worker role is used by the Temporal workers and may
+  # read definitions (including projects and tasks) and write runs and run events and nothing else; the
+  # probe role may only read alembic_version (no active workload uses it, kept for least-privilege checks).
   appUser: platform_app
   workerUser: platform_worker
   probeUser: platform_probe
@@ -60,7 +66,7 @@ rustfs:
   bucketInit:
     image:
       repository: docker.io/amazon/aws-cli
-      tag: "2.44.1@sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959"
+      tag: "2.44.2@sha256:8e55a5c3781f1955396e0192a05385a2f654796a17f77dee5180ea34a7dac315"
       pullPolicy: IfNotPresent
     # RustFS rc client that provisions the backup writer user and policy, one initContainer per step. It receives
     # the root key via RC_HOST_rfs and the writer secret via --secret-from-env (requires rc with both, e.g. v0.1.40+;
@@ -314,6 +320,16 @@ temporal:
     # Set another number, never used before, and deploy to end every token that anyone got for Temporal. See "Tokens for
     # Temporal" in the README for when to do it.
     generation: 1
+    guard:
+      # Kept as IfNotPresent even when workers.image.pullPolicy is Always so a registry outage does not block Temporal.
+      pullPolicy: IfNotPresent
+      resources:
+        requests:
+          cpu: 25m
+          memory: 64Mi
+        limits:
+          cpu: 200m
+          memory: 128Mi
   server:
     replicaCount: 1
     image:

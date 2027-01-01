@@ -897,6 +897,12 @@ _EVENT_ERROR: dict[str, object] = {
     "nodes": ["a/b"],
     "exit_code": 1,
 }
+_PAUSE: dict[str, object] = {"pause_id": "pause-a" + "1" * 23, "kind": "question"}
+_OBJECT_REF: dict[str, object] = {
+    "key": "runs/run-a" + "1" * 23 + "/pause-0",
+    "mac": "key-1:" + "f" * 64,
+    "size": 7,
+}
 _RUN_EVENT_EXAMPLES: dict[RunEventType, dict[str, object]] = {
     RunEventType.run_started: {
         "request_mac": "key-1:" + "0123456789abcdef" * 4,
@@ -916,6 +922,14 @@ _RUN_EVENT_EXAMPLES: dict[RunEventType, dict[str, object]] = {
     RunEventType.run_succeeded: {},
     RunEventType.run_failed: {"error": _EVENT_ERROR},
     RunEventType.run_cancelled: {"request_mac": "key-1:" + "f" * 64},
+    RunEventType.run_paused: _PAUSE | {"prompt_ref": _OBJECT_REF},
+    RunEventType.run_resumed: _PAUSE
+    | {"verdict": "answered", "answer_ref": _OBJECT_REF},
+    RunEventType.run_pause_expired: _PAUSE,
+    RunEventType.run_pause_cancelled: _PAUSE,
+    RunEventType.run_killed: {
+        "error": {"code": "killed", "definitions": [], "nodes": ["a"]}
+    },
     RunEventType.step_started: {},
     RunEventType.step_succeeded: {"attempts": 2, "output_bytes": 10},
     RunEventType.step_failed: {"attempts": 0, "output_bytes": 0, "error": _EVENT_ERROR},
@@ -939,6 +953,26 @@ def test_a_payload_of_every_event_type_comes_back_unchanged_from_the_row_check(
         ]
         == example
     )
+
+
+@pytest.mark.parametrize(
+    "event_type", [RunEventType.run_paused, RunEventType.run_resumed]
+)
+def test_the_object_of_a_pause_event_belongs_to_the_run_of_its_row(
+    event_type: RunEventType,
+) -> None:
+    row = {
+        "event_type": event_type.value,
+        "payload": _RUN_EVENT_EXAMPLES[event_type],
+    }
+    own_run = "run-a" + "1" * 23
+    assert (
+        validate_row(RunEvent, row | {"run_id": own_run})["payload"] == (row["payload"])
+    )
+    other_run = "run-b" + "2" * 23
+    with pytest.raises(RowValidationError) as info:
+        validate_row(RunEvent, row | {"run_id": other_run})
+    assert own_run not in str(info.value)
 
 
 def test_a_run_event_payload_is_validated_on_orm_write(world: World) -> None:

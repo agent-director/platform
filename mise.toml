@@ -6,10 +6,10 @@ python = "3.14.10"
 node = "26.15.0"
 go = "1.27.5"
 uv = "0.13.16"
-pnpm = "12.29.0"
+pnpm = "12.30.1"
 prek = "0.6.1"
 ruff = "0.17.7"
-betterleaks = "1.10.1"
+betterleaks = "2.0.3"
 actionlint = "1.7.12"
 hadolint = "2.16.1"
 kube-linter = "0.8.3"
@@ -33,18 +33,25 @@ lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64"]
 python.uv_venv_auto = "source"
 python.compile = false
 
+[vars]
+# Cache root of the uv, Go and pnpm entries below. Local worktrees share it; CI saves and restores the workspace's .cache.
+shared_cache = "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache{% elif env.XDG_CACHE_HOME %}{{ env.XDG_CACHE_HOME }}/agent-director-platform{% else %}{{ env.HOME }}/.cache/agent-director-platform{% endif %}"
+
 [env]
 UV_NO_CONFIG = "1"
 UV_PYTHON_DOWNLOADS = "never"
 UV_PROJECT_ENVIRONMENT = "{{ config_root }}/.venv"
-UV_CACHE_DIR = "{{ config_root }}/.cache/uv"
+# uv locks this cache for concurrent use.
+UV_CACHE_DIR = "{{ vars.shared_cache }}/uv"
+# Avoid hardlinks into the shared local cache; uv's clone falls back to hardlinks on Linux without reflinks.
+UV_LINK_MODE = "{% if os() == 'macos' or env.CI | default(value='false') == 'true' %}clone{% else %}copy{% endif %}"
 PREK_HOME = "{{ config_root }}/.cache/prek"
 GOTOOLCHAIN = "local"
 # Without -modcacherw Go writes a read-only module cache, which rm and git worktree remove cannot delete.
 GOFLAGS = "-mod=readonly -modcacherw"
-# Local worktrees share these caches, which Go locks for concurrent use. CI saves and restores .cache.
-GOMODCACHE = "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache{% elif env.XDG_CACHE_HOME %}{{ env.XDG_CACHE_HOME }}/agent-director-platform{% else %}{{ env.HOME }}/.cache/agent-director-platform{% endif %}/go/mod"
-GOCACHE = "{% if env.CI | default(value='false') == 'true' %}{{ config_root }}/.cache{% elif env.XDG_CACHE_HOME %}{{ env.XDG_CACHE_HOME }}/agent-director-platform{% else %}{{ env.HOME }}/.cache/agent-director-platform{% endif %}/go/build"
+# Go locks these caches for concurrent use.
+GOMODCACHE = "{{ vars.shared_cache }}/go/mod"
+GOCACHE = "{{ vars.shared_cache }}/go/build"
 RUFF_CACHE_DIR = "{{ config_root }}/.cache/ruff"
 PYTHONPYCACHEPREFIX = "{{ config_root }}/.cache/pycache"
 HELM_CACHE_HOME = "{{ config_root }}/.cache/helm/cache"
@@ -52,9 +59,12 @@ HELM_CONFIG_HOME = "{{ config_root }}/.cache/helm/config"
 HELM_DATA_HOME = "{{ config_root }}/.cache/helm/data"
 TRIVY_CACHE_DIR = "{{ config_root }}/.cache/trivy"
 RIPWIRE_CACHE_DIR = "{{ config_root }}/.cache"
-pnpm_config_store_dir = "{{ config_root }}/.cache/pnpm/store"
-pnpm_config_cache_dir = "{{ config_root }}/.cache/pnpm/cache"
-pnpm_config_state_dir = "{{ config_root }}/.cache/pnpm/state"
+# pnpm supports overlapping installs into one store; its store lock keeps a prune out while they run.
+pnpm_config_store_dir = "{{ vars.shared_cache }}/pnpm/store"
+pnpm_config_cache_dir = "{{ vars.shared_cache }}/pnpm/cache"
+pnpm_config_state_dir = "{{ vars.shared_cache }}/pnpm/state"
+# Avoid hardlinks into the shared local store; pnpm falls back from clone to copy when reflinks are unavailable.
+pnpm_config_package_import_method = "{% if env.CI | default(value='false') == 'true' %}auto{% else %}clone-or-copy{% endif %}"
 NX_NO_CLOUD = "true"
 NX_DAEMON = "false"
 # Local worktrees share Nx's native per-user cache under ~/.nx/; CI keeps it in .cache/nx.

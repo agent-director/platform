@@ -289,7 +289,6 @@ def test_network_policies(manifests: list[Manifest]) -> None:
     callers = api["spec"]["ingress"][0]["from"]
     assert [caller["podSelector"]["matchLabels"] for caller in callers] == [
         {"app": "caddy-tailscale", "app.kubernetes.io/instance": "test-release"},
-        {"app": "workers", "app.kubernetes.io/instance": "test-release"},
     ]
 
 
@@ -313,13 +312,14 @@ def test_tailscale_disabled(chart_dir: str) -> None:
 def test_disabled_backend_has_no_caddy_egress(
     chart_dir: str, component: str, port: int
 ) -> None:
-    # The migrator is unified-api's initContainer, so it cannot stay enabled without it, and the task tracker needs it.
+    # The migrator is unified-api's initContainer, and workers and the task tracker both require it.
     rendered = render_chart(
         chart_dir,
         {
             f"{component}.enabled": False,
             "dbMigrator.enabled": False,
             "vikunja.enabled": False,
+            "workers.enabled": False,
         },
     )
     egress = find_manifest(

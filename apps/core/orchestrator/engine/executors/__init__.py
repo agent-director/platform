@@ -291,6 +291,8 @@ class StepResult:
                 raise ValueError("a failed step must carry a RunError")
             if self.error.code == RunErrorCode.outcome_unknown:
                 raise ValueError("use status='unknown' for outcome_unknown")
+            if self.error.code == RunErrorCode.killed:
+                raise ValueError("only a run can be killed, not a step")
         else:
             if (
                 self.error is not None

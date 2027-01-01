@@ -295,7 +295,7 @@ def test_updater_callers_stage_selected_output_sets() -> None:
         ("images/mcp-server/Dockerfile", "python", 1),
         ("images/platform-worker/Dockerfile", "python", 1),
         ("images/relay/Dockerfile", "python", 1),
-        ("images/sandbox/Dockerfile", "python", 2),
+        ("images/sandbox/Dockerfile", "python", 1),
         ("images/unified-api/Dockerfile", "python", 1),
     ):
         matches = [

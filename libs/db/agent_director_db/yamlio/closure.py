@@ -42,10 +42,13 @@ from sqlalchemy import (
     Connection,
     Table,
     and_,
+    false,
     select,
     true,
 )
 
+from agent_director_db.models.bindings import ProjectIntegrationBinding
+from agent_director_db.models.tools import IntegrationRevision, IntegrationTool
 from agent_director_db.yamlio.errors import ExportRefused
 from agent_director_db.yamlio.registry import (
     DEFINITION_KINDS,
@@ -235,11 +238,66 @@ def restrict(snapshot: Snapshot, closure: Closure) -> Snapshot:
 class RecordSelection:
     """Which record rows an export writes.
 
-    ``project`` limits every kind to that project's rows of its own owner. Without
-    a project every row is written, apart from each kind's omitted rows.
+    ``project`` limits every kind to that project's rows of its own owner. The
+    tool registry tables have no ``project_id`` and follow ``integration_ids``
+    (the integrations bound to ``project``). Without a project every row is
+    written, apart from each kind's omitted rows.
     """
 
     project: ProjectRef | None = None
+    integration_ids: frozenset[str] = frozenset()
+
+
+def _tool_registry_filter(
+    kind: RecordKind, project: ProjectRef, integration_ids: frozenset[str]
+) -> ColumnElement[bool]:
+    if not integration_ids:
+        return false()
+    table = kind.model.__table__
+    revs = IntegrationRevision.__table__
+    tools = IntegrationTool.__table__
+    if kind.name in ("integration_revisions", "integration_activations"):
+        return and_(
+            table.c.owner_id == project.owner_id,
+            table.c.integration_id.in_(integration_ids),
+        )
+    if kind.name == "integration_tools":
+        bound_revisions = select(revs.c.id).where(
+            revs.c.owner_id == project.owner_id,
+            revs.c.integration_id.in_(integration_ids),
+        )
+        return and_(
+            table.c.owner_id == project.owner_id,
+            table.c.integration_revision_id.in_(bound_revisions),
+        )
+    bound_tools = (
+        select(tools.c.id)
+        .join(
+            revs,
+            and_(
+                tools.c.owner_id == revs.c.owner_id,
+                tools.c.integration_revision_id == revs.c.id,
+            ),
+        )
+        .where(
+            tools.c.owner_id == project.owner_id,
+            revs.c.integration_id.in_(integration_ids),
+        )
+    )
+    return and_(
+        table.c.owner_id == project.owner_id,
+        table.c.integration_tool_id.in_(bound_tools),
+    )
+
+
+_TOOL_REGISTRY_TABLES = frozenset(
+    {
+        "integration_revisions",
+        "integration_tools",
+        "integration_tool_approvals",
+        "integration_activations",
+    }
+)
 
 
 def record_filter(kind: RecordKind, selection: RecordSelection) -> ColumnElement[bool]:
@@ -249,12 +307,19 @@ def record_filter(kind: RecordKind, selection: RecordSelection) -> ColumnElement
         table.c[column] != value for column, value in kind.omitted
     ]
     if selection.project is not None:
-        clauses.extend(
-            [
-                table.c.owner_id == selection.project.owner_id,
-                table.c.project_id == selection.project.id,
-            ]
-        )
+        if kind.name in _TOOL_REGISTRY_TABLES:
+            clauses.append(
+                _tool_registry_filter(
+                    kind, selection.project, selection.integration_ids
+                )
+            )
+        else:
+            clauses.extend(
+                [
+                    table.c.owner_id == selection.project.owner_id,
+                    table.c.project_id == selection.project.id,
+                ]
+            )
     return and_(*clauses) if clauses else true()
 
 
@@ -271,7 +336,19 @@ def record_references(
     for the values of every column that names a definition, so no record is
     loaded. The result feeds ``compute_closure`` as its ``extra`` argument.
     """
-    selection = RecordSelection(project)
+    bindings = ProjectIntegrationBinding.__table__
+    integration_ids = frozenset(
+        str(row[0])
+        for row in connection.execute(
+            select(bindings.c.integration_id)
+            .where(
+                bindings.c.owner_id == project.owner_id,
+                bindings.c.project_id == project.id,
+            )
+            .distinct()
+        )
+    )
+    selection = RecordSelection(project, integration_ids)
     found: dict[str, set[str]] = defaultdict(set)
     for kind in RECORD_KINDS:
         table = kind.model.__table__

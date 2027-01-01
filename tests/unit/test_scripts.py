@@ -134,6 +134,39 @@ case "$command" in
         ;;
       *' wait '*Established*) [[ "${FAIL_STAGE:-}" != established ]] || exit 45 ;;
       *' wait '*) ;;
+      *' get endpointslice '*)
+        [[ "${FAIL_STAGE:-}" != endpointslice ]] || exit 59
+        if [[ -n "${FAKE_KUBE_API_ENDPOINTSLICES:-}" ]]; then
+          printf '%s' "$FAKE_KUBE_API_ENDPOINTSLICES"
+        else
+          printf '%s' '{"items":[{"endpoints":[{"addresses":["172.18.0.2"]}]}]}'
+        fi
+        ;;
+      *' get validatingadmissionpolicy '*)
+        [[ "${FAIL_STAGE:-}" != token-rule-live ]] || exit 60
+        if [[ -f "$FAKE_ROOT/live-token-policy.json" ]]; then
+          cat "$FAKE_ROOT/live-token-policy.json"
+        fi
+        ;;
+      *' get validatingadmissionpolicybinding '*)
+        [[ "${FAIL_STAGE:-}" != token-rule-live ]] || exit 60
+        if [[ -f "$FAKE_ROOT/live-token-binding.json" ]]; then
+          cat "$FAKE_ROOT/live-token-binding.json"
+        fi
+        ;;
+      *' create --dry-run=client '*)
+        exec "$FAKE_PYTHON" -c 'import json, sys, yaml
+for doc in yaml.safe_load_all(sys.stdin):
+    if isinstance(doc, dict):
+        print(json.dumps(doc))'
+        ;;
+      *' create --dry-run=server '*)
+        [[ "${FAIL_STAGE:-}" != token-rule-dryrun ]] || exit 61
+        exec "$FAKE_PYTHON" -c 'import json, sys
+for line in sys.stdin:
+    if line.strip():
+        print(json.dumps(json.loads(line)))'
+        ;;
       *' create namespace '*|*' create secret '*) printf '%s' '{"metadata":{"name":"unit"}}' ;;
       *' apply '*) while IFS= read -r ignored; do :; done ;;
       *) exit 92 ;;
@@ -159,7 +192,8 @@ case "$command" in
             '---' '{"kind":"Namespace","metadata":{"name":"agent-workloads"}}' \
             '---' '{"kind":"Namespace","metadata":{"name":"ate-system"}}' \
             '---' '{"kind":"Deployment","metadata":{"name":"ateapi"},"spec":{"template":{"spec":{"containers":[{"image":"ghcr.io/agent-director/unit:'"$tag"'"}]}}}}'
-        elif [[ -n "${FAKE_PLATFORM_HELM:-}" ]]; then exec "$FAKE_PLATFORM_HELM" "$@"
+        elif [[ -n "${FAKE_PLATFORM_HELM:-}" ]]; then
+          "$FAKE_PLATFORM_HELM" "$@" | tee "$FAKE_ROOT/last-platform-render.yaml"
         else
           # The second render of the platform chart is the one that lists the images.
           count=0
@@ -175,10 +209,47 @@ case "$command" in
         [[ "${FAIL_STAGE:-}" != crds ]] || exit 54
         printf '%s\n' 'apiVersion: apiextensions.k8s.io/v1'
         ;;
+      get)
+        [[ "$2" == manifest ]] || exit 93
+        revision=
+        args=("$@")
+        for ((i=0; i<${#args[@]}; i++)); do
+          if [[ "${args[$i]}" == --revision && $((i + 1)) -lt ${#args[@]} ]]; then
+            revision="${args[$((i + 1))]}"
+          fi
+        done
+        if [[ "${FAIL_STAGE:-}" == installed-manifest && -z "$revision" ]]; then
+          printf '%s\n' 'Error: API server unreachable' >&2
+          exit 1
+        fi
+        if [[ -n "$revision" && -f "$FAKE_ROOT/platform-manifest-rev-$revision.yaml" ]]; then
+          cat "$FAKE_ROOT/platform-manifest-rev-$revision.yaml"
+        elif [[ -f "$FAKE_ROOT/installed-platform-manifest.yaml" ]]; then
+          cat "$FAKE_ROOT/installed-platform-manifest.yaml"
+        else
+          printf '%s\n' 'Error: release: not found' >&2
+          exit 1
+        fi
+        ;;
+      history)
+        if [[ "${FAIL_STAGE:-}" == token-rule-history ]]; then
+          printf '%s\n' 'Error: cannot read history' >&2
+          exit 1
+        fi
+        if [[ -f "$FAKE_ROOT/platform-history.json" ]]; then
+          cat "$FAKE_ROOT/platform-history.json"
+        else
+          printf '%s\n' '[{"revision":1,"status":"deployed"}]'
+        fi
+        ;;
       upgrade)
         if [[ -n "${FAKE_DEPLOY_PID_FILE:-}" && " $* " == *' postgres-operator '* ]]; then
           printf '%s' "$$" > "$FAKE_DEPLOY_PID_FILE"
           exec sleep 30
+        fi
+        if [[ -n "${FAKE_SUBSTRATE_PID_FILE:-}" && " $* " == *' charts/agent-substrate '* ]]; then
+          printf '%s' "$$" > "$FAKE_SUBSTRATE_PID_FILE"
+          exec sleep 900
         fi
         if [[ -n "${FAKE_SUBSTRATE_VALUES_CAPTURE:-}" && " $* " == *' charts/agent-substrate '* ]]; then
           args=("$@")
@@ -193,7 +264,41 @@ case "$command" in
           printf '%s' "$$" > "$FAKE_PLATFORM_PID_FILE"
           exec sleep 900
         fi
-        if [[ " $* " == *' charts/platform '* && "${FAIL_STAGE:-}" == platform ]]; then exit 48; fi
+        if [[ " $* " == *' charts/platform '* && "${FAIL_STAGE:-}" == platform ]]; then
+          if [[ -n "${FAKE_TOKEN_RULE_AFTER:-}" ]]; then
+            "$FAKE_PYTHON" -c 'import json, os, pathlib, yaml
+root = pathlib.Path(os.environ["FAKE_ROOT"])
+mode = os.environ["FAKE_TOKEN_RULE_AFTER"]
+if mode == "different":
+    (root / "live-token-binding.json").unlink(missing_ok=True)
+elif mode == "cannot-read":
+    (root / "platform-history.json").write_text("not-json")'
+          fi
+          exit 48
+        fi
+        if [[ " $* " == *' charts/platform '* ]]; then
+          "$FAKE_PYTHON" -c 'import json, os, pathlib, yaml
+root = pathlib.Path(os.environ["FAKE_ROOT"])
+last_render = root / "last-platform-render.yaml"
+manifest_path = last_render if (os.environ.get("FAKE_PLATFORM_HELM") and last_render.exists()) else pathlib.Path(os.environ["FAKE_PLATFORM_MANIFEST"])
+manifest_text = manifest_path.read_text()
+(root / "installed-platform-manifest.yaml").write_text(manifest_text)
+(root / "platform-manifest-rev-1.yaml").write_text(manifest_text)
+(root / "platform-history.json").write_text(json.dumps([{"revision": 1, "status": "deployed"}]))
+mode = os.environ.get("FAKE_TOKEN_RULE_AFTER", "same")
+if mode == "same":
+    for doc in yaml.safe_load_all(manifest_text):
+        if not isinstance(doc, dict):
+            continue
+        if doc.get("kind") == "ValidatingAdmissionPolicy":
+            (root / "live-token-policy.json").write_text(json.dumps(doc))
+        elif doc.get("kind") == "ValidatingAdmissionPolicyBinding":
+            (root / "live-token-binding.json").write_text(json.dumps(doc))
+elif mode == "different":
+    (root / "live-token-binding.json").unlink(missing_ok=True)
+elif mode == "cannot-read":
+    (root / "platform-history.json").write_text("not-json")'
+        fi
         if [[ " $* " == *' charts/agent-substrate '* && "${FAIL_STAGE:-}" == substrate ]]; then exit 52; fi
         if [[ " $* " == *' charts/image-policy '* ]]; then
           step=upgrade
@@ -400,6 +505,7 @@ class ScriptHarness:
             "deploy.sh",
             "teardown.sh",
             "test-integration.sh",
+            "check-token-rule.sh",
             "images.py",
             "image_policy.py",
             "mock_tailnet.py",
@@ -486,7 +592,10 @@ class ScriptHarness:
             "FAKE_ORPHAN_STATUS",
             "FAKE_ORPHAN_IGNORE_TERM",
             "FAKE_SUBSTRATE_VALUES_CAPTURE",
+            "FAKE_SUBSTRATE_PID_FILE",
             "FAKE_PLATFORM_PID_FILE",
+            "FAKE_KUBE_API_ENDPOINTSLICES",
+            "FAKE_TOKEN_RULE_AFTER",
             "FAKE_RUSTFS_TLS",
             "FAKE_SERVICE_CA",
             "FAKE_PREPARE_LOG",
@@ -661,6 +770,26 @@ class ScriptHarness:
                             ],
                         }
                     }
+                },
+            },
+            {
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingAdmissionPolicy",
+                "metadata": {
+                    "name": "release-unit-temporal-tokens-0123456789",
+                    "annotations": {
+                        "agent-director.io/temporal-audience-prefix": "release-unit-temporal-frontend.platform-unit.svc/g1-0123456789abcdef0123456789abcdef",
+                    },
+                },
+                "spec": {"failurePolicy": "Fail"},
+            },
+            {
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingAdmissionPolicyBinding",
+                "metadata": {"name": "release-unit-temporal-tokens-0123456789"},
+                "spec": {
+                    "policyName": "release-unit-temporal-tokens-0123456789",
+                    "validationActions": ["Deny", "Audit"],
                 },
             },
         ]
@@ -1806,6 +1935,78 @@ def test_integration_run_owned_propagates_exec_failure_exit_codes(
     assert not integration_run_owned_leftovers(harness)
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected_code"),
+    [
+        ("split-write", 50),
+        ("unterminated-line", 1),
+    ],
+)
+def test_integration_run_owned_survives_a_timeout_inside_the_handshake(
+    harness: ScriptHarness,
+    mode: str,
+    expected_code: int,
+) -> None:
+    """A split handshake write recovers cleanly; an unterminated line is never accepted."""
+    real_perl = shutil.which("perl")
+    assert real_perl is not None
+    harness.stub_deploy()
+    harness.env["FAIL_STAGE"] = "pytest"
+    marker = harness.root / "handshake-split.done"
+    # split-write pauses 1.5s mid-PID (which broke bash 3.2 `read -t 1` on a FIFO);
+    # unterminated-line writes the exact PID without a trailing newline and exits,
+    # proving partial values are never accepted even on bash 5.2+.
+    wrapper = f"""\
+import os, re, sys
+from pathlib import Path
+
+args = list(sys.argv[1:])
+marker = Path({str(marker)!r})
+mode = {mode!r}
+if "-e" in args and not marker.exists():
+    idx = args.index("-e")
+    if idx + 1 >= len(args):
+        raise SystemExit("missing -e script argument")
+    if mode == "split-write":
+        replacement = (
+            'syswrite($fh, substr("$$", 0, 1)); '
+            'select(undef, undef, undef, 1.5); '
+            'syswrite($fh, substr("$$", 1) . "\\n")'
+        )
+    else:
+        replacement = (
+            'syswrite($fh, "$$") == length("$$") or die "ready write failed: $!\\n"; '
+            'close($fh) or die "ready close failed: $!\\n"; '
+            "exit 0"
+        )
+    updated, count = re.subn(
+        r'print \\$fh "\\$\\$\\\\n[^"]*"',
+        lambda _m: replacement,
+        args[idx + 1],
+        count=1,
+    )
+    if count != 1:
+        raise SystemExit("handshake write not found in perl script")
+    args[idx + 1] = updated
+    marker.write_text("1", encoding="utf-8")
+os.execv({real_perl!r}, [{real_perl!r}, *args])
+"""
+    script = harness.root / "bin" / "fake_perl.py"
+    script.write_text(wrapper, encoding="utf-8")
+    write_fake_perl(
+        harness,
+        f'exec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n',
+    )
+    result = harness.run("test-integration.sh", "owned-unit")
+    assert marker.exists(), (
+        f"perl wrapper never rewrote the handshake (rc={result.returncode}): {result.stderr}"
+    )
+    assert result.returncode == expected_code, result.stderr
+    if expected_code == 1:
+        assert "Operational child was not isolated in its own group." in result.stderr
+    assert not integration_run_owned_leftovers(harness)
+
+
 class FakeForwardProcess:
     def __init__(self, exit_code: int | None = None) -> None:
         self.exit_code = exit_code
@@ -2063,6 +2264,7 @@ def normal_deploy_commands() -> list[str]:
                 )
             ),
             '--set-json dbMigrator.backupEncryption.recipients=["RECIPIENT"]',
+            '--set-json networkPolicy.kubeApiServer.cidrs=["172.18.0.2/32"]',
             "--set-string caddyTailscale.tailnet=real.example.ts.net",
             "--set workers.substratePort=50051 --set temporal.enabled=true",
             "--set temporalDev.enabled=false --set workers.enabled=true",
@@ -2106,6 +2308,21 @@ def normal_deploy_commands() -> list[str]:
             f"{verify} --request-timeout=15s get namespace kube-system -o jsonpath={{.metadata.uid}}",
             f"{verify} config view --minify -o jsonpath={{.clusters[0].cluster.server}}",
             f"kubectl {MOCK_LOOKUP}",
+            (
+                "kubectl get endpointslice --namespace default"
+                " --selector kubernetes.io/service-name=kubernetes -o json"
+            ),
+            (
+                "helm get manifest release-unit --namespace platform-unit"
+                " --kube-context kind-owned-unit"
+                " --kubeconfig ROOT/.cache/clusters/owned-unit/kubeconfig"
+            ),
+            "helm get manifest --revision 1 release-unit --namespace platform-unit --kube-context kind-owned-unit",
+            "helm history -o json release-unit --namespace platform-unit --kube-context kind-owned-unit",
+            "kubectl get validatingadmissionpolicy release-unit-temporal-tokens-0123456789 --ignore-not-found -o json",
+            "kubectl get validatingadmissionpolicybinding release-unit-temporal-tokens-0123456789 --ignore-not-found -o json",
+            "kubectl create --dry-run=client -o json -f -",
+            "kubectl create --dry-run=server -o json -f -",
             (
                 f"helm template substrate-release-unit charts/agent-substrate {substrate}"
                 " --set platformNamespace=platform-unit --show-only templates/deployment-ateapi.yaml"
@@ -4225,3 +4442,423 @@ def test_token_rule_check_explains_itself(rule_check: RuleCheck, flag: str) -> N
     assert (result.returncode, result.stderr) == (0, "")
     assert "(10)" in result.stdout and "(11)" in result.stdout
     assert not (rule_check.directory / "log").exists()
+
+
+REMEMBERED_TOKEN_RULE_LINE = (
+    "The token rule was not whole before this deploy: "
+    "change temporal.access.generation in a second deploy."
+)
+
+
+def _seed_installed_token_rule(
+    harness: ScriptHarness,
+    *,
+    rule_name: str = "release-unit-temporal-tokens-0123456789",
+    live_policy_spec: dict[str, Any] | None = None,
+    live_binding_spec: dict[str, Any] | None = None,
+    include_policy_in_release: bool = True,
+) -> None:
+    docs = [
+        doc
+        for doc in yaml.safe_load_all(
+            Path(harness.env["FAKE_PLATFORM_MANIFEST"]).read_text(encoding="utf-8")
+        )
+        if isinstance(doc, dict)
+    ]
+    if not include_policy_in_release:
+        docs = [
+            doc
+            for doc in docs
+            if doc.get("kind")
+            not in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")
+        ]
+    else:
+        for doc in docs:
+            if doc.get("kind") == "ValidatingAdmissionPolicy":
+                doc["metadata"]["name"] = rule_name
+            elif doc.get("kind") == "ValidatingAdmissionPolicyBinding":
+                doc["metadata"]["name"] = rule_name
+                doc["spec"]["policyName"] = rule_name
+    manifest = yaml.safe_dump_all(docs, sort_keys=False)
+    (harness.root / "installed-platform-manifest.yaml").write_text(
+        manifest, encoding="utf-8"
+    )
+    (harness.root / "platform-manifest-rev-1.yaml").write_text(
+        manifest, encoding="utf-8"
+    )
+    (harness.root / "platform-history.json").write_text(
+        json.dumps([{"revision": 1, "status": "deployed"}]), encoding="utf-8"
+    )
+    if live_policy_spec is not None:
+        (harness.root / "live-token-policy.json").write_text(
+            json.dumps(
+                {
+                    "kind": "ValidatingAdmissionPolicy",
+                    "metadata": {"name": rule_name},
+                    "spec": live_policy_spec,
+                }
+            ),
+            encoding="utf-8",
+        )
+    if live_binding_spec is not None:
+        (harness.root / "live-token-binding.json").write_text(
+            json.dumps(
+                {
+                    "kind": "ValidatingAdmissionPolicyBinding",
+                    "metadata": {"name": rule_name},
+                    "spec": live_binding_spec,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+
+def _last_stderr_line(stderr: str) -> str:
+    lines = [line for line in stderr.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def _seed_healthy_token_rule(
+    harness: ScriptHarness,
+    *,
+    rule_name: str = "release-unit-temporal-tokens-0123456789",
+) -> None:
+    _seed_installed_token_rule(
+        harness,
+        rule_name=rule_name,
+        live_policy_spec={"failurePolicy": "Fail"},
+        live_binding_spec={
+            "policyName": rule_name,
+            "validationActions": ["Deny", "Audit"],
+        },
+    )
+
+
+def _run_deploy_and_sigterm(
+    harness: ScriptHarness, pid_file: Path, extra_env: dict[str, str]
+) -> tuple[int, str]:
+    proc = subprocess.Popen(
+        ["bash", str(harness.root / "tools/scripts/deploy.sh"), "deploy"],
+        cwd=harness.root,
+        env={**harness.env, **extra_env},
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while (
+            not pid_file.exists()
+            and proc.poll() is None
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+        if not pid_file.exists():
+            os.killpg(proc.pid, signal.SIGKILL)
+            _, stderr = proc.communicate(timeout=10)
+            raise AssertionError(
+                f"{pid_file.name} never appeared (rc={proc.returncode}): {stderr}"
+            )
+        os.killpg(proc.pid, signal.SIGTERM)
+        _, stderr = proc.communicate(timeout=20)
+        assert proc.returncode is not None
+        return proc.returncode, stderr
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+
+
+@pytest.mark.parametrize(
+    ("slices", "expected_cidrs", "expected_port"),
+    [
+        ([{"endpoints": [{"addresses": ["172.18.0.2"]}]}], ["172.18.0.2/32"], None),
+        (
+            [{"endpoints": [{"addresses": ["172.18.0.2", "172.18.0.3"]}]}],
+            ["172.18.0.2/32", "172.18.0.3/32"],
+            None,
+        ),
+        (
+            [
+                {"endpoints": [{"addresses": ["172.18.0.2"]}]},
+                {"endpoints": [{"addresses": ["172.18.0.2", "172.18.0.3"]}]},
+            ],
+            ["172.18.0.2/32", "172.18.0.3/32"],
+            None,
+        ),
+        (
+            [{"endpoints": [{"addresses": ["fd00:10:96::1"]}]}],
+            ["fd00:10:96::1/128"],
+            None,
+        ),
+        (
+            [
+                {
+                    "ports": [{"name": "https", "port": 443, "protocol": "TCP"}],
+                    "endpoints": [{"addresses": ["10.0.0.1"]}],
+                }
+            ],
+            ["10.0.0.1/32"],
+            443,
+        ),
+    ],
+    ids=["one-ipv4", "two-ipv4", "dedup-across-slices", "ipv6", "custom-port-443"],
+)
+def test_deploy_kube_api_server_cidrs_discovery(
+    harness: ScriptHarness,
+    slices: list[dict[str, Any]],
+    expected_cidrs: list[str],
+    expected_port: int | None,
+) -> None:
+    harness.env["FAKE_KUBE_API_ENDPOINTSLICES"] = json.dumps({"items": slices})
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    compact = json.dumps(expected_cidrs, separators=(",", ":"))
+    expected_arg = f"networkPolicy.kubeApiServer.cidrs={compact}"
+    platform_upgrades = [
+        cmd
+        for cmd in harness.commands
+        if cmd.startswith("helm upgrade --install release-unit charts/platform ")
+    ]
+    assert len(platform_upgrades) == 1
+    assert expected_arg in platform_upgrades[0]
+    if expected_port is not None:
+        assert (
+            f"networkPolicy.kubeApiServer.port={expected_port}" in platform_upgrades[0]
+        )
+    else:
+        assert "networkPolicy.kubeApiServer.port=" not in platform_upgrades[0]
+
+
+def test_deploy_respects_kube_api_server_cidrs_in_deploy_values(
+    harness: ScriptHarness, tmp_path: Path
+) -> None:
+    override = tmp_path / "override.yaml"
+    override.write_text(
+        "---\nnetworkPolicy:\n  kubeApiServer:\n    cidrs:\n      - 10.20.30.40/32\n---\n",
+        encoding="utf-8",
+    )
+    harness.env["DEPLOY_VALUES"] = str(override)
+    harness.env["FAKE_KUBE_API_ENDPOINTSLICES"] = json.dumps(
+        {
+            "items": [
+                {
+                    "ports": [{"name": "https", "port": 443, "protocol": "TCP"}],
+                    "endpoints": [{"addresses": ["10.0.0.1"]}],
+                }
+            ]
+        }
+    )
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    platform_upgrades = [
+        cmd
+        for cmd in harness.commands
+        if cmd.startswith("helm upgrade --install release-unit charts/platform ")
+    ]
+    assert len(platform_upgrades) == 1
+    assert "networkPolicy.kubeApiServer.cidrs=" not in platform_upgrades[0]
+    assert "networkPolicy.kubeApiServer.port=443" in platform_upgrades[0]
+    assert f"-f {override}" in platform_upgrades[0]
+
+    # When cidrs is provided, an EndpointSlice lookup failure falls back to default port 6443.
+    harness.env["FAIL_STAGE"] = "endpointslice"
+    fallback = harness.run("deploy.sh", "deploy")
+    assert fallback.returncode == 0, fallback.stderr
+
+    # Multi-doc last-document-wins: doc 2 clearing cidrs: [] re-enables discovery.
+    harness.env.pop("FAIL_STAGE", None)
+    override.write_text(
+        "---\nnetworkPolicy:\n  kubeApiServer:\n    cidrs:\n      - 10.20.30.40/32\n"
+        "---\nnetworkPolicy:\n  kubeApiServer:\n    cidrs: []\n",
+        encoding="utf-8",
+    )
+    cleared = harness.run("deploy.sh", "deploy")
+    assert cleared.returncode == 0, cleared.stderr
+    cleared_upgrades = [
+        cmd
+        for cmd in harness.commands
+        if cmd.startswith("helm upgrade --install release-unit charts/platform ")
+    ]
+    assert 'networkPolicy.kubeApiServer.cidrs=["10.0.0.1/32"]' in cleared_upgrades[-1]
+
+
+@pytest.mark.parametrize(
+    ("env_updates", "expected_error"),
+    [
+        (
+            {"FAKE_KUBE_API_ENDPOINTSLICES": json.dumps({"items": []})},
+            "networkPolicy.kubeApiServer.cidrs",
+        ),
+        (
+            {
+                "FAKE_KUBE_API_ENDPOINTSLICES": json.dumps(
+                    {"items": [{"endpoints": [{"addresses": ["not-an-ip"]}]}]}
+                )
+            },
+            "networkPolicy.kubeApiServer.cidrs",
+        ),
+        (
+            {"FAIL_STAGE": "endpointslice"},
+            "EndpointSlices of Service kubernetes",
+        ),
+    ],
+    ids=["empty-slices", "malformed-ip", "kubectl-get-failure"],
+)
+def test_deploy_kube_api_server_cidrs_failure_cases(
+    harness: ScriptHarness,
+    env_updates: dict[str, str],
+    expected_error: str,
+) -> None:
+    harness.env.update(env_updates)
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert expected_error in result.stderr
+
+
+def test_deploy_token_rule_no_release_and_no_rule_in_release(
+    harness: ScriptHarness,
+) -> None:
+    first = harness.run("deploy.sh", "deploy")
+    assert first.returncode == 0, first.stderr
+    assert "First deploy with the token rule" in first.stderr
+
+    _seed_installed_token_rule(harness, include_policy_in_release=False)
+    second = harness.run("deploy.sh", "deploy")
+    assert second.returncode == 0, second.stderr
+    assert "First deploy with the token rule" in second.stderr
+
+
+def test_deploy_token_rule_same_before_and_after(harness: ScriptHarness) -> None:
+    _seed_healthy_token_rule(harness)
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    assert REMEMBERED_TOKEN_RULE_LINE not in result.stderr
+
+
+def test_deploy_token_rule_changed_name_override_is_not_different(
+    harness: ScriptHarness,
+) -> None:
+    _seed_healthy_token_rule(harness, rule_name="custom-temporal-tokens-aaaaaaaaaa")
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    assert REMEMBERED_TOKEN_RULE_LINE not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("case", "live_policy", "live_binding", "fail_stage"),
+    [
+        ("different-before", {"failurePolicy": "Ignore"}, None, ""),
+        ("both-deleted-before", None, None, ""),
+        ("cannot-read-before", {"failurePolicy": "Fail"}, None, "installed-manifest"),
+    ],
+    ids=["different-before", "both-deleted-before", "cannot-read-before"],
+)
+def test_deploy_token_rule_broken_before_exits_nonzero_with_last_line(
+    harness: ScriptHarness,
+    case: str,
+    live_policy: dict[str, Any] | None,
+    live_binding: dict[str, Any] | None,
+    fail_stage: str,
+) -> None:
+    _seed_installed_token_rule(
+        harness, live_policy_spec=live_policy, live_binding_spec=live_binding
+    )
+    if fail_stage:
+        harness.env["FAIL_STAGE"] = fail_stage
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 1, case
+    assert _last_stderr_line(result.stderr) == REMEMBERED_TOKEN_RULE_LINE
+    assert "The status of the image policy follows" not in result.stderr
+
+
+def test_deploy_token_rule_broken_before_clears_image_policy_note(
+    harness: ScriptHarness,
+) -> None:
+    seed_live_policy(harness, "old-version")
+    _seed_installed_token_rule(harness, live_policy_spec=None, live_binding_spec=None)
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 1
+    assert "run the deploy again to settle it" not in result.stderr
+    assert "The status of the image policy follows" not in result.stderr
+    assert _last_stderr_line(result.stderr) == REMEMBERED_TOKEN_RULE_LINE
+
+
+def test_deploy_token_rule_broken_before_and_later_step_fails(
+    harness: ScriptHarness,
+) -> None:
+    _seed_installed_token_rule(harness, live_policy_spec=None, live_binding_spec=None)
+    harness.env["FAIL_STAGE"] = "substrate"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert _last_stderr_line(result.stderr) == REMEMBERED_TOKEN_RULE_LINE
+
+
+def test_deploy_token_rule_different_after_stops_with_repair(
+    harness: ScriptHarness,
+) -> None:
+    _seed_healthy_token_rule(harness)
+    harness.env["FAKE_TOKEN_RULE_AFTER"] = "different"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert "Restoring the rule" in result.stderr
+    assert "Delete both" in result.stderr
+
+
+def test_deploy_token_rule_cannot_read_after_does_not_ask_for_new_generation(
+    harness: ScriptHarness,
+) -> None:
+    _seed_healthy_token_rule(harness)
+    harness.env["FAKE_TOKEN_RULE_AFTER"] = "cannot-read"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert "not known; run tools/scripts/check-token-rule.sh again" in result.stderr
+    assert REMEMBERED_TOKEN_RULE_LINE not in result.stderr
+
+
+def test_deploy_token_rule_failed_upgrade_distinguishes_intact_different_and_unknown(
+    harness: ScriptHarness,
+) -> None:
+    _seed_healthy_token_rule(harness)
+    harness.env["FAIL_STAGE"] = "platform"
+    intact = harness.run("deploy.sh", "deploy")
+    assert intact.returncode != 0
+    assert "The live token rule is intact" in intact.stderr
+    assert "delete both" not in intact.stderr.lower()
+
+    harness.env["FAKE_TOKEN_RULE_AFTER"] = "different"
+    broken = harness.run("deploy.sh", "deploy")
+    assert broken.returncode != 0
+    assert "delete both" in broken.stderr.lower()
+
+    harness.env["FAKE_TOKEN_RULE_AFTER"] = "cannot-read"
+    unknown = harness.run("deploy.sh", "deploy")
+    assert unknown.returncode != 0
+    assert "not known; run tools/scripts/check-token-rule.sh again" in unknown.stderr
+
+
+def test_deploy_token_rule_signal_during_upgrade_and_catchup_prints_last_line(
+    harness: ScriptHarness,
+) -> None:
+    _seed_installed_token_rule(harness, live_policy_spec=None, live_binding_spec=None)
+
+    pid_file = harness.root / "platform.pid"
+    rc1, stderr1 = _run_deploy_and_sigterm(
+        harness, pid_file, {"FAKE_PLATFORM_PID_FILE": str(pid_file)}
+    )
+    assert rc1 == 143
+    assert _last_stderr_line(stderr1) == REMEMBERED_TOKEN_RULE_LINE
+
+    sub_pid_file = harness.root / "substrate.pid"
+    rc2, stderr2 = _run_deploy_and_sigterm(
+        harness,
+        sub_pid_file,
+        {
+            "FAIL_STAGE": "platform",
+            "FAKE_RUSTFS_TLS": "true",
+            "FAKE_SUBSTRATE_PID_FILE": str(sub_pid_file),
+        },
+    )
+    assert rc2 == 143
+    assert _last_stderr_line(stderr2) == REMEMBERED_TOKEN_RULE_LINE

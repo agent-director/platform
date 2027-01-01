@@ -41,7 +41,7 @@ PYTEST_ARGS ?=
 export CLUSTER_NAME KUBE_CONTEXT KUBECONFIG NAMESPACE RELEASE_NAME SUBSTRATE_NAMESPACE
 export SUBSTRATE_RELEASE_NAME PROVIDER_NAMESPACE PROVIDER_RELEASE_NAME PROFILE IMAGE_TAG CADDY_IMAGE MOCK_TAILNET
 
-.PHONY: help setup typecheck build-frontend lint lint-residual format test pytest-unit image-matrix nx-graph nx-affected nx-ci ci map quality-delta quality-panel test-gate dev-temporal replay-fixtures
+.PHONY: help setup typecheck build-frontend lint lint-residual format test pytest-unit pytest-unit-affected image-matrix nx-graph nx-affected nx-ci ci map quality-delta quality-panel test-gate dev-temporal replay-fixtures
 .PHONY: cluster-up cluster-down check-cluster deploy image-policy-status mock-tailnet-down teardown test-integration pytest-integration
 .PHONY: lint-helm lint-checkov lint-kubernetes lint-kube update-schemas check-schema
 .PHONY: scan-iac scan-secrets scan-secrets-staged scan-image scan-local scan-mock-images actions-lock verify-actions-lock
@@ -73,7 +73,7 @@ lint:
 	$(RUN) prek run --all-files
 
 # Commit gates Nx does not own (whitespace/EOF/syntax, actions-lock, betterleaks, actionlint, hadolint).
-lint-residual:
+lint-residual: scan-secrets
 	$(RUN) prek run --all-files $(addprefix --skip ,$(NX_OWNED_HOOKS))
 
 format:
@@ -89,6 +89,10 @@ ifeq ($(strip $(PYTEST_ARGS)),)
 else
 	$(RUN) uv run --locked --no-sync pytest $(PYTEST_ARGS)
 endif
+
+# Pre-push gate: runs only Nx pytest projects affected since upstream/main (or origin/main).
+pytest-unit-affected:
+	MISE="$(MISE)" $(RUN) uv run --no-project tools/scripts/pytest_affected.py --projects "$(NX_PYTEST_PROJECTS)" --parallel "$(NX_PARALLEL)"
 
 image-matrix:
 	@$(RUN) uv run --no-project tools/scripts/images.py --format matrix
@@ -225,10 +229,25 @@ scan-iac:
 	$(RUN) trivy fs --config trivy.yaml --scanners misconfig,secret --helm-values charts/image-policy/ci/test-images-values.yaml charts/image-policy
 
 scan-secrets:
-	$(RUN) betterleaks git . --log-opts="HEAD" --redact --config .betterleaks.toml
+	$(RUN) betterleaks git . --revision=HEAD --redact --config .betterleaks.toml
 
 scan-secrets-staged:
-	$(RUN) betterleaks git . --pre-commit --staged --redact --config .betterleaks.toml
+	git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ | $(RUN) betterleaks stdin --git-diff --redact --config .betterleaks.toml
+	@tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
+	mkdir -p "$$tmp/staged"; \
+	git diff --cached --no-renames --numstat -z --diff-filter=AMT > "$$tmp/numstat.z"; \
+	count=0; \
+	prefix=$$'-\t-\t'; \
+	while IFS= read -r -d '' record; do \
+	  [[ "$$record" == "$$prefix"* ]] || continue; \
+	  path="$${record#"$$prefix"}"; \
+	  if [[ "$$path" == */* ]]; then mkdir -p "$$tmp/staged/$${path%/*}"; fi; \
+	  git cat-file blob ":0:$$path" > "$$tmp/staged/$$path"; \
+	  count=$$((count + 1)); \
+	done < "$$tmp/numstat.z"; \
+	if [[ "$$count" -gt 0 ]]; then \
+	  $(RUN) betterleaks fs "$$tmp/staged" --redact --config .betterleaks.toml; \
+	fi
 
 TRIVY_IMAGE_FLAGS ?=
 

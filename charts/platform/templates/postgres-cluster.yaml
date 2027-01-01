@@ -24,16 +24,16 @@ spec:
     temporal: []
     vikunja: []
     # No flags: LOGIN only, no superuser/createdb/memberships. Privileges come from the migrator's role baseline.
-    {{ .Values.database.appUser }}: []
-    {{ .Values.database.workerUser }}: []
-    {{ .Values.database.probeUser }}: []
-    {{ .Values.database.substrateUser }}: []
+    {{ .Values.database.appUser | quote }}: []
+    {{ .Values.database.workerUser | quote }}: []
+    {{ .Values.database.probeUser | quote }}: []
+    {{ .Values.database.substrateUser | quote }}: []
   databases:
     platform: platform
     temporal: temporal
     temporal_visibility: temporal
     vikunja: vikunja
-    {{ .Values.database.substrateDatabase }}: {{ .Values.database.substrateUser }}
+    {{ .Values.database.substrateDatabase | quote }}: {{ .Values.database.substrateUser | quote }}
   postgresql:
     version: {{ .Values.database.version | quote }}
   tls:

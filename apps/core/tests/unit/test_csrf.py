@@ -96,6 +96,8 @@ def test_legacy_x_requested_with_alone_is_rejected() -> None:
         "",
         "https://evil.example",
         "http://h.t.ts.net",  # another scheme
+        "http://h.t.ts.net:443",  # another scheme on the same port
+        "ftp://h.t.ts.net",  # unsupported scheme
         "https://h.t.ts.net:8443",  # another port
         "https://h.t.ts.net.evil.example",  # lookalike suffix
         "https://evilh.t.ts.net",  # lookalike prefix
@@ -196,6 +198,63 @@ def test_origin_case_and_default_port_normalization() -> None:
                 headers={**AUTH, **CSRF_OK, "Origin": origin},
             )
             assert res.status_code == 200, origin
+
+
+@pytest.mark.parametrize(
+    "configured", ["https://[2001:db8::1]", "https://[2001:0DB8:0:0:0:0:0:1]:443"]
+)
+def test_ipv6_origin_spellings_are_equal(configured: str) -> None:
+    with _app_client(public_origin=configured) as client:
+        for host, status in (
+            ("[2001:db8::1]", 200),
+            ("[2001:0db8:0000:0000:0000:0000:0000:0001]:443", 200),
+            ("[2001:DB8:0::1]", 200),
+            ("[2001:db8::2]", 403),
+            ("[2001:db8::1]:8443", 403),
+            ("[v1.a:b]", 403),
+        ):
+            for headers in (
+                {"Origin": f"https://{host}"},
+                {"Referer": f"https://{host}/dashboard"},
+            ):
+                res = client.post(
+                    "/api/workflows",
+                    json=WORKFLOW_BODY,
+                    headers={**AUTH, **CSRF_OK, **headers},
+                )
+                assert res.status_code == status, headers
+
+
+def test_ipv4_mapped_and_scoped_ipv6_origins_in_csrf() -> None:
+    with _app_client(public_origin="http://[::ffff:127.0.0.1]:3000") as client:
+        for origin, status in (
+            ("http://[::ffff:127.0.0.1]:3000", 200),
+            ("http://[::ffff:7f00:1]:3000", 200),
+            ("http://[0:0:0:0:0:FFFF:7F00:0001]:3000", 200),
+            ("http://127.0.0.1:3000", 403),
+            ("http://[::ffff:127.0.0.1]:3001", 403),
+            ("http://[::ffff:127.0.0.1%eth0]:3000", 403),
+        ):
+            res = client.post(
+                "/api/workflows",
+                json=WORKFLOW_BODY,
+                headers={**AUTH, **CSRF_OK, "Origin": origin},
+            )
+            assert res.status_code == status, origin
+
+    with _app_client(public_origin="https://[fe80::1%eth0]") as client:
+        for origin, status in (
+            ("https://[fe80::1%eth0]", 200),
+            ("https://[FE80:0::1%ETH0]", 200),
+            ("https://[fe80::1%eth1]", 403),
+            ("https://[fe80::1]", 403),
+        ):
+            res = client.post(
+                "/api/workflows",
+                json=WORKFLOW_BODY,
+                headers={**AUTH, **CSRF_OK, "Origin": origin},
+            )
+            assert res.status_code == status, origin
 
 
 def test_csrf_fails_closed_when_no_origin_configured(
@@ -503,6 +562,36 @@ def test_cors_preflight_default_empty_and_explicit_allowlist() -> None:
         assert allowed.status_code == 200
         assert allowed.headers["access-control-allow-origin"] == "http://localhost:3000"
         assert "access-control-allow-credentials" not in allowed.headers
+
+        credentials = client.options(
+            "/v1/chat/completions",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": (
+                    "authorization, content-type, x-litellm-api-key, x-platform-csrf"
+                ),
+            },
+        )
+        assert credentials.status_code == 200
+        assert credentials.headers.get_list("access-control-allow-origin") == [
+            "http://localhost:3000"
+        ]
+        assert "access-control-allow-credentials" not in credentials.headers
+        assert "origin" in credentials.headers.get("vary", "").lower()
+        allowed_headers = {
+            h.strip().lower()
+            for h in credentials.headers.get("access-control-allow-headers", "").split(
+                ","
+            )
+            if h.strip()
+        }
+        assert {
+            "authorization",
+            "content-type",
+            "x-litellm-api-key",
+            "x-platform-csrf",
+        }.issubset(allowed_headers)
 
         disallowed_header = client.options(
             "/api/workflows",

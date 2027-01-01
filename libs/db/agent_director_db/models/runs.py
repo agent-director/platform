@@ -41,6 +41,7 @@ from agent_director_db.models.config_schemas import (
     is_run_event_type,
     register_row_schema,
     register_text_rule,
+    register_value_rule,
 )
 from contracts.run_events import is_node_path, is_run_object_key
 
@@ -53,6 +54,10 @@ PAYLOAD_MAX_BYTES = 65536
 _TERMINAL = " OR ".join(
     f"status = '{status}'" for status in ("succeeded", "failed", "cancelled")
 )
+
+
+def is_event_seq(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
 def _project_fk() -> ForeignKeyConstraint:
@@ -151,13 +156,14 @@ class Run(PrefixedIdPrimaryKey, OwnerScoped, Timestamps, ImportProvenance, Base)
 class RunEvent(PrefixedIdPrimaryKey, OwnerScoped, ImportProvenance, Base):
     """One event of a run's ordered stream. Append-only.
 
-    ``seq`` orders the stream; allocating it without a collision is the writer's
+    ``seq`` orders the stream from 1 (write-time validation refuses less, which
+    no reader would return); allocating it without a collision is the writer's
     contract, and ``UNIQUE (run_id, seq)`` rejects a duplicate. Write-time
     validation holds ``event_type`` and ``payload`` to ``RUN_EVENT_PAYLOADS``
     (``contracts.run_events``), ``node_key`` to a node path, and
-    ``payload_object_key`` to an object key of this run. A payload above the
-    inline cap or the encrypted detail of a failure is stored outside the
-    database and named by ``payload_object_key``.
+    ``payload_object_key`` and the objects that a payload names to object keys of
+    this run. A payload above the inline cap or the encrypted detail of a failure
+    is stored outside the database and named by ``payload_object_key``.
     """
 
     __tablename__ = "run_events"
@@ -208,6 +214,7 @@ register_row_schema(
     inputs=("event_type", "run_id", "payload_object_key"),
     validate_on_inputs=True,
 )
+register_value_rule(RunEvent, "seq", "positive integer", is_event_seq)
 register_text_rule(RunEvent, "event_type", "run event type", is_run_event_type)
 register_text_rule(RunEvent, "node_key", "node path", is_node_path)
 register_text_rule(RunEvent, "payload_object_key", "run object key", is_run_object_key)

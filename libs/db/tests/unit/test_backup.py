@@ -478,6 +478,341 @@ def test_the_backup_module_never_uses_managed_transfers_or_listing() -> None:
         assert forbidden not in code, forbidden
 
 
+def test_build_s3_client_verifies_tls_without_a_ca_bundle() -> None:
+    conn = backup.S3ConnectionConfig(
+        endpoint="https://s3.example.test",
+        bucket="platform-db-backups",
+        access_key_id="writer-key",
+        secret_access_key="writer-secret",
+        ca_bundle=None,
+    )
+    client = backup.build_s3_client(conn)
+    assert client._endpoint.http_session._verify is True
+
+
+@pytest.mark.parametrize("etag_style", ["quoted", "unquoted"])
+def test_put_etag_md5_accepts_quoted_and_unquoted_matching_etag(
+    environ: dict[str, str], tmp_path: Path, etag_style: str
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    md5_hex = base64.b64decode(md5_b64).hex().lower()
+    etag = f'"{md5_hex}"' if etag_style == "quoted" else md5_hex
+    client = backup.build_s3_client(backup_config(environ))
+    writer = backup.S3ObjectWriter(
+        backup_config(environ), client=client, proof=backup_types.UploadProof.ETAG_MD5
+    )
+    with Stubber(client) as stubber:
+        stubber.add_response(
+            "put_object",
+            {"ETag": etag},
+            {
+                "Bucket": "platform-db-backups",
+                "Key": "k.dump.age",
+                "Body": ANY,
+                "ContentLength": path.stat().st_size,
+                "ContentMD5": md5_b64,
+            },
+        )
+        writer.put(path, "k.dump.age", sha_hex, md5_b64)
+        stubber.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize(
+    "etag",
+    [None, "", '"00000000000000000000000000000000"', '"deadbeef-2"'],
+)
+def test_put_etag_md5_rejects_missing_wrong_or_multipart_etag(
+    environ: dict[str, str], tmp_path: Path, etag: str | None
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    client = backup.build_s3_client(backup_config(environ))
+    writer = backup.S3ObjectWriter(
+        backup_config(environ), client=client, proof=backup_types.UploadProof.ETAG_MD5
+    )
+    response: dict[str, Any] = {} if etag is None else {"ETag": etag}
+    with Stubber(client) as stubber:
+        stubber.add_response("put_object", response)
+        with pytest.raises(BackupUploadError, match="not confirmed"):
+            writer.put(path, "k.dump.age", sha_hex, md5_b64)
+
+
+def test_put_content_md5_only_accepts_2xx_without_echo_or_etag(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    client = backup.build_s3_client(backup_config(environ))
+    writer = backup.S3ObjectWriter(
+        backup_config(environ),
+        client=client,
+        proof=backup_types.UploadProof.CONTENT_MD5_ONLY,
+    )
+    with Stubber(client) as stubber:
+        stubber.add_response(
+            "put_object",
+            {},
+            {
+                "Bucket": "platform-db-backups",
+                "Key": "k.dump.age",
+                "Body": ANY,
+                "ContentLength": path.stat().st_size,
+                "ContentMD5": md5_b64,
+            },
+        )
+        writer.put(path, "k.dump.age", sha_hex, md5_b64)
+        stubber.assert_no_pending_responses()
+
+
+def test_put_within_never_reports_a_dead_worker_as_an_upload(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+
+    class DyingClient:
+        def put_object(self, **_kwargs: object) -> dict[str, str]:
+            raise SystemExit(3)
+
+    writer = backup.S3ObjectWriter(backup_config(environ), client=DyingClient())
+    with pytest.raises(SystemExit):
+        writer.put_within(
+            path, "k.dump.age", sha_hex, md5_b64, timeout_s=5.0, stall_s=5.0
+        )
+
+
+def test_put_within_timeout_bounds_slow_client_construction(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    release = threading.Event()
+
+    def slow_build(*_args: object, **_kwargs: object) -> object:
+        release.wait(5.0)
+        return object()
+
+    monkeypatch.setattr(backup, "build_s3_client", slow_build)
+    writer = backup.S3ObjectWriter(backup_config(environ))
+    try:
+        with pytest.raises(BackupTimeoutError):
+            writer.put_within(
+                path, "k.dump.age", sha_hex, md5_b64, timeout_s=0.05, stall_s=0.05
+            )
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("bad_class", ["", "has space", "bad\nclass", "caf\xe9"])
+def test_validate_storage_class_rejects_invalid_tokens(bad_class: str) -> None:
+    with pytest.raises(BackupConfigError, match="storage_class"):
+        backup.validate_storage_class(bad_class)
+
+
+def test_upload_with_retries_stops_at_the_first_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(backup, "_sleep", _no_sleep)
+    path = tmp_path / "f.age"
+    path.write_bytes(b"data")
+    calls = 0
+
+    class FlakyWriter:
+        def put(self, path: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
+            raise AssertionError("put_within should be used")
+
+        def put_within(
+            self,
+            _path: Path,
+            _key: str,
+            _sha: str,
+            _md5: str,
+            *,
+            timeout_s: float,
+            stall_s: float,
+        ) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise BackupUploadError("transient 500")
+
+    backup.upload_with_retries(
+        FlakyWriter(),
+        path,
+        "k.age",
+        "0" * 64,
+        base64.b64encode(b"\x00" * 16).decode(),
+        backup.Budget(30.0),
+        attempts=3,
+        backoff_s=0.1,
+    )
+    assert calls == 2
+
+
+def test_expected_file_mismatch_fails_immediately_without_retries(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    sleeps: list[float] = []
+    monkeypatch.setattr(backup, "_sleep", sleeps.append)
+    built = 0
+
+    def fail_if_called(*_args: object, **_kwargs: object) -> object:
+        nonlocal built
+        built += 1
+        raise AssertionError("S3 client must not be constructed on local stat mismatch")
+
+    monkeypatch.setattr(backup, "build_s3_client", fail_if_called)
+    writer = backup.S3ObjectWriter(backup_config(environ))
+    with pytest.raises(BackupUploadError, match="file changed after verification"):
+        backup.upload_with_retries(
+            writer,
+            path,
+            "k.dump.age",
+            sha_hex,
+            md5_b64,
+            backup.Budget(30.0),
+            attempts=3,
+            backoff_s=1.0,
+            expected_file=backup.FileIdentity(0, 0, 999_999),
+        )
+    assert built == 0
+    assert sleeps == []
+
+
+def test_a_signal_stops_an_upload_that_is_still_sending(
+    environ: dict[str, str], tmp_path: Path
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    stopped = threading.Event()
+    main_thread = threading.get_ident()
+
+    class EndlessClient:
+        def put_object(self, *, Body: Any, **_kwargs: object) -> dict[str, str]:
+            # Only a signal to the main thread interrupts its wait for the worker.
+            signal.pthread_kill(main_thread, signal.SIGTERM)
+            deadline = time.monotonic() + 10
+            try:
+                while time.monotonic() < deadline:
+                    Body.read(1)
+            except Exception:
+                stopped.set()
+                raise
+            return {}
+
+    writer = backup.S3ObjectWriter(backup_config(environ), client=EndlessClient())
+    with pytest.raises(SystemExit) as excinfo:
+        termination.run_until_signal(
+            lambda: writer.put_within(
+                path, "k.dump.age", sha_hex, md5_b64, timeout_s=10.0, stall_s=10.0
+            ),
+            cleanup=lambda: None,
+        )
+    assert excinfo.value.code == 143
+    assert stopped.wait(5.0)
+
+
+def test_a_signal_while_the_upload_thread_starts_abandons_the_upload(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha_hex, md5_b64, _ = _plain_and_digests(tmp_path)
+    connecting = threading.Event()
+    interrupted = threading.Event()
+    workers: list[threading.Thread] = []
+    requests: list[str] = []
+    real_start = threading.Thread.start
+
+    class RecordingClient:
+        def put_object(self, *, Key: str, **_kwargs: object) -> dict[str, str]:
+            requests.append(Key)
+            return {}
+
+        def close(self) -> None:
+            pass
+
+    def connect(*_args: object, **_kwargs: object) -> RecordingClient:
+        connecting.set()
+        assert interrupted.wait(5.0)
+        return RecordingClient()
+
+    def interrupted_start(thread: threading.Thread) -> None:
+        real_start(thread)
+        workers.append(thread)
+        assert connecting.wait(5.0)
+        raise SystemExit(143)
+
+    monkeypatch.setattr(backup, "build_s3_client", connect)
+    monkeypatch.setattr(threading.Thread, "start", interrupted_start)
+    writer = backup.S3ObjectWriter(backup_config(environ))
+    with pytest.raises(SystemExit):
+        writer.put_within(
+            path, "k.dump.age", sha_hex, md5_b64, timeout_s=10.0, stall_s=10.0
+        )
+    interrupted.set()
+    workers[0].join(5.0)
+    assert not workers[0].is_alive()
+    assert requests == []
+
+
+def test_a_writer_that_cannot_check_its_file_is_refused(tmp_path: Path) -> None:
+    writer = MemoryWriter()
+    with pytest.raises(BackupConfigError, match="cannot check"):
+        backup.upload_with_retries(
+            writer,
+            tmp_path / "f.age",
+            "k.age",
+            "0" * 64,
+            base64.b64encode(b"\x00" * 16).decode(),
+            backup.Budget(30.0),
+            expected_file=backup.FileIdentity(1, 2, 3),
+        )
+    assert writer.puts == []
+
+
+def test_s3_object_writer_closes_internally_built_clients(
+    environ: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, sha_hex, md5_b64, sha_b64 = _plain_and_digests(tmp_path)
+    closed = 0
+
+    class FakeClient:
+        def put_object(self, **_kwargs: object) -> dict[str, str]:
+            return {"ChecksumSHA256": sha_b64}
+
+        def close(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    def fake_build(*_args: object, **_kwargs: object) -> FakeClient:
+        return FakeClient()
+
+    monkeypatch.setattr(backup, "build_s3_client", fake_build)
+    writer = backup.S3ObjectWriter(backup_config(environ))
+    writer.put(path, "k1.dump.age", sha_hex, md5_b64)
+    writer.put_within(path, "k2.dump.age", sha_hex, md5_b64, timeout_s=5.0, stall_s=5.0)
+    assert closed == 2
+
+
+@pytest.mark.parametrize("bad_connect", [0.0, -1.0, float("nan"), float("inf")])
+def test_connect_timeout_s_rejects_non_positive_or_non_finite(
+    environ: dict[str, str], bad_connect: float
+) -> None:
+    cfg = backup_config(environ)
+    with pytest.raises(BackupConfigError, match="connect_timeout_s"):
+        backup.build_s3_client(cfg, connect_timeout_s=bad_connect)
+    with pytest.raises(BackupConfigError, match="connect_timeout_s"):
+        backup.S3ObjectWriter(cfg, connect_timeout_s=bad_connect)
+
+
+def test_connect_timeout_s_forwarded_and_clamped_by_timeout_s(
+    environ: dict[str, str],
+) -> None:
+    cfg = backup_config(environ)
+    writer = backup.S3ObjectWriter(cfg, connect_timeout_s=2.5)
+    with writer._connected(10.0) as client:
+        assert client._client_config.connect_timeout == 2.5
+        assert client._client_config.read_timeout == 10.0
+    with writer._connected(1.0) as clamped:
+        assert clamped._client_config.connect_timeout == 1.0
+        assert clamped._client_config.read_timeout == 1.0
+
+
 # --- client/server preflight -------------------------------------------------
 
 
@@ -1244,9 +1579,7 @@ def test_a_real_s3_writer_with_a_mismatched_echo_aborts_the_migration(
     stubber.activate()
     monkeypatch.setattr(backup, "_sleep", _no_sleep)
 
-    def stubbed_client(
-        _config: backup.BackupConfig, *, timeout_s: float | None = None
-    ) -> Any:
+    def stubbed_client(_config: backup.BackupConfig, **_: object) -> Any:
         return client
 
     monkeypatch.setattr(backup, "build_s3_client", stubbed_client)
@@ -1702,7 +2035,9 @@ def test_the_s3_writer_builds_its_client_with_the_stall_bound(
         def put_object(self, **_: Any) -> dict[str, Any]:
             return {"ChecksumSHA256": expected}
 
-    def build(_config: backup.BackupConfig, *, timeout_s: float | None = None) -> Any:
+    def build(
+        _config: backup.BackupConfig, *, timeout_s: float | None = None, **_: object
+    ) -> Any:
         requested.append(timeout_s)
         return Accepting()
 

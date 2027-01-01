@@ -4,18 +4,20 @@ Imported only by the backup path; the base package never needs ``pyrage``.
 """
 
 import base64
+import contextlib
 import errno
 import hashlib
 import importlib
 import os
 import re
 import stat
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from agent_director_db.backup_types import BackupConfigError, BackupNotConfigured
+from agent_director_db.termination import hold_signals, let_signals_in
 
 # pyrage is a compiled module without type stubs, so its attributes are untyped.
 _pyrage: Any = importlib.import_module("pyrage")
@@ -85,7 +87,10 @@ def recipient_fingerprint(recipient: str) -> str:
 
 
 class _HashingReader:
-    """A binary reader that hashes and counts everything read through it."""
+    """A binary reader that hashes and counts everything read through it.
+
+    Only for use inside ``hold_signals``: a stop signal ends the read.
+    """
 
     def __init__(self, source: BinaryIO) -> None:
         self._source = source
@@ -93,14 +98,18 @@ class _HashingReader:
         self.size = 0
 
     def read(self, size: int = -1, /) -> bytes:
-        chunk = self._source.read(size)
+        chunk = let_signals_in(lambda: self._source.read(size))
         self.sha256.update(chunk)
         self.size += len(chunk)
         return chunk
 
 
 class _HashingWriter:
-    """A binary writer that hashes and counts everything written through it."""
+    """A binary writer that hashes and counts everything written through it.
+
+    ``failure`` keeps the first error, because ``encrypt_io`` ignores one that is
+    raised while it drops its buffer, which is how it writes the last bytes.
+    """
 
     def __init__(self, sink: BinaryIO) -> None:
         self._sink = sink
@@ -108,17 +117,28 @@ class _HashingWriter:
         # MD5 is the S3 Content-MD5 wire format, not a security control.
         self.md5 = hashlib.md5(usedforsecurity=False)
         self.size = 0
+        self.failure: BaseException | None = None
 
     def write(self, data: bytes | bytearray | memoryview, /) -> int:
-        written = self._sink.write(data)
-        view = memoryview(data)[:written]
-        self.sha256.update(view)
-        self.md5.update(view)
-        self.size += written
-        return written
+        with self._recorded():
+            written = self._sink.write(data)
+            view = memoryview(data)[:written]
+            self.sha256.update(view)
+            self.md5.update(view)
+            self.size += written
+            return written
 
     def flush(self) -> None:
-        self._sink.flush()
+        with self._recorded():
+            self._sink.flush()
+
+    @contextlib.contextmanager
+    def _recorded(self) -> Generator[None]:
+        try:
+            yield
+        except BaseException as exc:
+            self.failure = self.failure or exc
+            raise
 
 
 def max_cipher_bytes(plain_bytes: int, recipients: Sequence[str]) -> int:
@@ -133,7 +153,7 @@ def max_cipher_bytes(plain_bytes: int, recipients: Sequence[str]) -> int:
     return plain_bytes + header + _AGE_TAG * (chunks + 1)
 
 
-def _open_regular_read(path: Path, *, dir_fd: int | None = None) -> int:
+def open_regular_read(path: Path, *, dir_fd: int | None = None) -> int:
     """Open ``path`` for reading without following symlinks or blocking on FIFOs."""
     target: Path | str = path.name if dir_fd is not None else path
     fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
@@ -164,7 +184,7 @@ def encrypt_file(
     if not parsed:
         raise BackupNotConfigured(RECIPIENTS_VARIABLE)
     cipher_target: Path | str = cipher.name if cipher_dir_fd is not None else cipher
-    with os.fdopen(_open_regular_read(plain, dir_fd=plain_dir_fd), "rb") as source:
+    with os.fdopen(open_regular_read(plain, dir_fd=plain_dir_fd), "rb") as source:
         cipher_fd = os.open(
             cipher_target,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -174,7 +194,16 @@ def encrypt_file(
         with os.fdopen(cipher_fd, "wb") as sink:
             reader = _HashingReader(source)
             writer = _HashingWriter(sink)
-            _pyrage.encrypt_io(reader, writer, parsed)
+            # A signal in the last write would be ignored as well, even before
+            # ``write`` can record it, so signals only end a read or this block.
+            with hold_signals():
+                try:
+                    _pyrage.encrypt_io(reader, writer, parsed)
+                finally:
+                    # Before a signal ends the block, and in place of the library's
+                    # own error, which has no ``errno``: the caller needs to know why.
+                    if writer.failure is not None:
+                        raise writer.failure
     digests = FileDigests(
         writer.sha256.hexdigest(), base64.b64encode(writer.md5.digest()).decode()
     )

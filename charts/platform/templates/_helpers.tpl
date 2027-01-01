@@ -53,9 +53,12 @@ app.kubernetes.io/instance: {{ .root.Release.Name | quote }}
 {{- define "platform.databaseCredential" -}}
 {{- printf "%s.%s.credentials.postgresql.acid.zalan.do" (.user | replace "_" "-") (include "platform.databaseName" .root) -}}
 {{- end -}}
-{{/* Credential Secret names for the flagless app and probe roles. Arg: root context. */}}
+{{/* Credential Secret names for the flagless app, worker and probe roles. Arg: root context. */}}
 {{- define "platform.databaseAppCredential" -}}
 {{- include "platform.databaseCredential" (dict "root" . "user" .Values.database.appUser) -}}
+{{- end -}}
+{{- define "platform.databaseWorkerCredential" -}}
+{{- include "platform.databaseCredential" (dict "root" . "user" .Values.database.workerUser) -}}
 {{- end -}}
 {{- define "platform.databaseProbeCredential" -}}
 {{- include "platform.databaseCredential" (dict "root" . "user" .Values.database.probeUser) -}}
@@ -324,6 +327,39 @@ each name comes from here. Arg: root context.
 {{- end -}}
 {{- define "platform.temporalOperatorServiceAccount" -}}
 {{- printf "%s-operator" (include "platform.temporalFullname" .) -}}
+{{- end -}}
+{{- define "platform.temporalGuardServiceAccount" -}}
+{{- printf "%s-guard" (include "platform.temporalFullname" .) -}}
+{{- end -}}
+{{/* HTTP probe port of the frontend's token guard sidecar. */}}
+{{- define "platform.temporalGuardPort" -}}8086{{- end -}}
+{{/* Shared emptyDir mount for the guard's fetched JWKS file and persisted state. */}}
+{{- define "platform.temporalTokenKeysPath" -}}/run/temporal-token-keys{{- end -}}
+{{/* Projected ServiceAccount token and cluster CA mount for the guard container only. */}}
+{{- define "platform.temporalGuardTokenPath" -}}/var/run/secrets/kubernetes.io/serviceaccount{{- end -}}
+{{/* CLI arguments for python -m temporal_access.token_guard. Arg: root context. */}}
+{{- define "platform.temporalGuardArgs" -}}
+{{- $rule := include "platform.temporalTokenRuleName" . -}}
+- --audience
+- {{ printf "%s/rule-check" (include "platform.temporalTokenAddress" .) | quote }}
+- --policy
+- {{ $rule | quote }}
+- --binding
+- {{ $rule | quote }}
+- --namespace
+- {{ .Release.Namespace | quote }}
+- --service-account
+- {{ include "platform.temporalGuardServiceAccount" . | quote }}
+- --keys-file
+- {{ printf "%s/jwks.json" (include "platform.temporalTokenKeysPath" .) | quote }}
+- --port
+- {{ include "platform.temporalGuardPort" . | quote }}
+- --api-server
+- "https://kubernetes.default.svc"
+- --token-file
+- {{ printf "%s/token" (include "platform.temporalGuardTokenPath" .) | quote }}
+- --ca-file
+- {{ printf "%s/ca.crt" (include "platform.temporalGuardTokenPath" .) | quote }}
 {{- end -}}
 {{/*
 Who may do what in Temporal, and the only place that says so: the lists of the rule and the pattern come from here.

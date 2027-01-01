@@ -379,11 +379,11 @@ _SCRUB_CASES: dict[str, tuple[str, str]] = {
         '{\\"url\\":\\"[removed]',
     ),
     "ruby-hash": (
-        '{:password => "a ' + _PW + '"}',
+        f'{{:{_PASSWORD} => "a {_PW}"}}',
         "{:password => [removed]",
     ),
     "ruby-hash-without-blanks": (
-        '{:password=>"a ' + _PW + '", :x=>1}',
+        f'{{:{_PASSWORD}=>"a {_PW}", :x=>1}}',
         "{:password=>[removed]",
     ),
     "compound-colon-without-a-blank": (f"db_password:{_PW}", "db_password:[removed]"),
@@ -695,7 +695,7 @@ _SCRUB_CASES: dict[str, tuple[str, str]] = {
         "[(b'x-api-key', [removed]",
     ),
     "name-and-value-fields": (
-        '{"name":"DB_PASSWORD","value":"' + _PW + '"}',
+        f'{{"name":"DB_{_PASSWORD.upper()}","value":"{_PW}"}}',
         '{"name":"DB_PASSWORD",[removed]',
     ),
     "name-and-value-in-a-line": (
@@ -2252,6 +2252,11 @@ _EVENT_TYPES = {
     "run.succeeded",
     "run.failed",
     "run.cancelled",
+    "run.paused",
+    "run.resumed",
+    "run.pause_expired",
+    "run.pause_cancelled",
+    "run.killed",
     "step.started",
     "step.succeeded",
     "step.failed",
@@ -2278,6 +2283,7 @@ _ERROR_CODES = {
     "history_lost",
     "terminated",
     "engine_error",
+    "killed",
 }
 
 
@@ -2291,7 +2297,7 @@ def test_the_event_types_and_error_codes_are_the_fixed_lists() -> None:
 def test_every_event_type_has_a_payload_model_and_the_mapping_is_read_only() -> None:
     names = {event: model.__name__ for event, model in RUN_EVENT_PAYLOADS.items()}
     assert names == {
-        event: event.value.title().replace(".", "") + "Payload"
+        event: re.sub(r"[._]", "", event.value.title()) + "Payload"
         for event in RunEventType
     }
     writable = cast("Any", RUN_EVENT_PAYLOADS)
@@ -2310,6 +2316,12 @@ _REF = {
     "id": "workflow-" + _ID_BODY,
     "version": 3,
 }
+_PAUSE: dict[str, object] = {"pause_id": "pause-a" + "1" * 23, "kind": "question"}
+_OBJECT_REF: dict[str, object] = {
+    "key": "runs/run-a" + "1" * 23 + "/pause-0",
+    "mac": _MAC,
+    "size": 7,
+}
 # Each example names every field that a dump writes, so it comes back unchanged.
 _EXAMPLES: dict[RunEventType, dict[str, object]] = {
     RunEventType.run_started: {"request_mac": _MAC, "definitions": [_REF]},
@@ -2321,6 +2333,14 @@ _EXAMPLES: dict[RunEventType, dict[str, object]] = {
     RunEventType.run_succeeded: {},
     RunEventType.run_failed: {"request_mac": _MAC, "error": _ERROR},
     RunEventType.run_cancelled: {"request_mac": _MAC},
+    RunEventType.run_paused: _PAUSE | {"prompt_ref": _OBJECT_REF},
+    RunEventType.run_resumed: _PAUSE
+    | {"verdict": "answered", "answer_ref": _OBJECT_REF},
+    RunEventType.run_pause_expired: _PAUSE,
+    RunEventType.run_pause_cancelled: _PAUSE,
+    RunEventType.run_killed: {
+        "error": {"code": "killed", "definitions": [], "nodes": ["a"]}
+    },
     RunEventType.step_started: {},
     RunEventType.step_succeeded: {"attempts": 2, "output_bytes": 10},
     RunEventType.step_failed: {"attempts": 0, "output_bytes": 0, "error": _ERROR},
@@ -2534,6 +2554,25 @@ def test_the_schema_states_the_limits_that_validators_enforce() -> None:
     assert (error["definitions"]["maxItems"], error["nodes"]["maxItems"]) == (20, 20)
     refused = RunRefusedPayload.model_json_schema()["properties"]
     assert refused["fields"]["uniqueItems"] is True
+    for model_cls, field in (
+        (run_events.RunPausedPayload, "prompt_ref"),
+        (run_events.RunResumedPayload, "answer_ref"),
+    ):
+        variants = model_cls.model_json_schema()["properties"][field]["anyOf"]
+        obj = next(v for v in variants if v.get("type") == "object")
+        assert obj["additionalProperties"] is False
+        assert obj["required"] == ["key", "mac", "size"]
+        assert (
+            obj["properties"]["key"]["pattern"] == run_events._RUN_OBJECT_KEY_RE.pattern
+        )
+        assert (
+            obj["properties"]["key"]["maxLength"] == run_events.RUN_OBJECT_KEY_MAX_LEN
+        )
+        assert (
+            obj["properties"]["mac"]["pattern"] == f"^{run_events._OBJECT_MAC.pattern}$"
+        )
+        assert obj["properties"]["size"]["minimum"] == 0
+        assert obj["properties"]["size"]["maximum"] == run_events.MAX_COUNT
 
 
 def test_an_error_keeps_the_first_twenty_definitions_and_nodes() -> None:
@@ -2650,7 +2689,7 @@ def test_a_reference_takes_only_ids_of_its_own_kind(kind: str, prefix: str) -> N
 # run.refused
 
 
-@pytest.mark.parametrize("code", list(RunErrorCode))
+@pytest.mark.parametrize("code", [c for c in RunErrorCode if c != RunErrorCode.killed])
 def test_fields_are_set_exactly_when_the_code_is_invalid_reference(
     code: RunErrorCode,
 ) -> None:
@@ -2738,6 +2777,9 @@ def test_a_refused_type_name_is_not_in_the_error() -> None:
         (RunEventType.step_failed, {"output_bytes": _MARKER}),
         (RunEventType.turn_finished, {"turn": _MARKER}),
         (RunEventType.step_started, {"extra": _MARKER}),
+        (RunEventType.run_paused, {"extra": _MARKER}),
+        (RunEventType.run_resumed, {"verdict": _MARKER}),
+        (RunEventType.run_killed, {"extra": _MARKER}),
     ],
     ids=repr,
 )

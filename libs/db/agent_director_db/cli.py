@@ -31,9 +31,15 @@ from agent_director_db.backup_types import (
     DEFAULT_CHECK_MAX_BYTES,
     DEFAULT_CHECK_TIMEOUT_S,
     DEFAULT_DUMP_TIMEOUT_S,
+    DEFAULT_UPLOAD_TIMEOUT_S,
     DEFAULT_VIKUNJA_DATABASE,
+    INSTALLATION_NAME,
+    BackupConfigError,
     BackupHook,
+    BackupNotConfigured,
     LazyBackupHook,
+    Tier,
+    UploadProof,
 )
 from agent_director_db.engine import create_sync
 from agent_director_db.locks import LockTimeout, transient_error
@@ -419,6 +425,15 @@ def _parse_name(value: str) -> str:
     return value
 
 
+def _parse_installation(value: str) -> str:
+    # Here, because ``dump_set`` empties the work folder before it reads a setting.
+    if re.fullmatch(INSTALLATION_NAME, value) is None:
+        raise argparse.ArgumentTypeError(
+            "expected 1 to 40 lowercase letters, digits or '-'"
+        )
+    return value
+
+
 def _cmd_vikunja_prepare(args: argparse.Namespace) -> int:
     def build_backup() -> BackupHook:
         # Imported here so runs that need no backup never load the ops extra.
@@ -541,6 +556,137 @@ def _cmd_backup_check(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _resolve_s3_connection_args(
+    args: argparse.Namespace,
+) -> tuple[str, str, Path | None]:
+    # Imported here so the other commands never load the ops extra.
+    from agent_director_db import backup
+
+    endpoint = args.endpoint or os.environ.get(backup.ENDPOINT_VARIABLE, "")
+    if not endpoint:
+        raise BackupNotConfigured(backup.ENDPOINT_VARIABLE)
+    region = (
+        args.region or os.environ.get(backup.REGION_VARIABLE) or backup.DEFAULT_REGION
+    )
+    ca_bundle_raw = args.ca_bundle or os.environ.get(backup.CA_BUNDLE_VARIABLE)
+    ca_bundle = Path(ca_bundle_raw) if ca_bundle_raw else None
+    return endpoint, region, ca_bundle
+
+
+def _cmd_backup_upload(args: argparse.Namespace) -> int:
+    # Imported here so the other commands never load the ops extra.
+    from agent_director_db import backup, backup_set, offsite
+
+    endpoint, region, ca_bundle = _resolve_s3_connection_args(args)
+    bucket = args.bucket or os.environ.get(backup.BUCKET_VARIABLE, "")
+    if not bucket:
+        raise BackupNotConfigured(backup.BUCKET_VARIABLE)
+    tier = Tier(args.tier)
+    monthly_bucket: str | None
+    if args.monthly_bucket is not None:
+        monthly_bucket = args.monthly_bucket
+    elif tier is Tier.DAILY:
+        monthly_bucket = os.environ.get(backup.MONTHLY_BUCKET_VARIABLE) or None
+    else:
+        monthly_bucket = None
+
+    env_proof = os.environ.get(backup.PROOF_VARIABLE)
+    if args.proof is not None:
+        proof = UploadProof(args.proof)
+    elif env_proof:
+        try:
+            proof = UploadProof(env_proof)
+        except ValueError:
+            raise BackupConfigError(
+                f"{backup.PROOF_VARIABLE} must be one of "
+                + ", ".join(mode.value for mode in UploadProof)
+            ) from None
+    else:
+        proof = offsite.B2_DEFAULT_PROFILE.proof
+
+    storage_class = (
+        args.storage_class
+        if args.storage_class is not None
+        else (os.environ.get(backup.STORAGE_CLASS_VARIABLE) or None)
+    )
+    profile = dataclasses.replace(
+        offsite.B2_DEFAULT_PROFILE,
+        proof=proof,
+        storage_class=storage_class,
+        timeout_s=args.timeout,
+    )
+    credentials = offsite.load_credentials(args.credentials)
+    monthly_credentials = (
+        offsite.load_credentials(args.monthly_credentials)
+        if args.monthly_credentials is not None
+        else None
+    )
+    config = offsite.OffsiteConfig(
+        endpoint=endpoint,
+        bucket=bucket,
+        credentials=credentials,
+        tier=tier,
+        region=region,
+        ca_bundle=ca_bundle,
+        monthly_bucket=monthly_bucket,
+        monthly_credentials=monthly_credentials,
+        profile=profile,
+    )
+    with backup_set.Folder(args.source) as source:
+        run_until_signal(
+            lambda: offsite.upload_set(source, config),
+            cleanup=lambda: None,
+        )
+    return EXIT_OK
+
+
+def _cmd_backup_probe_target(args: argparse.Namespace) -> int:
+    # Imported here so the other commands never load the ops extra.
+    from agent_director_db import offsite
+
+    endpoint, region, ca_bundle = _resolve_s3_connection_args(args)
+    credentials = offsite.load_credentials(args.credentials)
+    read_credentials = (
+        offsite.load_credentials(args.read_credentials)
+        if args.read_credentials is not None
+        else None
+    )
+    report = run_until_signal(
+        lambda: offsite.probe_target(
+            endpoint=endpoint,
+            bucket=args.bucket,
+            credentials=credentials,
+            read_credentials=read_credentials,
+            region=region,
+            ca_bundle=ca_bundle,
+            timeout_s=args.timeout,
+        ),
+        cleanup=lambda: None,
+    )
+    sys.stdout.write(json.dumps(dataclasses.asdict(report), indent=2, sort_keys=True))
+    sys.stdout.write("\n")
+    return EXIT_OK if report.passed else EXIT_ERROR
+
+
+def _add_s3_connection_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--endpoint",
+        metavar="URL",
+        help="S3 https:// endpoint URL (default: $DB_BACKUP_S3_ENDPOINT)",
+    )
+    parser.add_argument(
+        "--region",
+        metavar="REGION",
+        help="S3 signing region (default: $AWS_REGION or us-east-1)",
+    )
+    parser.add_argument(
+        "--ca-bundle",
+        metavar="PATH",
+        help="absolute path to a custom CA bundle (default: $AWS_CA_BUNDLE, "
+        "or the public CAs shipped with botocore when unset)",
+    )
+
+
 def _add_backup_parser(
     commands: "argparse._SubParsersAction[argparse.ArgumentParser]",
 ) -> None:
@@ -562,6 +708,7 @@ def _add_backup_parser(
     )
     dump.add_argument(
         "--installation",
+        type=_parse_installation,
         required=True,
         metavar="NAME",
         help="name of this installation: 1 to 40 lowercase letters, digits or '-'",
@@ -666,6 +813,111 @@ def _add_backup_parser(
         f"(default {DEFAULT_CHECK_TIMEOUT_S:g}); exits 1 on expiry",
     )
     check.set_defaults(handler=_cmd_backup_check, action="backup check")
+
+    upload = backup_commands.add_parser(
+        "upload",
+        help="verify a sealed backup folder and upload it to object storage; "
+        "needs no database",
+    )
+    upload.add_argument(
+        "--from",
+        dest="source",
+        type=_parse_folder,
+        required=True,
+        metavar="DIR",
+        help="the sealed folder 'backup seal' wrote (may be mounted read-only)",
+    )
+    upload.add_argument(
+        "--tier",
+        choices=tuple(tier.value for tier in Tier),
+        required=True,
+        help="retention tier; 'daily' also copies UTC days 1-3 to --monthly-bucket",
+    )
+    upload.add_argument(
+        "--credentials",
+        type=_parse_folder,
+        required=True,
+        metavar="DIR",
+        help="folder holding 'accessKey' and 'secretKey' for the primary bucket",
+    )
+    _add_s3_connection_arguments(upload)
+    upload.add_argument(
+        "--monthly-credentials",
+        type=_parse_folder,
+        metavar="DIR",
+        help="folder holding 'accessKey' and 'secretKey' for the monthly bucket "
+        "(required on every 'daily' run)",
+    )
+    upload.add_argument(
+        "--bucket",
+        metavar="NAME",
+        help="destination bucket name (default: $DB_BACKUP_BUCKET)",
+    )
+    upload.add_argument(
+        "--monthly-bucket",
+        metavar="NAME",
+        help="monthly destination bucket name (default: $DB_BACKUP_MONTHLY_BUCKET; "
+        "required on every 'daily' run)",
+    )
+    upload.add_argument(
+        "--proof",
+        choices=tuple(mode.value for mode in UploadProof),
+        help="upload verification mode (default: $DB_BACKUP_OFFSITE_PROOF or "
+        "the B2 profile default)",
+    )
+    upload.add_argument(
+        "--storage-class",
+        metavar="CLASS",
+        help="optional S3 StorageClass (default: $DB_BACKUP_OFFSITE_STORAGE_CLASS)",
+    )
+    upload.add_argument(
+        "--timeout",
+        type=_parse_positive_seconds,
+        default=DEFAULT_UPLOAD_TIMEOUT_S,
+        metavar="SECONDS",
+        help="one time budget shared by all files and targets "
+        f"(default {DEFAULT_UPLOAD_TIMEOUT_S:g}); exits 1 on expiry",
+    )
+    upload.set_defaults(handler=_cmd_backup_upload, action="backup upload")
+
+    probe = backup_commands.add_parser(
+        "probe-target",
+        help="measure an S3 target's checksum, ETag, If-None-Match, versioning, "
+        "write-key permissions and Object Lock against a throwaway bucket",
+    )
+    probe.add_argument(
+        "--credentials",
+        type=_parse_folder,
+        required=True,
+        metavar="DIR",
+        help="folder holding 'accessKey' and 'secretKey' for the write-only key",
+    )
+    _add_s3_connection_arguments(probe)
+    probe.add_argument(
+        "--read-credentials",
+        type=_parse_folder,
+        metavar="DIR",
+        help="folder holding 'accessKey' and 'secretKey' for a read key to verify "
+        "the original object version survived overwrite/delete and carries "
+        "compliance-mode Object Lock; without it the probe cannot pass",
+    )
+    probe.add_argument(
+        "--bucket",
+        required=True,
+        metavar="NAME",
+        help="throwaway bucket name (required explicitly; never falls back to "
+        "$DB_BACKUP_BUCKET)",
+    )
+    probe.add_argument(
+        "--timeout",
+        type=_parse_positive_seconds,
+        default=DEFAULT_UPLOAD_TIMEOUT_S,
+        metavar="SECONDS",
+        help="time budget checked before each probe request; also limits each of its "
+        "socket operations, so a server that trickles can take longer "
+        f"(default {DEFAULT_UPLOAD_TIMEOUT_S:g}); exits 1 on expiry",
+    )
+    probe.set_defaults(handler=_cmd_backup_probe_target, action="backup probe-target")
 
 
 def build_parser() -> argparse.ArgumentParser:

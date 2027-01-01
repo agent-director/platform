@@ -27,6 +27,9 @@
         "^default",
         "pythonWorkspace",
         "{workspaceRoot}/conftest.py",
+        "{workspaceRoot}/libs/db/tests/pg_plugin.py",
+        "{workspaceRoot}/libs/db/postgres-test-image.txt",
+        "{workspaceRoot}/apps/sandbox-exec/tests/unit/fixtures/command_results.json",
         "{projectRoot}/README.md"
       ]
     }

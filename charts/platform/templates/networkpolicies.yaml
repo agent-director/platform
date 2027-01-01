@@ -80,19 +80,12 @@ spec:
     matchLabels:
       {{- include "platform.selectorLabels" (dict "root" . "component" "unified-api") | nindent 6 }}
   policyTypes: [Ingress, Egress]
-  {{- if or .Values.caddyTailscale.enabled .Values.workers.enabled }}
+  {{- if .Values.caddyTailscale.enabled }}
   ingress:
     - from:
-        {{- if .Values.caddyTailscale.enabled }}
         - podSelector:
             matchLabels:
               {{- include "platform.selectorLabels" (dict "root" . "component" "caddy-tailscale") | nindent 14 }}
-        {{- end }}
-        {{- if .Values.workers.enabled }}
-        - podSelector:
-            matchLabels:
-              {{- include "platform.selectorLabels" (dict "root" . "component" "workers") | nindent 14 }}
-        {{- end }}
       ports:
         - protocol: TCP
           port: {{ include "platform.port" (dict "root" . "component" "unifiedApi") }}
@@ -276,6 +269,28 @@ spec:
           port: {{ include "platform.temporalPort" . }}
   egress: []
 {{- end }}
+---
+# Allows the frontend pod's token-guard sidecar to reach the Kubernetes API server endpoints.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "platform.resourceName" (dict "root" . "component" "temporal-guard-netpol") }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "platform.temporalLabels" (dict "root" . "component" "frontend") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        {{- range $cidr := .Values.networkPolicy.kubeApiServer.cidrs }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.kubeApiServer.port | default 6443 }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

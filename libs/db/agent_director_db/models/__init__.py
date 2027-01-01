@@ -12,6 +12,7 @@ from agent_director_db.models import (
     risk,
     runs,
     spec,
+    tools,
 )
 
 __all__ = [
@@ -26,4 +27,5 @@ __all__ = [
     "risk",
     "runs",
     "spec",
+    "tools",
 ]

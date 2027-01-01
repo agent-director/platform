@@ -13,8 +13,10 @@ cannot fit fails with a clear error instead of a pod eviction.
 """
 
 import base64
+import contextlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -23,11 +25,11 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, BinaryIO, Protocol
+from typing import Any, BinaryIO, NamedTuple, Protocol, Self
 from urllib.parse import urlsplit
 
 from sqlalchemy import Connection
@@ -43,6 +45,7 @@ from agent_director_db.backup_types import (
     BackupUploadError,
     BackupVerificationError,
     DumpBlockedError,
+    UploadProof,
 )
 from agent_director_db.engine import create_sync, effective_sslmode
 from agent_director_db.locks import SERVER_KEEPALIVES
@@ -62,12 +65,17 @@ SECRET_KEY_VARIABLE = "AWS_SECRET_ACCESS_KEY"
 REGION_VARIABLE = "AWS_REGION"
 SCRATCH_LIMIT_VARIABLE = "DB_BACKUP_SCRATCH_LIMIT_BYTES"
 REUSE_RECEIPT_VARIABLE = "DB_BACKUP_REUSE_POD_RECEIPT"
+MONTHLY_BUCKET_VARIABLE = "DB_BACKUP_MONTHLY_BUCKET"
+PROOF_VARIABLE = "DB_BACKUP_OFFSITE_PROOF"
+STORAGE_CLASS_VARIABLE = "DB_BACKUP_OFFSITE_STORAGE_CLASS"
 DEFAULT_REGION = "us-east-1"
+DEFAULT_CONNECT_TIMEOUT_S = 10.0
 RECEIPT_FILE = "receipt.json"
 UPLOAD_ATTEMPTS = 3
 UPLOAD_BACKOFF_S = 1.0
 
 MAX_SINGLE_PUT_BYTES = 5 * 1024**3
+_STORAGE_CLASS_PATTERN = re.compile(r"^[\x21-\x7e]+$")
 DUMP_ARGS = ("--format=custom", "--schema=public")
 ZSTD_ARGS = ("--compress=zstd:3",)
 SNAPSHOT_LOCK_WAIT_MS = 10_000
@@ -94,6 +102,40 @@ _RELATION_BYTES = (
 _logger = logging.getLogger("agent_director_db.backup")
 
 
+class S3Target(Protocol):
+    """Minimal connection settings needed to build an S3 client."""
+
+    @property
+    def endpoint(self) -> str: ...
+
+    @property
+    def ca_bundle(self) -> Path | None: ...
+
+    @property
+    def bucket(self) -> str: ...
+
+    @property
+    def access_key_id(self) -> str: ...
+
+    @property
+    def secret_access_key(self) -> str: ...
+
+    @property
+    def region(self) -> str: ...
+
+
+@dataclass(frozen=True)
+class S3ConnectionConfig:
+    """Connection settings for an S3 target. Both keys are hidden from ``repr``."""
+
+    endpoint: str
+    bucket: str
+    access_key_id: str = field(repr=False)
+    secret_access_key: str = field(repr=False)
+    region: str = DEFAULT_REGION
+    ca_bundle: Path | None = None
+
+
 @dataclass(frozen=True)
 class BackupConfig:
     """Validated backup settings. The secret key never appears in ``repr``."""
@@ -110,12 +152,12 @@ class BackupConfig:
     @classmethod
     def from_environment(cls, environ: Mapping[str, str]) -> "BackupConfig":
         """Read and validate the settings; failures name the variable, never its value."""
-        endpoint = _validate_endpoint(_required(environ, ENDPOINT_VARIABLE))
-        ca_bundle = _validate_ca_bundle(_required(environ, CA_BUNDLE_VARIABLE))
+        endpoint = validate_endpoint(_required(environ, ENDPOINT_VARIABLE))
+        ca_bundle = validate_ca_bundle(_required(environ, CA_BUNDLE_VARIABLE))
         recipients = backup_crypto.parse_recipients(
             environ.get(RECIPIENTS_VARIABLE, "")
         )
-        bucket = _validate_bucket(_required(environ, BUCKET_VARIABLE))
+        bucket = validate_bucket(_required(environ, BUCKET_VARIABLE))
         scratch = _validate_scratch(_required(environ, SCRATCH_VARIABLE))
         return cls(
             endpoint=endpoint,
@@ -136,7 +178,7 @@ def _required(environ: Mapping[str, str], name: str) -> str:
     return value
 
 
-def _validate_endpoint(value: str) -> str:
+def validate_endpoint(value: str) -> str:
     if any(char.isspace() for char in value) or "?" in value or "#" in value:
         raise BackupConfigError(
             f"{ENDPOINT_VARIABLE} must not contain whitespace, '?' or '#'"
@@ -161,7 +203,7 @@ def _validate_endpoint(value: str) -> str:
     return value.rstrip("/")
 
 
-def _validate_ca_bundle(value: str) -> Path:
+def validate_ca_bundle(value: str) -> Path:
     path = Path(value)
     if not path.is_absolute():
         raise BackupConfigError(f"{CA_BUNDLE_VARIABLE} must be an absolute path")
@@ -170,13 +212,21 @@ def _validate_ca_bundle(value: str) -> Path:
     return path
 
 
-def _validate_bucket(value: str) -> str:
+def validate_bucket(value: str, *, label: str = BUCKET_VARIABLE) -> str:
     if (
         not _BUCKET_PATTERN.fullmatch(value)
         or ".." in value
         or _IPV4_PATTERN.fullmatch(value)
     ):
-        raise BackupConfigError(f"{BUCKET_VARIABLE} is not a valid S3 bucket name")
+        raise BackupConfigError(f"{label} is not a valid S3 bucket name")
+    return value
+
+
+def validate_storage_class(value: str) -> str:
+    if not _STORAGE_CLASS_PATTERN.fullmatch(value):
+        raise BackupConfigError(
+            "storage_class must be a non-empty printable ASCII token without whitespace"
+        )
     return value
 
 
@@ -200,24 +250,42 @@ class ObjectWriter(Protocol):
         ...
 
 
-def build_s3_client(config: BackupConfig, *, timeout_s: float | None = None) -> Any:
+def require_positive_finite(value: float, label: str) -> None:
+    if not math.isfinite(value) or value <= 0:
+        raise BackupConfigError(f"{label} must be a positive finite number")
+
+
+def build_s3_client(
+    config: S3Target,
+    *,
+    timeout_s: float | None = None,
+    connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S,
+) -> Any:
     """A path-style S3 client with explicit credentials and verified TLS.
 
     Without ``timeout_s`` the client retries up to three times with generous
-    timeouts. With it the client makes exactly one attempt and both its connect
-    and read timeouts (each one socket operation) stay within ``timeout_s``, so
-    the caller owns the retries and the deadline.
+    timeouts. With it the client makes one attempt and both its connect and read
+    timeouts (each one socket operation) stay within ``timeout_s``, so the caller
+    owns the retries and the deadline. Only after a wrong-region reply does
+    botocore itself send the request once more, and it may ask for the region with
+    ``HeadBucket`` first. The connect timeout also limits each write of a request
+    body, the read timeout only the wait for the answer. Without ``ca_bundle`` botocore
+    trusts the public authorities it ships with (certifi), not the operating
+    system's store.
     """
     import boto3
     from botocore.config import Config
 
+    require_positive_finite(connect_timeout_s, "connect_timeout_s")
     retries: Any = {"mode": "standard"}
     if timeout_s is None:
         retries["max_attempts"] = 3
-        connect, read = 10.0, 600.0
+        connect, read = connect_timeout_s, 600.0
     else:
+        require_positive_finite(timeout_s, "timeout_s")
         retries["total_max_attempts"] = 1
-        connect, read = min(10.0, timeout_s), timeout_s
+        connect, read = min(connect_timeout_s, timeout_s), timeout_s
+    verify: str | bool = str(config.ca_bundle) if config.ca_bundle is not None else True
     session = boto3.session.Session(
         aws_access_key_id=config.access_key_id,
         aws_secret_access_key=config.secret_access_key,
@@ -226,7 +294,7 @@ def build_s3_client(config: BackupConfig, *, timeout_s: float | None = None) -> 
     return session.client(
         "s3",
         endpoint_url=config.endpoint,
-        verify=str(config.ca_bundle),
+        verify=verify,
         config=Config(
             request_checksum_calculation="when_required",
             response_checksum_validation="when_required",
@@ -258,22 +326,155 @@ class _AbandonableBody:
         return getattr(self._handle, name)
 
 
+class _LocalUploadError(BackupUploadError):
+    """Non-retryable local file validation failure before any S3 request."""
+
+
+class _UnconfirmedUploadError(BackupUploadError):
+    """The server took the upload, but its answer does not prove what it stored."""
+
+
+class FileIdentity(NamedTuple):
+    """Tells whether a path still names the file that was verified."""
+
+    device: int
+    inode: int
+    size: int
+
+    @classmethod
+    def of(cls, info: os.stat_result) -> Self:
+        return cls(info.st_dev, info.st_ino, info.st_size)
+
+
+def close_client(client: Any) -> None:
+    close = getattr(client, "close", None)
+    if callable(close):
+        close()
+
+
+def etag_matches_md5(etag: Any, expected_hex: str) -> bool:
+    """Return True when ``etag`` is a single-part ETag matching ``expected_hex``."""
+    if not isinstance(etag, str):
+        return False
+    unquoted = (
+        etag[1:-1] if len(etag) >= 2 and etag[0] == '"' and etag[-1] == '"' else etag
+    )
+    return unquoted.lower() == expected_hex
+
+
+def _verify_etag_md5(key: str, response: Mapping[str, Any], md5_b64: str) -> None:
+    expected_hex = base64.b64decode(md5_b64, validate=True).hex()
+    etag = response.get("ETag")
+    if not isinstance(etag, str):
+        raise _UnconfirmedUploadError(
+            f"upload of {key} was not confirmed: the server did not return an ETag"
+        )
+    if not etag_matches_md5(etag, expected_hex):
+        raise _UnconfirmedUploadError(
+            f"upload of {key} was not confirmed: the server ETag did not match "
+            "the MD5 digest that was sent"
+        )
+
+
+def _open_upload_handle(
+    path: Path,
+    key: str,
+    *,
+    dir_fd: int | None = None,
+    expected_file: FileIdentity | None = None,
+    max_single_put_bytes: int | None = None,
+) -> tuple[BinaryIO, int]:
+    """Open and validate the local ciphertext file before starting an S3 request."""
+    try:
+        handle = os.fdopen(backup_crypto.open_regular_read(path, dir_fd=dir_fd), "rb")
+    except OSError as exc:
+        raise _LocalUploadError(
+            f"upload of {key} failed: cannot read the file: {exc.strerror}"
+        ) from None
+    try:
+        found = FileIdentity.of(os.fstat(handle.fileno()))
+        if expected_file is not None and found != expected_file:
+            raise _LocalUploadError(
+                f"upload of {key} failed: file changed after verification"
+            )
+        limit = (
+            MAX_SINGLE_PUT_BYTES
+            if max_single_put_bytes is None
+            else max_single_put_bytes
+        )
+        if found.size > limit:
+            raise _LocalUploadError(
+                f"{key} is {found.size} bytes, above the "
+                f"{limit} byte single-request upload limit"
+            )
+    except BaseException:
+        handle.close()
+        raise
+    return handle, found.size
+
+
 class S3ObjectWriter:
     """Single-request ``PutObject`` of the open file; never a managed transfer.
 
-    Success requires a 2xx response that echoes our SHA-256 checksum. The
-    ``Content-MD5`` header, computed in the same read pass, lets the server
-    reject a corrupted body as well. The writer never lists, heads or reads.
+    The verification mode is controlled by ``proof``:
+    - ``SHA256_ECHO`` (default): sends ``Content-MD5`` and ``ChecksumSHA256`` and
+      requires the server to echo ``ChecksumSHA256``.
+    - ``ETAG_MD5``: sends ``Content-MD5`` only and requires the server ``ETag``
+      (optionally wrapped in one pair of double quotes) to equal the lowercase hex
+      MD5 digest (multipart ETags with ``-`` are refused).
+    - ``CONTENT_MD5_ONLY``: sends ``Content-MD5`` only and accepts any 2xx response.
+
+    The writer itself never lists, heads or reads (see ``build_s3_client`` for
+    what botocore does after a wrong-region reply).
     """
 
-    def __init__(self, config: BackupConfig, client: Any | None = None) -> None:
+    def __init__(
+        self,
+        config: S3Target,
+        client: Any | None = None,
+        *,
+        proof: UploadProof = UploadProof.SHA256_ECHO,
+        storage_class: str | None = None,
+        max_single_put_bytes: int | None = None,
+        connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S,
+    ) -> None:
+        if max_single_put_bytes is not None and max_single_put_bytes <= 0:
+            raise BackupConfigError("max_single_put_bytes must be positive")
+        if storage_class is not None:
+            storage_class = validate_storage_class(storage_class)
+        require_positive_finite(connect_timeout_s, "connect_timeout_s")
         self._config = config
         self._bucket = config.bucket
         self._client = client
+        self._proof = UploadProof(proof)
+        self._storage_class = storage_class
+        self._max_single_put_bytes = max_single_put_bytes
+        self._connect_timeout_s = connect_timeout_s
+
+    @contextlib.contextmanager
+    def _connected(self, timeout_s: float | None = None) -> Generator[Any]:
+        """The injected client, or a new one that is closed afterwards."""
+        if self._client is not None:
+            yield self._client
+            return
+        client = build_s3_client(
+            self._config,
+            timeout_s=timeout_s,
+            connect_timeout_s=self._connect_timeout_s,
+        )
+        try:
+            yield client
+        finally:
+            close_client(client)
 
     def put(self, path: Path, key: str, sha256_hex: str, md5_b64: str) -> None:
-        client = self._client or build_s3_client(self._config)
-        self._put(client, path, key, sha256_hex, md5_b64, threading.Event())
+        handle, size = _open_upload_handle(
+            path, key, max_single_put_bytes=self._max_single_put_bytes
+        )
+        with handle, self._connected() as client:
+            self._put_handle(
+                client, handle, size, key, sha256_hex, md5_b64, threading.Event()
+            )
 
     def put_within(
         self,
@@ -284,32 +485,60 @@ class S3ObjectWriter:
         *,
         timeout_s: float,
         stall_s: float,
+        dir_fd: int | None = None,
+        expected_file: FileIdentity | None = None,
     ) -> None:
         """One attempt that the caller stops waiting for after ``timeout_s`` seconds.
 
-        ``stall_s`` bounds each socket operation, so an attempt that makes no
-        progress fails after ``stall_s`` and leaves time for another one. The
-        attempt itself runs on a worker thread: when ``timeout_s`` passes the
-        caller raises ``BackupTimeoutError`` however slowly the server was
-        accepting bytes, and a worker that is still sending the body stops at
-        its next read of the file. A worker that has already sent the whole
-        body cannot be stopped, so the server may still store the object after
+        An attempt that makes no progress fails early and leaves time for another
+        one: after the connect timeout, or ``stall_s`` if that is shorter, when the
+        server takes no more of the body, and after ``stall_s`` when its answer
+        does not come. The local file is opened and validated synchronously
+        before starting the worker thread so ``dir_fd`` is never accessed after
+        the caller unwinds.
+        The S3 upload itself (including client construction when no client was
+        injected) runs on a worker thread: when ``timeout_s`` passes the caller
+        raises ``BackupTimeoutError`` however slowly the server was accepting
+        bytes, and a worker that is still sending the body stops at its next
+        read of the file. A worker that has already sent the whole body cannot
+        be stopped, so the server may still store the object after
         ``BackupTimeoutError``. The backup fails and no receipt is written, but
         an encrypted object that nothing refers to can remain in the bucket.
         """
-        client = self._client or build_s3_client(self._config, timeout_s=stall_s)
+        handle, size = _open_upload_handle(
+            path,
+            key,
+            dir_fd=dir_fd,
+            expected_file=expected_file,
+            max_single_put_bytes=self._max_single_put_bytes,
+        )
         abandoned = threading.Event()
-        failures: list[Exception] = []
+        failures: list[BaseException] = []
 
         def attempt() -> None:
             try:
-                self._put(client, path, key, sha256_hex, md5_b64, abandoned)
-            except Exception as exc:  # noqa: BLE001 -- handed to the caller, which raises it
+                with handle, self._connected(stall_s) as client:
+                    if abandoned.is_set():
+                        raise _Abandoned
+                    self._put_handle(
+                        client, handle, size, key, sha256_hex, md5_b64, abandoned
+                    )
+            except BaseException as exc:  # noqa: BLE001 -- handed to the caller, which raises it
                 failures.append(exc)
 
         worker = threading.Thread(target=attempt, name="backup-upload", daemon=True)
-        worker.start()
-        worker.join(timeout_s)
+        try:
+            worker.start()
+        except BaseException:
+            # A signal can end ``start`` when the worker already runs.
+            abandoned.set()
+            handle.close()
+            raise
+        try:
+            worker.join(timeout_s)
+        except BaseException:
+            abandoned.set()
+            raise
         if worker.is_alive():
             abandoned.set()
             raise BackupTimeoutError(
@@ -319,10 +548,29 @@ class S3ObjectWriter:
         if failures:
             raise failures[0]
 
-    def _put(
+    def _verify_put_response(
+        self,
+        key: str,
+        response: Mapping[str, Any],
+        expected_sha256: str | None,
+        md5_b64: str,
+    ) -> None:
+        # botocore raises ClientError for every non-2xx response, so reaching
+        # this point means 2xx; verify according to the configured proof mode.
+        if self._proof is UploadProof.SHA256_ECHO:
+            if response.get("ChecksumSHA256") != expected_sha256:
+                raise _UnconfirmedUploadError(
+                    f"upload of {key} was not confirmed: the server did not echo the "
+                    "SHA-256 checksum that was sent"
+                )
+        elif self._proof is UploadProof.ETAG_MD5:
+            _verify_etag_md5(key, response, md5_b64)
+
+    def _put_handle(
         self,
         client: Any,
-        path: Path,
+        handle: BinaryIO,
+        size: int,
         key: str,
         sha256_hex: str,
         md5_b64: str,
@@ -330,23 +578,26 @@ class S3ObjectWriter:
     ) -> None:
         from botocore.exceptions import BotoCoreError, ClientError
 
-        size = path.stat().st_size
-        if size > MAX_SINGLE_PUT_BYTES:
-            raise BackupUploadError(
-                f"the dump is {size} bytes, above the {MAX_SINGLE_PUT_BYTES} byte "
-                "single-request upload limit"
+        expected_sha256: str | None = None
+        if self._proof is UploadProof.SHA256_ECHO:
+            expected_sha256 = base64.b64encode(bytes.fromhex(sha256_hex)).decode(
+                "ascii"
             )
-        expected = base64.b64encode(bytes.fromhex(sha256_hex)).decode("ascii")
+
+        request: dict[str, Any] = {
+            "Bucket": self._bucket,
+            "Key": key,
+            "ContentLength": size,
+            "ContentMD5": md5_b64,
+            "Body": _AbandonableBody(handle, abandoned),
+        }
+        if expected_sha256 is not None:
+            request["ChecksumSHA256"] = expected_sha256
+        if self._storage_class is not None:
+            request["StorageClass"] = self._storage_class
+
         try:
-            with path.open("rb") as handle:
-                response = client.put_object(
-                    Bucket=self._bucket,
-                    Key=key,
-                    Body=_AbandonableBody(handle, abandoned),
-                    ContentLength=size,
-                    ContentMD5=md5_b64,
-                    ChecksumSHA256=expected,
-                )
+            response = client.put_object(**request)
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code", "unknown")
             raise BackupUploadError(f"upload of {key} was refused: {code}") from None
@@ -354,13 +605,78 @@ class S3ObjectWriter:
             raise BackupUploadError(
                 f"upload of {key} failed: {type(exc).__name__}"
             ) from None
-        # botocore raises ClientError for every non-2xx response, so reaching this
-        # point means 2xx; that alone is never trusted.
-        if response.get("ChecksumSHA256") != expected:
-            raise BackupUploadError(
-                f"upload of {key} was not confirmed: the server did not echo the "
-                "SHA-256 checksum that was sent"
+        self._verify_put_response(key, response, expected_sha256, md5_b64)
+
+
+def upload_with_retries(
+    writer: ObjectWriter,
+    cipher: Path,
+    key: str,
+    sha256_hex: str,
+    md5_b64: str,
+    budget: "Budget",
+    *,
+    attempts: int = UPLOAD_ATTEMPTS,
+    backoff_s: float = UPLOAD_BACKOFF_S,
+    dir_fd: int | None = None,
+    expected_file: FileIdentity | None = None,
+    retry_unconfirmed: bool = True,
+) -> None:
+    """At most ``attempts`` single attempts, all inside ``budget``.
+
+    A writer that offers ``put_within`` gets, for each attempt, what is left
+    of the budget as a hard limit and an equal share of it (``left`` over the
+    attempts still to make) as the limit on the wait for an answer; while it
+    sends, the shorter connect timeout applies. An attempt that stalls therefore
+    fails with time left for the next one, and an attempt that is still sending
+    when the budget ends is abandoned. An attempt that has sent its whole body by
+    then can still be stored (see ``put_within``).
+
+    Without ``retry_unconfirmed`` an upload that the server took but did not
+    prove ends the run at once. In a bucket with Object Lock each further try
+    would store another copy that nobody can delete.
+    """
+    if attempts < 1:
+        raise BackupConfigError("upload attempts must be at least 1")
+    put_within = getattr(writer, "put_within", None)
+    extra: dict[str, Any] = {}
+    if dir_fd is not None or expected_file is not None:
+        if put_within is None:
+            raise BackupConfigError("this writer cannot check the file it sends")
+        extra = {"dir_fd": dir_fd, "expected_file": expected_file}
+    failure: BackupUploadError | None = None
+    for attempt in range(attempts):
+        if attempt:
+            _sleep(min(backoff_s * attempt, budget.remaining("a retry")))
+        left = budget.remaining("the upload")
+        try:
+            if put_within is not None:
+                put_within(
+                    cipher,
+                    key,
+                    sha256_hex,
+                    md5_b64,
+                    timeout_s=left,
+                    stall_s=left / (attempts - attempt),
+                    **extra,
+                )
+            else:
+                writer.put(cipher, key, sha256_hex, md5_b64)
+            return
+        except _LocalUploadError:
+            raise
+        except BackupUploadError as exc:
+            if isinstance(exc, _UnconfirmedUploadError) and not retry_unconfirmed:
+                raise
+            failure = exc
+            _logger.warning(
+                "upload attempt %d of %d failed: %s",
+                attempt + 1,
+                attempts,
+                exc,
             )
+    assert failure is not None
+    raise failure
 
 
 def _first_line(text: str) -> str:
@@ -773,48 +1089,6 @@ class PgDumpBackup:
                 "could not record the backup receipt: %s", type(exc).__name__
             )
 
-    def _upload(
-        self, cipher: Path, key: str, sha256_hex: str, md5_b64: str, budget: Budget
-    ) -> None:
-        """At most ``UPLOAD_ATTEMPTS`` single attempts, all inside the budget.
-
-        A writer that offers ``put_within`` gets, for each attempt, what is left
-        of the budget as a hard limit and an equal share of it (``left`` over the
-        attempts still to make) as the limit on a stall. An attempt that stalls
-        therefore fails with time left for the next one, and an attempt that is
-        still sending when the budget ends is abandoned. An attempt that has
-        sent its whole body by then can still be stored (see ``put_within``).
-        """
-        put_within = getattr(self._writer, "put_within", None)
-        failure: BackupUploadError | None = None
-        for attempt in range(UPLOAD_ATTEMPTS):
-            if attempt:
-                _sleep(min(UPLOAD_BACKOFF_S * attempt, budget.remaining("a retry")))
-            left = budget.remaining("the upload")
-            try:
-                if put_within is not None:
-                    put_within(
-                        cipher,
-                        key,
-                        sha256_hex,
-                        md5_b64,
-                        timeout_s=left,
-                        stall_s=left / (UPLOAD_ATTEMPTS - attempt),
-                    )
-                else:
-                    self._writer.put(cipher, key, sha256_hex, md5_b64)
-                return
-            except BackupUploadError as exc:
-                failure = exc
-                _logger.warning(
-                    "upload attempt %d of %d failed: %s",
-                    attempt + 1,
-                    UPLOAD_ATTEMPTS,
-                    exc,
-                )
-        assert failure is not None
-        raise failure
-
     def _backup(
         self,
         pg_dump: str,
@@ -842,7 +1116,9 @@ class PgDumpBackup:
             f"{database}/{from_rev}_to_{to_rev}/"
             f"{stamp}-{digests.sha256_hex[:12]}.dump.age"
         )
-        self._upload(cipher, key, digests.sha256_hex, digests.md5_b64, budget)
+        upload_with_retries(
+            self._writer, cipher, key, digests.sha256_hex, digests.md5_b64, budget
+        )
         receipt = BackupReceipt(
             key=key,
             cipher_sha256=digests.sha256_hex,

@@ -1,5 +1,7 @@
 """The ``director-db`` console script: exit codes, redaction, and revision creation."""
 
+import dataclasses
+import json
 import os
 import secrets
 import subprocess
@@ -124,6 +126,8 @@ def test_heads_and_help_open_no_database_connection() -> None:
         ["backup", "dump", "--help"],
         ["backup", "seal", "--help"],
         ["backup", "check", "--help"],
+        ["backup", "upload", "--help"],
+        ["backup", "probe-target", "--help"],
         ["vikunja", "--help"],
         ["vikunja", "prepare", "--help"],
         ["vikunja", "provision", "--help"],
@@ -353,6 +357,8 @@ def test_heads_and_help_never_create_an_engine(
         ["backup", "dump", "--help"],
         ["backup", "seal", "--help"],
         ["backup", "check", "--help"],
+        ["backup", "upload", "--help"],
+        ["backup", "probe-target", "--help"],
         ["vikunja", "--help"],
         ["vikunja", "prepare", "--help"],
         ["vikunja", "provision", "--help"],
@@ -541,6 +547,25 @@ def test_backup_invalid_arguments_exit_2(args: list[str]) -> None:
     assert excinfo.value.code == 2
 
 
+@pytest.mark.parametrize("name", ["Bad Name", "", "Home", "a" * 41, "a/b", "home\n"])
+def test_backup_dump_with_a_bad_installation_name_keeps_the_work_folder(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    files = {"platform.dump": b"PGDMP", "vikunja.dump": b"PGDMP", "facts.json": b"{}"}
+    for file, content in files.items():
+        (tmp_path / file).write_bytes(content)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(
+            [
+                *("backup", "dump", "--work", str(tmp_path)),
+                *("--installation", name, "--no-vikunja"),
+            ]
+        )
+    assert excinfo.value.code == 2
+    assert "argument --installation: expected 1 to 40" in capsys.readouterr().err
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == files
+
+
 @pytest.mark.parametrize("option", ["--lock-timeout", "--dump-timeout"])
 @pytest.mark.parametrize("value", ["inf", "nan", "-1"])
 def test_backup_dump_always_has_a_time_limit(option: str, value: str) -> None:
@@ -677,3 +702,365 @@ def test_write_stderr_suppresses_broken_pipe() -> None:
         text=True,
     )
     assert result.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["upload"],
+        ["upload", "--from", "/s", "--tier", "invalid", "--credentials", "/c"],
+        ["upload", "--from", "/s", "--tier", "recent"],
+        [
+            "upload",
+            "--from",
+            "/s",
+            "--tier",
+            "recent",
+            "--credentials",
+            "/c",
+            "--timeout",
+            "0",
+        ],
+        [
+            "upload",
+            "--from",
+            "/s",
+            "--tier",
+            "recent",
+            "--credentials",
+            "/c",
+            "--proof",
+            "bogus",
+        ],
+        ["probe-target"],
+        ["probe-target", "--credentials", "/c"],
+        ["probe-target", "--credentials", "/c", "--bucket", "b", "--timeout", "inf"],
+    ],
+)
+def test_backup_upload_and_probe_invalid_arguments_exit_2(args: list[str]) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["backup", *args])
+    assert excinfo.value.code == 2
+
+
+def _cred_dir(path: Path, access: str, secret: str) -> Path:
+    path.mkdir(mode=0o700)
+    (path / "accessKey").write_text(f"{access}\n", encoding="utf-8")
+    (path / "secretKey").write_text(f"{secret}\n", encoding="utf-8")
+    return path
+
+
+def test_backup_upload_daily_requires_monthly_bucket_and_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    creds = _cred_dir(tmp_path / "creds", "ak", "sk")
+    src = tmp_path / "src"
+    src.mkdir(mode=0o700)
+    monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
+    monkeypatch.setenv("DB_BACKUP_BUCKET", "daily-bucket")
+    monkeypatch.delenv("DB_BACKUP_MONTHLY_BUCKET", raising=False)
+    base = [
+        "backup",
+        "upload",
+        "--from",
+        str(src),
+        "--tier",
+        "daily",
+        "--credentials",
+        str(creds),
+    ]
+    assert cli.main(base) == 1
+    assert "monthly bucket" in capsys.readouterr().err
+
+    assert cli.main([*base, "--monthly-bucket", "monthly-bucket"]) == 1
+    assert "monthly credentials" in capsys.readouterr().err
+
+
+def test_backup_upload_cli_and_env_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_director_db import offsite
+    from agent_director_db.backup_types import UploadProof
+
+    creds = _cred_dir(tmp_path / "creds", "ak", "sk")
+    mcreds = _cred_dir(tmp_path / "mcreds", "mak", "msk")
+    ca_file = tmp_path / "ca.pem"
+    ca_file.write_text("dummy\n", encoding="utf-8")
+    other_ca = tmp_path / "other-ca.pem"
+    other_ca.write_text("dummy\n", encoding="utf-8")
+    src = tmp_path / "src"
+    src.mkdir(mode=0o700)
+
+    captured: list[offsite.OffsiteConfig] = []
+
+    def capture(_folder: object, config: offsite.OffsiteConfig) -> offsite.UploadReport:
+        captured.append(config)
+        return offsite.UploadReport(
+            tier=config.tier.value,
+            prefix="home/1/20261230T000000Z-abcdef12/",
+            uploads=(),
+        )
+
+    monkeypatch.setattr(offsite, "upload_set", capture)
+    monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
+    monkeypatch.setenv("DB_BACKUP_BUCKET", "daily-bucket")
+    monkeypatch.setenv("DB_BACKUP_MONTHLY_BUCKET", "monthly-bucket")
+    monkeypatch.setenv("AWS_CA_BUNDLE", str(ca_file))
+    monkeypatch.setenv("DB_BACKUP_OFFSITE_PROOF", "sha256-echo")
+    monkeypatch.setenv("DB_BACKUP_OFFSITE_STORAGE_CLASS", "STANDARD_IA")
+    monkeypatch.setenv("AWS_REGION", "us-west-2")
+
+    # Env vars apply when CLI flags are omitted.
+    daily = [
+        "backup",
+        "upload",
+        "--from",
+        str(src),
+        "--tier",
+        "daily",
+        "--credentials",
+        str(creds),
+        "--monthly-credentials",
+        str(mcreds),
+    ]
+    assert cli.main(daily) == 0
+    cfg = captured[-1]
+    assert cfg.bucket == "daily-bucket"
+    assert cfg.monthly_bucket == "monthly-bucket"
+    assert cfg.ca_bundle == ca_file
+    assert cfg.region == "us-west-2"
+    assert cfg.profile.proof is UploadProof.SHA256_ECHO
+    assert cfg.profile.storage_class == "STANDARD_IA"
+
+    # CLI flags override env vars, and recent ignores DB_BACKUP_MONTHLY_BUCKET.
+    assert (
+        cli.main(
+            [
+                "backup",
+                "upload",
+                "--from",
+                str(src),
+                "--tier",
+                "recent",
+                "--credentials",
+                str(creds),
+                "--proof",
+                "content-md5-only",
+                "--storage-class",
+                "GLACIER",
+                "--endpoint",
+                "https://other.example.test",
+                "--region",
+                "eu-central-1",
+                "--bucket",
+                "other-bucket",
+                "--ca-bundle",
+                str(other_ca),
+                "--timeout",
+                "42",
+            ]
+        )
+        == 0
+    )
+    cfg2 = captured[-1]
+    assert cfg2.monthly_bucket is None
+    assert cfg2.profile.proof is UploadProof.CONTENT_MD5_ONLY
+    assert cfg2.profile.storage_class == "GLACIER"
+    assert cfg2.endpoint == "https://other.example.test"
+    assert cfg2.region == "eu-central-1"
+    assert cfg2.bucket == "other-bucket"
+    assert cfg2.ca_bundle == other_ca
+    assert cfg2.profile.timeout_s == 42
+
+    assert cli.main([*daily, "--monthly-bucket", "other-monthly"]) == 0
+    assert captured[-1].monthly_bucket == "other-monthly"
+
+    # Invalid env values exit 1 with clear error messages.
+    monkeypatch.setenv("DB_BACKUP_OFFSITE_PROOF", "bogus")
+    assert (
+        cli.main(
+            [
+                "backup",
+                "upload",
+                "--from",
+                str(src),
+                "--tier",
+                "recent",
+                "--credentials",
+                str(creds),
+            ]
+        )
+        == 1
+    )
+    assert "DB_BACKUP_OFFSITE_PROOF" in capsys.readouterr().err
+
+
+def test_backup_upload_happy_path_and_error_mappings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_director_db import offsite
+    from agent_director_db.backup_types import BackupUploadError
+
+    creds = _cred_dir(tmp_path / "creds", "ak", "sk")
+    src = tmp_path / "src"
+    src.mkdir(mode=0o700)
+    monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
+    monkeypatch.setenv("DB_BACKUP_BUCKET", "recent-bucket")
+
+    def ok(_folder: object, _config: object) -> offsite.UploadReport:
+        return offsite.UploadReport(
+            tier="recent",
+            prefix="home/1/20261230T000000Z-abcdef12/",
+            uploads=(
+                offsite.TargetUpload(
+                    role="recent",
+                    bucket="recent-bucket",
+                    keys=("home/1/20261230T000000Z-abcdef12/platform.dump.age",),
+                ),
+            ),
+        )
+
+    base = [
+        "backup",
+        "upload",
+        "--from",
+        str(src),
+        "--tier",
+        "recent",
+        "--credentials",
+        str(creds),
+    ]
+    monkeypatch.setattr(offsite, "upload_set", ok)
+    assert cli.main(base) == 0
+
+    def upload_fail(_folder: object, _config: object) -> offsite.UploadReport:
+        raise BackupUploadError("boom")
+
+    monkeypatch.setattr(offsite, "upload_set", upload_fail)
+    assert cli.main(base) == 1
+
+    def lock_fail(_folder: object, _config: object) -> offsite.UploadReport:
+        raise LockTimeout("locked")
+
+    monkeypatch.setattr(offsite, "upload_set", lock_fail)
+    assert cli.main(base) == 75
+
+
+def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_director_db import offsite
+    from agent_director_db.backup_types import UploadProof
+
+    creds = _cred_dir(tmp_path / "creds", "ak", "sk")
+    monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
+    monkeypatch.setenv("DB_BACKUP_BUCKET", "must-be-ignored")
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["backup", "probe-target", "--credentials", str(creds)])
+    assert excinfo.value.code == 2
+
+    seen: dict[str, object] = {}
+
+    def fake_probe(**kwargs: object) -> offsite.ProbeReport:
+        seen.update(kwargs)
+        step = offsite.ProbeStep(offsite.StepStatus.OK, 200)
+        return offsite.ProbeReport(
+            bucket="throwaway-probe",
+            prefix="probe-20261230T000000Z-12345678/",
+            versioning_enabled=True,
+            etag_matches_md5=True,
+            valid_md5_put=step,
+            bad_md5_put=offsite.ProbeStep(offsite.StepStatus.REFUSED, 400),
+            checksum_sha256_put=offsite.ProbeStep(offsite.StepStatus.REFUSED, 400),
+            if_none_match=offsite.ProbeStep(offsite.StepStatus.OVERWROTE, 200),
+            write_key_list=offsite.ProbeStep(offsite.StepStatus.DENIED, 403),
+            write_key_get=offsite.ProbeStep(offsite.StepStatus.DENIED, 403),
+            write_key_delete_version=offsite.ProbeStep(offsite.StepStatus.DENIED, 403),
+            overwrite_put=step,
+            delete_by_name=offsite.ProbeStep(offsite.StepStatus.ACCEPTED, 204),
+            read_key_list_versions=step,
+            read_key_get_v1=step,
+            read_key_get_v2=step,
+            read_key_get_retention=step,
+            object_lock=offsite.ObjectLock.COMPLIANCE,
+            recommended_proof=UploadProof.ETAG_MD5,
+            passed=True,
+        )
+
+    monkeypatch.setattr(offsite, "probe_target", fake_probe)
+    read_creds = _cred_dir(tmp_path / "read-creds", "rak", "rsk")
+    code = cli.main(
+        [
+            "backup",
+            "probe-target",
+            "--credentials",
+            str(creds),
+            "--bucket",
+            "throwaway-probe",
+            "--read-credentials",
+            str(read_creds),
+            "--timeout",
+            "42",
+            "--region",
+            "eu-central-1",
+            "--ca-bundle",
+            "/ca.pem",
+        ]
+    )
+    assert code == 0
+    assert seen["endpoint"] == "https://s3.example.test"
+    assert seen["region"] == "eu-central-1"
+    assert seen["ca_bundle"] == Path("/ca.pem")
+    assert seen["bucket"] == "throwaway-probe"
+    assert seen["credentials"] == offsite.S3Credentials("ak", "sk")
+    assert seen["read_credentials"] == offsite.S3Credentials("rak", "rsk")
+    assert seen["timeout_s"] == 42
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["bucket"] == "throwaway-probe"
+    assert payload["passed"] is True
+    assert payload["recommended_proof"] == "etag-md5"
+
+    def fake_probe_fail(**kwargs: object) -> offsite.ProbeReport:
+        report = fake_probe(**kwargs)
+        return dataclasses.replace(report, passed=False)
+
+    monkeypatch.setattr(offsite, "probe_target", fake_probe_fail)
+    code_fail = cli.main(
+        [
+            "backup",
+            "probe-target",
+            "--credentials",
+            str(creds),
+            "--bucket",
+            "throwaway-probe",
+        ]
+    )
+    assert code_fail == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "missing"),
+    [
+        (["upload", "--from", "/s", "--tier", "recent"], "DB_BACKUP_S3_ENDPOINT"),
+        (["upload", "--from", "/s", "--tier", "recent"], "DB_BACKUP_BUCKET"),
+        (["probe-target", "--bucket", "throwaway"], "DB_BACKUP_S3_ENDPOINT"),
+    ],
+)
+def test_off_site_commands_name_the_missing_setting(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+    missing: str,
+) -> None:
+    monkeypatch.setenv("DB_BACKUP_S3_ENDPOINT", "https://s3.example.test")
+    monkeypatch.setenv("DB_BACKUP_BUCKET", "recent-bucket")
+    monkeypatch.delenv(missing)
+    assert cli.main(["backup", *command, "--credentials", "/c"]) == 1
+    assert f"{missing} is required" in capsys.readouterr().err

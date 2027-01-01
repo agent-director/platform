@@ -15,7 +15,6 @@ from contracts import (
     ROUTES,
     ConfigUpdateRequest,
     ConfigUpdateResponse,
-    HealthResponse,
 )
 from contracts.uids import CUID2_BODY_PATTERN
 from unified_api.main import create_app
@@ -118,6 +117,15 @@ def test_sandbox_exec_never_imports_control_plane_packages() -> None:
         )
 
 
+def test_sandbox_exec_never_imports_contracts() -> None:
+    files = _python_files_under("apps/sandbox-exec")
+    assert files, "Expected Python files in apps/sandbox-exec"
+    for py_file in files:
+        assert "contracts" not in _imported_top_level_modules(py_file), (
+            f"{py_file.relative_to(REPO_ROOT)} must not import contracts"
+        )
+
+
 def test_temporal_access_imports_no_other_control_plane_package() -> None:
     files = _python_files_under("apps/core/temporal_access")
     assert files, "Expected Python files in apps/core/temporal_access"
@@ -187,13 +195,14 @@ def test_imported_top_level_modules_detects_synthetic_violations(
 
 def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None:
     for target_file, forbidden_import in (
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "unified_api"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "orchestrator"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "director"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "git_remote"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "repo_scan"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "run_state"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "temporal_access"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "unified_api"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "orchestrator"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "director"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "git_remote"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "repo_scan"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "run_state"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "temporal_access"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "contracts"),
         ("apps/core/unified_api/main.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "unified_api"),
         ("libs/contracts/contracts/schemas.py", "git_remote"),
@@ -201,7 +210,7 @@ def test_ruff_tid251_enforces_banned_imports_across_workspace_packages() -> None
         ("libs/contracts/contracts/schemas.py", "run_state"),
         ("libs/contracts/contracts/schemas.py", "sandbox_exec"),
         ("libs/contracts/contracts/schemas.py", "agent_director_db"),
-        ("apps/sandbox-exec/sandbox_exec/daemon.py", "agent_director_db"),
+        ("apps/sandbox-exec/sandbox_exec/cli.py", "agent_director_db"),
         ("libs/db/agent_director_db/engine.py", "unified_api"),
         ("libs/db/agent_director_db/engine.py", "orchestrator"),
         ("libs/db/agent_director_db/engine.py", "git_remote"),
@@ -290,6 +299,157 @@ def test_workspace_packages_only_import_declared_dependencies() -> None:
                 )
 
 
+def _resolve_db_module_file(module_name: str) -> Path | None:
+    parts = module_name.split(".")
+    if not parts or parts[0] != "agent_director_db":
+        return None
+    base = REPO_ROOT / "libs/db" / Path(*parts)
+    if base.with_suffix(".py").is_file():
+        return base.with_suffix(".py")
+    if (base / "__init__.py").is_file():
+        return base / "__init__.py"
+    return None
+
+
+def _imported_db_module_names(py_file: Path, current_module: str | None) -> set[str]:
+    tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "agent_director_db" or alias.name.startswith(
+                    "agent_director_db."
+                ):
+                    found.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base: str | None = None
+            if node.level > 0 and current_module is not None:
+                pkg_parts = current_module.split(".")
+                if py_file.name != "__init__.py":
+                    pkg_parts = pkg_parts[:-1]
+                anchor = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                if anchor:
+                    base = ".".join(anchor + ([node.module] if node.module else []))
+            elif node.module and (
+                node.module == "agent_director_db"
+                or node.module.startswith("agent_director_db.")
+            ):
+                base = node.module
+            if base and (
+                base == "agent_director_db" or base.startswith("agent_director_db.")
+            ):
+                found.add(base)
+                for alias in node.names:
+                    if alias.name != "*":
+                        found.add(f"{base}.{alias.name}")
+    return found
+
+
+def _reachable_db_files(seed_files: list[Path]) -> set[Path]:
+    db_root = REPO_ROOT / "libs/db"
+    queue: list[str] = []
+    for py_file in seed_files:
+        queue.extend(sorted(_imported_db_module_names(py_file, None)))
+    visited_modules: set[str] = set()
+    visited_files: set[Path] = set()
+    while queue:
+        mod = queue.pop()
+        if mod in visited_modules:
+            continue
+        visited_modules.add(mod)
+        # Importing a submodule also executes its parent packages' __init__.py.
+        parts = mod.split(".")
+        for i in range(1, len(parts)):
+            parent = ".".join(parts[:i])
+            if parent not in visited_modules:
+                queue.append(parent)
+        resolved = _resolve_db_module_file(mod)
+        if resolved is None or resolved in visited_files:
+            continue
+        visited_files.add(resolved)
+        rel = resolved.relative_to(db_root)
+        if rel.name == "__init__.py":
+            cur_mod = ".".join(rel.parts[:-1])
+        else:
+            cur_mod = ".".join(rel.with_suffix("").parts)
+        for child in _imported_db_module_names(resolved, cur_mod):
+            if child not in visited_modules:
+                queue.append(child)
+    return visited_files
+
+
+def test_orchestrator_uses_db_base_dependencies_only_never_ops(tmp_path: Path) -> None:
+    core_manifest = tomllib.loads((REPO_ROOT / "apps/core/pyproject.toml").read_text())
+    db_deps = [
+        dep
+        for dep in core_manifest["project"].get("dependencies", [])
+        if _normalize_dist_name(dep) == "agent-director-db"
+    ]
+    assert db_deps == ["agent-director-db"], (
+        f"apps/core must depend on agent-director-db without [ops] extra, got {db_deps}"
+    )
+
+    db_manifest = tomllib.loads((REPO_ROOT / "libs/db/pyproject.toml").read_text())
+    core_dists = {
+        _normalize_dist_name(dep)
+        for dep in core_manifest["project"].get("dependencies", [])
+    }
+    db_base_dists = {
+        _normalize_dist_name(dep)
+        for dep in db_manifest["project"].get("dependencies", [])
+    }
+    ops_dists = {
+        _normalize_dist_name(dep)
+        for dep in db_manifest["project"]
+        .get("optional-dependencies", {})
+        .get("ops", [])
+    }
+    ops_only_dists = ops_dists - core_dists - db_base_dists
+    dist_map = _dist_to_top_level_modules()
+    ops_only_modules = {
+        mod for dist in ops_only_dists for mod in dist_map.get(dist, set())
+    }
+    assert ops_only_modules, (
+        "Expected libs/db [ops]-only modules outside apps/core dependencies"
+    )
+
+    worker_allowed = set(sys.stdlib_module_names) | CONTROL_PLANE_MODULES | DB_MODULES
+    for dist in core_dists | db_base_dists:
+        worker_allowed.update(dist_map.get(dist, set()))
+
+    files = [
+        py_file
+        for mod in sorted(CONTROL_PLANE_MODULES)
+        for py_file in _python_files_under(f"apps/core/{mod}")
+    ]
+    assert files, "Expected Python files in apps/core"
+    reachable_db = _reachable_db_files(files)
+    assert reachable_db, "Expected apps/core to import agent_director_db"
+    for py_file in sorted([*files, *reachable_db]):
+        imported = _imported_top_level_modules(py_file)
+        overlap = imported & ops_only_modules
+        assert not overlap, (
+            f"{py_file.relative_to(REPO_ROOT)} imports forbidden [ops]-only modules {overlap}"
+        )
+        undeclared = imported - worker_allowed
+        assert not undeclared, (
+            f"{py_file.relative_to(REPO_ROOT)} imports {undeclared} unavailable in the worker image"
+        )
+
+    # Positive control: an indirect import of an [ops] submodule is caught.
+    synthetic = tmp_path / "indirect_ops.py"
+    synthetic.write_text(
+        "from agent_director_db.yamlio import load\n", encoding="utf-8"
+    )
+    yamlio_closure = _reachable_db_files([synthetic])
+    yamlio_imports = {
+        mod for path in yamlio_closure for mod in _imported_top_level_modules(path)
+    }
+    assert yamlio_imports & ops_only_modules, (
+        "Expected transitive walker to detect [ops]-only imports from agent_director_db.yamlio.load"
+    )
+
+
 def test_nx_project_graph_enforces_layered_dependency_boundaries() -> None:
     project_files = {
         "contracts": REPO_ROOT / "libs/contracts/project.json",
@@ -315,9 +475,12 @@ def test_nx_project_graph_enforces_layered_dependency_boundaries() -> None:
         "typecheck",
         "test",
     }
-    for app_name in ("core", "sandbox-exec", "ui"):
-        assert projects[app_name].get("implicitDependencies") == ["contracts"]
-        assert set(projects[app_name]["targets"]) >= {"lint", "typecheck", "test"}
+    assert projects["core"].get("implicitDependencies") == ["contracts", "db"]
+    assert set(projects["core"]["targets"]) >= {"lint", "typecheck", "test"}
+    assert projects["ui"].get("implicitDependencies") == ["contracts"]
+    assert set(projects["ui"]["targets"]) >= {"lint", "typecheck", "test"}
+    assert projects["sandbox-exec"].get("implicitDependencies", []) == []
+    assert set(projects["sandbox-exec"]["targets"]) >= {"lint", "typecheck", "test"}
 
     assert set(projects["contracts"]["targets"]) >= {"lint", "typecheck", "test"}
     assert set(projects["scripts"]["targets"]) >= {"lint", "typecheck"}
@@ -405,7 +568,6 @@ def test_msw_handlers_match_the_route_manifest_and_the_served_api() -> None:
         schemas["ConfigUpdateResponse"]["properties"].keys()
         == ConfigUpdateResponse.model_json_schema()["properties"].keys()
     )
-    assert HealthResponse().status == "ok"
 
 
 _RAW_RUN_EVENTS_WRITE_RE = re.compile(

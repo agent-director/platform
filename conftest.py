@@ -3,6 +3,8 @@ from pathlib import Path
 
 import pytest
 
+pytest_plugins = ["libs.db.tests.pg_plugin"]
+
 _GIT_HOOK_VARS = (
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
@@ -15,7 +17,6 @@ _GIT_HOOK_VARS = (
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    os.environ.setdefault("ROBYN_CLI", "true")
     for variable in _GIT_HOOK_VARS:
         os.environ.pop(variable, None)
     if config.option.basetemp:

@@ -5,11 +5,13 @@ or a server can hold a credential in a form that no pattern knows, and events ar
 stored unencrypted, so it belongs in an encrypted object. The database write path
 and the records import validate every event against these models.
 
-A run records an event when it or one of its steps starts, ends or is skipped, and
-after each turn of an agent. The event type is stored beside the payload, not inside
-it: `RUN_EVENT_PAYLOADS` maps each type to the model of its payload. To write an
-event, dump the payload with `model_dump(mode="json", exclude_none=True)`. To read
-one, validate the stored payload with the model of its type.
+A run records an event when it or one of its steps starts, ends or is skipped, when it
+pauses or a pause ends, and after each turn of an agent. A run that ends also ends its
+open pauses, and `run.killed` and `run.failed` stand for all of them. The event type is
+stored beside the payload, not inside it: `RUN_EVENT_PAYLOADS` maps each type to the
+model of its payload. To write an event, dump the payload with
+`model_dump(mode="json", exclude_none=True)`. To read one, validate the stored payload
+with the model of its type.
 
 Payload models refuse unknown fields and error codes, so an older reader refuses an
 event with a newer one. Later changes may only add event types, optional fields and
@@ -33,6 +35,7 @@ from pydantic import (
     Field,
     SerializeAsAny,
     StringConstraints,
+    WithJsonSchema,
     model_validator,
 )
 
@@ -42,7 +45,21 @@ from contracts.definitions import (
     KindName,
     Slug,
 )
-from contracts.run_types import Count, DefinitionVersion
+from contracts.pauses import (
+    PAUSE_KIND_VERDICTS,
+    PauseAnswerVerdict,
+    PauseId,
+    PauseKind,
+    _Ref,
+)
+from contracts.run_types import (
+    _OBJECT_MAC,
+    MAX_COUNT,
+    Count,
+    DefinitionVersion,
+    ObjectRef,
+)
+from contracts.text import INVISIBLE as _INVISIBLE
 from contracts.uids import CUID2_BODY_PATTERN, FIRST_PARTY_PREFIXES
 
 MAX_MESSAGE_CHARS: Final = 500
@@ -79,11 +96,6 @@ _COLOUR_CODE = re.compile(
 _PLAIN_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9a\x9c-\x9f]")
 # What is left of control characters and colour codes once each is a NUL.
 _HIDDEN = re.compile(r"[\0\x1b\x9b]+")
-# Zero-width and bidirectional characters and lone surrogates.
-_INVISIBLE = re.compile(
-    r"[\xad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ud800-\udfff"
-    r"\U000e0000-\U000e007f]+"
-)
 _KEY_BEGIN = re.compile(r"-{4,5} ?BEGIN [A-Z0-9 ]*PRIVATE KEY", re.IGNORECASE)
 _KEY_END = re.compile(r"-{4,5} ?END [A-Z0-9 ]*PRIVATE KEY", re.IGNORECASE)
 # A word with a URL in it. The slashes may be escaped as in JSON, and there can be one
@@ -573,6 +585,11 @@ class RunEventType(StrEnum):
     run_succeeded = "run.succeeded"
     run_failed = "run.failed"
     run_cancelled = "run.cancelled"
+    run_paused = "run.paused"
+    run_resumed = "run.resumed"
+    run_pause_expired = "run.pause_expired"
+    run_pause_cancelled = "run.pause_cancelled"
+    run_killed = "run.killed"
     step_started = "step.started"
     step_succeeded = "step.succeeded"
     step_failed = "step.failed"
@@ -602,6 +619,7 @@ class RunErrorCode(StrEnum):
     history_lost = "history_lost"
     terminated = "terminated"
     engine_error = "engine_error"
+    killed = "killed"
 
 
 MAX_ERROR_ITEMS: Final = 20
@@ -643,6 +661,37 @@ def is_run_object_key(value: str, run_id: str | None = None) -> bool:
         return False
     return not any(segment in {"", "."} for segment in name.split("/"))
 
+
+def _require_run_object(ref: ObjectRef) -> ObjectRef:
+    if not is_run_object_key(ref.key):
+        raise ValueError("the key is not a valid run object key")
+    return ref
+
+
+# The schema states the patterns, which the validators of `ObjectRef` do not export.
+_RunObjectRef = Annotated[
+    _Ref,
+    AfterValidator(_require_run_object),
+    WithJsonSchema(
+        {
+            "type": "object",
+            "properties": {
+                "key": {
+                    "type": "string",
+                    "pattern": _RUN_OBJECT_KEY_RE.pattern,
+                    "maxLength": RUN_OBJECT_KEY_MAX_LEN,
+                },
+                "mac": {
+                    "type": "string",
+                    "pattern": f"^{_OBJECT_MAC.pattern}$",
+                },
+                "size": {"type": "integer", "minimum": 0, "maximum": MAX_COUNT},
+            },
+            "required": ["key", "mac", "size"],
+            "additionalProperties": False,
+        }
+    ),
+]
 
 RunReferenceField = Literal["task_id", "parent_run_id"]
 
@@ -744,6 +793,15 @@ class RunDefinitionRef(GuardedModel):
 # Payloads
 
 
+def _refuse_killed(error: RunError) -> RunError:
+    if error.code == RunErrorCode.killed:
+        raise ValueError("the code killed belongs to run.killed")
+    return error
+
+
+_UnkilledError = Annotated[RunError, AfterValidator(_refuse_killed)]
+
+
 class _EventPayload(GuardedModel):
     model_config = ConfigDict(frozen=True)
 
@@ -777,7 +835,7 @@ class RunRefusedPayload(_FirstPayload):
     once, and is set exactly when the code is `invalid_reference`.
     """
 
-    error: RunError
+    error: _UnkilledError
     fields: Annotated[
         tuple[RunReferenceField, ...],
         Field(json_schema_extra={"uniqueItems": True}),
@@ -801,11 +859,67 @@ class RunSucceededPayload(_EventPayload):
 class RunFailedPayload(_FirstPayload):
     """The run ended with an error."""
 
-    error: RunError
+    error: _UnkilledError
 
 
 class RunCancelledPayload(_FirstPayload):
     """The run was cancelled."""
+
+
+class _PausePayload(_EventPayload):
+    """An event about one pause. The text of its prompt and answer is never in it."""
+
+    pause_id: PauseId
+    kind: PauseKind
+
+
+class RunPausedPayload(_PausePayload):
+    """The run waits for an answer. `prompt_ref` is the encrypted prompt."""
+
+    prompt_ref: _RunObjectRef | None = None
+
+
+class RunResumedPayload(_PausePayload):
+    """The pause was answered, and the run goes on from there.
+
+    `verdict` is what the answer decided and `answer_ref` the encrypted answer. After a
+    verdict such as `abort_run` the run can still end with `run.failed`. The size and
+    the `mac` of a stored object can tell equal or short answers apart, so the writer
+    pads the object and puts the pause's id into it (ADR 019).
+    """
+
+    verdict: PauseAnswerVerdict
+    answer_ref: _RunObjectRef | None = None
+
+    @model_validator(mode="after")
+    def _verdict_matches_kind(self) -> Self:
+        if self.verdict not in PAUSE_KIND_VERDICTS[self.kind]:
+            raise ValueError("the verdict does not belong to this kind of pause")
+        return self
+
+
+class RunPauseExpiredPayload(_PausePayload):
+    """Nobody answered the pause in time."""
+
+
+class RunPauseCancelledPayload(_PausePayload):
+    """The pause ended without an answer, because the run was cancelled."""
+
+
+class RunKilledPayload(_EventPayload):
+    """An operator ended the run at once, without waiting for its steps.
+
+    The code is always `killed`. `error.nodes` are the steps that were running, at most
+    the first 20. Their outside actions may or may not have happened.
+    """
+
+    error: RunError
+
+    @model_validator(mode="after")
+    def _code_is_killed(self) -> Self:
+        if self.error.code != RunErrorCode.killed:
+            raise ValueError("the code must be killed")
+        return self
 
 
 class StepStartedPayload(_EventPayload):
@@ -824,7 +938,7 @@ class StepFailedPayload(_EventPayload):
 
     attempts: Count
     output_bytes: Count
-    error: RunError
+    error: _UnkilledError
 
 
 class StepSkippedPayload(_EventPayload):
@@ -845,6 +959,11 @@ RUN_EVENT_PAYLOADS: Mapping[RunEventType, type[_EventPayload]] = MappingProxyTyp
         RunEventType.run_succeeded: RunSucceededPayload,
         RunEventType.run_failed: RunFailedPayload,
         RunEventType.run_cancelled: RunCancelledPayload,
+        RunEventType.run_paused: RunPausedPayload,
+        RunEventType.run_resumed: RunResumedPayload,
+        RunEventType.run_pause_expired: RunPauseExpiredPayload,
+        RunEventType.run_pause_cancelled: RunPauseCancelledPayload,
+        RunEventType.run_killed: RunKilledPayload,
         RunEventType.step_started: StepStartedPayload,
         RunEventType.step_succeeded: StepSucceededPayload,
         RunEventType.step_failed: StepFailedPayload,

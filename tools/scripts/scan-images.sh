@@ -71,7 +71,7 @@ check_scan_settings() {
         esac
     done
     # Trivy loads these from the working directory without a flag.
-    for name in .trivyignore trivy-secret.yaml; do
+    for name in .trivyignore .trivyignore.yaml trivy-secret.yaml; do
         [[ ! -e "$name" && ! -L "$name" ]] || scan_error "an image scan does not support the file $name"
     done
     cache_flags=()
@@ -134,11 +134,15 @@ check_single_platform() {
 # Trivy only logs a package list that it cannot read, and reports no finding for it. Any warning
 # or error therefore fails the scan, except these advisories, after which Trivy still reads all.
 check_scan_log() {
-    local tab=$'\t' trouble
-    grep -q "${tab}DEBUG$tab" "$1" || scan_error "the log of Trivy has an unknown format"
-    trouble="$(grep -E "$tab(WARN|ERROR)$tab|${tab}DEBUG$tab(\[[^]]*\] )?(Walk error|Analysis error)" "$1" |
-        grep -vF -e "${tab}Using severities from other vendors" \
-            -e "$tab[secret] The size of the scanned file is too large." || true)"
+    local tab=$'\t' matched="" trouble="" match_rc=0 filter_rc=0
+    LC_ALL=C grep -aq "${tab}DEBUG$tab" "$1" || scan_error "the log of Trivy has an unknown format"
+    matched="$(LC_ALL=C grep -aE "$tab(WARN|ERROR)$tab|${tab}DEBUG$tab(\[[^]]*\] )?(Walk error|Analysis error)" "$1")" || match_rc=$?
+    [[ "$match_rc" -le 1 ]] || scan_error "failed to inspect Trivy log (grep exit $match_rc)"
+    if [[ "$match_rc" -eq 0 ]]; then
+        trouble="$(printf '%s\n' "$matched" | LC_ALL=C grep -avE \
+            "^[^${tab}]+${tab}WARN${tab}(Using severities from other vendors|\[secret\] The size of the scanned file is too large\.)")" || filter_rc=$?
+        [[ "$filter_rc" -le 1 ]] || scan_error "failed to filter Trivy log (grep exit $filter_rc)"
+    fi
     [[ -z "$trouble" ]] || {
         printf '%s\n' "$trouble" >&2
         scan_error "Trivy could not read everything in the image, see the lines above"
@@ -260,7 +264,7 @@ scan_image() {
         --scanners vuln,secret --secret-config "$secret_rules" --pkg-types os,library \
         --severity HIGH,CRITICAL --exit-code 0 --format json --output "$full_report" "$image_ref" \
         2> "$scan_log" || scan_status=$?
-    grep -v $'\tDEBUG\t' "$scan_log" >&2 || true
+    LC_ALL=C grep -av $'\tDEBUG\t' "$scan_log" >&2 || true
     [[ "$scan_status" -eq 0 ]] || exit "$scan_status"
     check_scan_log "$scan_log"
 
@@ -286,7 +290,7 @@ image_affected() {
     component="${component%/Dockerfile}"
     [[ -n "$diff_files" ]] || return 1
 
-    if grep -qE '^(mise\.toml|mise\.lock|trivy\.yaml|trivy-image-secrets\.yaml|\.dockerignore)$' <<< "$diff_files"; then
+    if grep -qE '^(mise\.toml|mise\.lock|trivy\.yaml|trivy-image-secrets\.yaml|trivy-secret\.yaml|\.trivyignore(\.yaml)?|\.dockerignore|tools/scripts/(scan-images\.sh|images\.py))$' <<< "$diff_files"; then
         return 0
     fi
     if grep -qE "^images/$component/" <<< "$diff_files"; then
@@ -294,13 +298,16 @@ image_affected() {
     fi
     case "$name" in
         unified-api)
-            grep -qE '^(pyproject\.toml|uv\.lock|apps/core/pyproject\.toml|apps/sandbox-exec/pyproject\.toml|apps/core/unified_api/|libs/contracts/)' <<< "$diff_files" && return 0
+            grep -qE '^(pyproject\.toml|uv\.lock|apps/core/pyproject\.toml|apps/sandbox-exec/pyproject\.toml|libs/db/pyproject\.toml|apps/core/unified_api/|libs/contracts/)' <<< "$diff_files" && return 0
             ;;
         platform-worker)
-            grep -qE '^(pyproject\.toml|uv\.lock|apps/core/pyproject\.toml|apps/sandbox-exec/pyproject\.toml|apps/core/orchestrator/|apps/core/temporal_access/|libs/contracts/)' <<< "$diff_files" && return 0
+            grep -qE '^(pyproject\.toml|uv\.lock|apps/core/pyproject\.toml|apps/sandbox-exec/pyproject\.toml|apps/core/orchestrator/|apps/core/temporal_access/|libs/contracts/|libs/db/pyproject\.toml|libs/db/agent_director_db/)' <<< "$diff_files" && return 0
             ;;
         sandbox)
-            grep -qE '^(pyproject\.toml|uv\.lock|apps/core/pyproject\.toml|apps/sandbox-exec/|libs/contracts/)' <<< "$diff_files" && return 0
+            grep -qE '^apps/sandbox-exec/' <<< "$diff_files" && return 0
+            ;;
+        db-migrator)
+            grep -qE '^(pyproject\.toml|uv\.lock|apps/core/pyproject\.toml|apps/sandbox-exec/pyproject\.toml|libs/db/pyproject\.toml|libs/db/agent_director_db/|libs/contracts/)' <<< "$diff_files" && return 0
             ;;
         frontend)
             grep -qE '^(package\.json|pnpm-workspace\.yaml|pnpm-lock\.yaml|apps/ui/)' <<< "$diff_files" && return 0

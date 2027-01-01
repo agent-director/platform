@@ -42,10 +42,12 @@ class HelmOptions(TypedDict, total=False):
     release: str
     namespace: str
     without_recipients: bool
+    without_kube_api_server: bool
     kubeconfig: Path
 
 
 RECIPIENT_VALUES = Path("ci") / "test-recipient-values.yaml"
+TEST_KUBE_API_CIDR = "192.0.2.1/32"
 
 
 def helm_template(
@@ -61,11 +63,21 @@ def helm_template(
         "--namespace",
         options.get("namespace", NAMESPACE),
     ]
-    # The platform chart refuses to render without a backup recipient; its public test recipient comes first
-    # so every other values file and --set can still override it.
+    # The platform chart refuses to render without a backup recipient and (in full profile) kubeApiServer.cidrs;
+    # test-recipient-values.yaml supplies both for lint/render checks. without_recipients omits only the recipient.
     recipients = chart / RECIPIENT_VALUES
-    if recipients.is_file() and not options.get("without_recipients"):
-        command.extend(["--values", str(recipients)])
+    if recipients.is_file():
+        if not options.get("without_recipients"):
+            command.extend(["--values", str(recipients)])
+        elif not options.get("without_kube_api_server"):
+            command.extend(
+                [
+                    "--set-json",
+                    f"networkPolicy.kubeApiServer.cidrs={json.dumps([TEST_KUBE_API_CIDR])}",
+                ]
+            )
+        if options.get("without_kube_api_server"):
+            command.extend(["--set-json", "networkPolicy.kubeApiServer.cidrs=[]"])
     for values_file in options.get("values_files", ()):
         command.extend(["--values", str(values_file)])
     for key, value in (settings or {}).items():
@@ -206,10 +218,7 @@ def test_nondefault_names_ports_and_consumers(chart_dir: str) -> None:
     worker = resource(documents, "Deployment", "control-plane-workers")["spec"][
         "template"
     ]["spec"]["containers"][0]
-    assert (
-        environment(worker)["UNIFIED_API_URL"]
-        == "http://control-plane-unified-api.lab-two.svc.cluster.local:8189"
-    )
+    assert "UNIFIED_API_URL" not in environment(worker)
     assert (
         environment(worker)["TEMPORAL_URL"]
         == "control-plane-temporal-dev.lab-two.svc.cluster.local:7339"
@@ -218,11 +227,13 @@ def test_nondefault_names_ports_and_consumers(chart_dir: str) -> None:
     assert environment(worker)["TEMPORAL_TASK_QUEUE"] == "queue-one"
     assert environment(worker)["WORKER_HEALTH_PORT"] == "8099"
     worker_policy = resource(documents, "NetworkPolicy", "control-plane-workers-netpol")
-    assert {7339, 8189, 4149} <= {
+    worker_egress_ports = {
         entry["port"]
         for rule in worker_policy["spec"]["egress"]
         for entry in rule.get("ports", EMPTY_ITEMS)
     }
+    assert {7339, 4149} <= worker_egress_ports
+    assert 8189 not in worker_egress_ports
     cli = resource(documents, "Deployment", "control-plane-temporal-dev")["spec"][
         "template"
     ]["spec"]["containers"][0]
@@ -476,6 +487,7 @@ def test_temporal_server_deployments_contract(chart_dir: str) -> None:
 def test_temporal_pods_are_hardened(chart_dir: str) -> None:
     documents = render(Path(chart_dir))
     service_account = f"{FULLNAME}-temporal-schema"
+    guard_account = f"{RELEASE}-temporal-guard"
     workloads = [
         *temporal_deployments(documents).values(),
         *temporal_jobs(documents).values(),
@@ -484,7 +496,12 @@ def test_temporal_pods_are_hardened(chart_dir: str) -> None:
     for item in workloads:
         template = item["spec"]["template"]
         pod = template["spec"]
-        assert pod["serviceAccountName"] == service_account
+        expected_sa = (
+            guard_account
+            if item["metadata"]["name"] == TEMPORAL_FRONTEND
+            else service_account
+        )
+        assert pod["serviceAccountName"] == expected_sa
         assert pod["automountServiceAccountToken"] is False
         assert POD_SECURITY.items() <= pod["securityContext"].items()
         for container in pod_containers(template):
@@ -1369,7 +1386,6 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
     api_policy = policy("unified-api-ingress")
     assert allowed_workloads(documents, api_policy, "ingress", 8000) == {
         workload("caddy-tailscale"),
-        workers,
     }
     assert allowed_workloads(documents, api_policy, "egress", 4000) == {litellm}
     assert not rules_for_port(api_policy, "egress", 7233)
@@ -1382,7 +1398,7 @@ def test_service_network_policy_contracts(chart_dir: str) -> None:
     workers_policy = policy("workers-netpol")
     assert workers_policy["spec"]["ingress"] == []
     assert allowed_workloads(documents, workers_policy, "egress", 4000) == {litellm}
-    assert allowed_workloads(documents, workers_policy, "egress", 8000) == {api}
+    assert not rules_for_port(workers_policy, "egress", 8000)
     assert allowed_workloads(documents, workers_policy, "egress", 7233) == {
         TEMPORAL_FRONTEND
     }
@@ -1489,7 +1505,7 @@ def test_temporal_dev_network_policy_contract(chart_dir: str) -> None:
     assert allowed_workloads(documents, workers_policy, "egress", 7233) == {dev}
     api_policy = resource(documents, "NetworkPolicy", workload("unified-api-ingress"))
     assert not rules_for_port(api_policy, "egress", 7233)
-    assert allowed_workloads(documents, api_policy, "ingress", 8000) == {workers}
+    assert api_policy["spec"]["ingress"] == []
     assert pod_reach(documents, {dev}) == {(workers, dev, "TCP/7233")}
 
 
@@ -1547,10 +1563,18 @@ def pod_reach(documents: list[Manifest], targets: set[str]) -> Reach:
             for selector in rule[PEER_KEYS[direction]]
         )
 
+    def listening_containers(pod_spec: Manifest) -> list[Manifest]:
+        sidecars = [
+            container
+            for container in pod_spec.get("initContainers") or []
+            if container.get("restartPolicy") == "Always"
+        ]
+        return [*pod_spec["containers"], *sidecars]
+
     reach = {
         (source, target, f"{protocol}/{number}")
         for target in targets
-        for container in pods[target]["spec"]["containers"]
+        for container in listening_containers(pods[target]["spec"])
         for port in container.get("ports", [])
         for protocol, number in [(port.get("protocol", "TCP"), port["containerPort"])]
         for source in pods
@@ -1608,7 +1632,8 @@ def expected_temporal_reach(frontend_callers: set[str], frontend_port: int) -> R
             ("openshift-dns", "TCP/5353"),
         )
     }
-    return peers | callers | database | dns
+    api_server = {(TEMPORAL_FRONTEND, TEST_KUBE_API_CIDR, "TCP/6443")}
+    return peers | callers | database | dns | api_server
 
 
 # 6934 and 7234 are history's own ports, which the frontend's callers must not reach through such a value.
@@ -1833,9 +1858,32 @@ def test_egress_names_exactly_the_enabled_components(
     for policy in (api, workers):
         expected = {workload("litellm")} if litellm else set()
         assert allowed_workloads(documents, policy, "egress", 4000) == expected
-    assert allowed_workloads(documents, workers, "egress", 8000) == {
-        workload("unified-api")
-    }
+
+
+def test_workers_cannot_reach_unified_api(chart_dir: str) -> None:
+    """Only the ingress reaches unified-api."""
+    api, workers, caddy = (
+        workload("unified-api"),
+        workload("workers"),
+        workload("caddy-tailscale"),
+    )
+    for profile, documents in i16_profiles(Path(chart_dir)).items():
+        workers_policy = resource(
+            documents, "NetworkPolicy", workload("workers-netpol")
+        )
+        api_policy = resource(
+            documents, "NetworkPolicy", workload("unified-api-ingress")
+        )
+        assert not rules_for_port(workers_policy, "egress", 8000), profile
+        assert workers not in allowed_workloads(
+            documents, api_policy, "ingress", 8000
+        ), profile
+
+        expected_reach = {(caddy, api, "TCP/8000")} if profile == "default" else set()
+        inbound_to_api = {
+            edge for edge in pod_reach(documents, {api}) if edge[1] == api
+        }
+        assert inbound_to_api == expected_reach, profile
 
 
 @pytest.mark.parametrize("profile", ["default", "kind", "temporal-dev"])
@@ -2016,6 +2064,7 @@ ACCEPTED_BOUNDARY_VALUES: list[Any] = [
             "rustfs.enabled": False,
             "dbMigrator.enabled": False,
             "vikunja.enabled": False,
+            "workers.enabled": False,
             "rustfs.snapshotBucket": "",
             "rustfs.bucketInit.region": "eu-west-1",
         },
@@ -3042,6 +3091,7 @@ def test_rustfs_bucket_init_omitted_when_rustfs_disabled(chart_dir: str) -> None
             "rustfs.enabled": False,
             "dbMigrator.enabled": False,
             "vikunja.enabled": False,
+            "workers.enabled": False,
         },
     )
     jobs = [
@@ -3660,6 +3710,7 @@ def test_substrate_validation_rejects_ate_system_namespace(chart_dir: str) -> No
 
 OWNER_CREDENTIAL = f"platform.{RELEASE}-db.credentials.postgresql.acid.zalan.do"
 APP_CREDENTIAL = f"platform-app.{RELEASE}-db.credentials.postgresql.acid.zalan.do"
+WORKER_CREDENTIAL = f"platform-worker.{RELEASE}-db.credentials.postgresql.acid.zalan.do"
 PROBE_CREDENTIAL = f"platform-probe.{RELEASE}-db.credentials.postgresql.acid.zalan.do"
 ROOT_SECRET = f"{FULLNAME}-rustfs-auth"
 WRITER_SECRET = f"{FULLNAME}-db-backup-writer"
@@ -3886,9 +3937,12 @@ def test_unified_api_main_container_holds_no_database_or_rustfs_credential(
         for name in names
         if name.startswith(("PG", "AWS_", "DB_BACKUP_")) or name == "DATABASE_URL"
     ]
-    assert not {OWNER_CREDENTIAL, APP_CREDENTIAL, PROBE_CREDENTIAL} & (
-        secret_names_referenced(main)
-    )
+    assert not {
+        OWNER_CREDENTIAL,
+        APP_CREDENTIAL,
+        WORKER_CREDENTIAL,
+        PROBE_CREDENTIAL,
+    } & (secret_names_referenced(main))
     assert not {ROOT_SECRET, WRITER_SECRET} & secret_names_referenced(main)
     assert {mount["name"] for mount in main["volumeMounts"]} == {
         "tmp",
@@ -4174,9 +4228,13 @@ def test_an_enabled_first_run_restore_runs_after_the_migrator_with_the_app_crede
         for name in environment(main)
         if name.startswith(("PG", "AWS_", "DB_BACKUP_"))
     ]
-    assert not {OWNER_CREDENTIAL, APP_CREDENTIAL, PROBE_CREDENTIAL, WRITER_SECRET} & (
-        secret_names_referenced(main)
-    )
+    assert not {
+        OWNER_CREDENTIAL,
+        APP_CREDENTIAL,
+        WORKER_CREDENTIAL,
+        PROBE_CREDENTIAL,
+        WRITER_SECRET,
+    } & (secret_names_referenced(main))
     assert {mount["name"] for mount in main["volumeMounts"]} == {
         "tmp",
         "admin-allowlist",
@@ -4304,7 +4362,7 @@ def test_an_enabled_restore_needs_a_full_lowercase_manifest_digest(
 def test_first_run_restore_needs_the_migrator(chart_dir: str) -> None:
     error = render_error(
         Path(chart_dir),
-        {**restore_settings(), "dbMigrator.enabled": False},
+        {**restore_settings(), "dbMigrator.enabled": False, "workers.enabled": False},
         json_settings={f"{RESTORE}.trustedKeys": [RESTORE_KEY]},
         string_settings=restore_strings(),
         without_recipients=True,
@@ -4413,6 +4471,7 @@ def test_migrator_validation_allows_the_budget_limit_and_a_disabled_migrator(
         {
             "dbMigrator.enabled": False,
             "vikunja.enabled": False,
+            "workers.enabled": False,
             "unifiedApi.replicaCount": 2,
             "caddyTailscale.tailnet": "example.ts.net",
         },
@@ -4440,6 +4499,7 @@ def test_recipient_schema_rules(chart_dir: str) -> None:
         {
             "dbMigrator.enabled": False,
             "vikunja.enabled": False,
+            "workers.enabled": False,
             "caddyTailscale.tailnet": "example.ts.net",
         },
         json_settings={"dbMigrator.backupEncryption.recipients": []},
@@ -4491,8 +4551,10 @@ def test_recipient_schema_rules(chart_dir: str) -> None:
         ("rustfs.dbBackupBucket", "Bad_Bucket"),
         ("database.appUser", "postgres"),
         ("database.appUser", "vikunja"),
+        ("database.appUser", "a_"),
         ("database.workerUser", "pg_worker"),
         ("database.workerUser", "vikunja"),
+        ("database.workerUser", "platform_worker_"),
         ("database.probeUser", "Bad-Role"),
         ("database.probeUser", "vikunja"),
     ],
@@ -5184,7 +5246,12 @@ def test_unified_api_egress_to_rustfs_exists_only_with_the_migrator(
     assert egress_ports_to(enabled, rustfs_labels) == {9000}
     disabled = resource(
         render(
-            Path(chart_dir), {"dbMigrator.enabled": False, "vikunja.enabled": False}
+            Path(chart_dir),
+            {
+                "dbMigrator.enabled": False,
+                "vikunja.enabled": False,
+                "workers.enabled": False,
+            },
         ),
         "NetworkPolicy",
         name,
@@ -5192,7 +5259,7 @@ def test_unified_api_egress_to_rustfs_exists_only_with_the_migrator(
     assert egress_ports_to(disabled, rustfs_labels) == set()
 
 
-def test_workers_read_schema_head_as_the_probe_role(chart_dir: str) -> None:
+def test_workers_connect_to_database_as_the_worker_role(chart_dir: str) -> None:
     documents = render(Path(chart_dir))
     pod = resource(documents, "Deployment", workload("workers"))["spec"]["template"][
         "spec"
@@ -5205,9 +5272,9 @@ def test_workers_read_schema_head_as_the_probe_role(chart_dir: str) -> None:
     assert env["PGSSLMODE"] == "verify-full"
     assert env["PGCHANNELBINDING"] == "require"
     assert env["PGSSLROOTCERT"] == "/etc/db-trust/ca.crt"
-    assert env["PGUSER"]["secretKeyRef"]["name"] == PROBE_CREDENTIAL
-    assert env["PGPASSWORD"]["secretKeyRef"]["name"] == PROBE_CREDENTIAL
-    assert secret_names_referenced(container) == {PROBE_CREDENTIAL}
+    assert env["PGUSER"]["secretKeyRef"]["name"] == WORKER_CREDENTIAL
+    assert env["PGPASSWORD"]["secretKeyRef"]["name"] == WORKER_CREDENTIAL
+    assert secret_names_referenced(container) == {WORKER_CREDENTIAL}
     assert "DATABASE_URL" not in env
     assert not [name for name in env if name.startswith(("AWS_", "DB_BACKUP_"))]
     assert any(
@@ -5220,19 +5287,29 @@ def test_workers_read_schema_head_as_the_probe_role(chart_dir: str) -> None:
     assert egress_ports_to(policy, DATABASE_SELECTOR) == {5432}
 
 
-def test_workers_have_no_database_access_without_the_migrator(chart_dir: str) -> None:
-    documents = render(
+def test_workers_require_the_migrator(chart_dir: str) -> None:
+    error = render_error(
         Path(chart_dir), {"dbMigrator.enabled": False, "vikunja.enabled": False}
     )
-    pod = resource(documents, "Deployment", workload("workers"))["spec"]["template"][
-        "spec"
-    ]
-    container = pod["containers"][0]
-    env = environment(container)
-    assert "DB_SCHEMA_HEAD_FILE" not in env and "PGUSER" not in env
-    assert "timeoutSeconds" not in container["readinessProbe"]
-    policy = resource(documents, "NetworkPolicy", f"{FULLNAME}-workers-netpol")
-    assert egress_ports_to(policy, DATABASE_SELECTOR) == set()
+    assert "workers.enabled requires dbMigrator.enabled=true" in error
+    assert "workers.enabled=false" in error
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "database.appUser",
+        "database.workerUser",
+        "database.probeUser",
+        "database.substrateUser",
+    ],
+)
+def test_database_role_named_null_renders_as_string_key(
+    chart_dir: str, field: str
+) -> None:
+    documents = render(Path(chart_dir), string_settings={field: "null"})
+    users = resource(documents, "postgresql", f"{RELEASE}-db")["spec"]["users"]
+    assert "null" in users and users["null"] == []
 
 
 def i16_profiles(chart: Path) -> dict[str, list[Manifest]]:
@@ -5484,6 +5561,7 @@ def test_token_rule_lists_exactly_the_accounts_of_this_render(
     accounts = [item for item in documents if item["kind"] == "ServiceAccount"]
     assert {item["metadata"]["name"] for item in accounts} == {
         workload("temporal-schema"),
+        f"{RELEASE}-temporal-guard",
         OPERATOR_ACCOUNT,
         *(account for account, _ in for_pods),
     }
@@ -6418,20 +6496,26 @@ def test_rustfs_admits_the_vikunja_pod_and_no_policy_selects_postgres(
 
 
 def test_vikunja_requires_the_migrator_and_names_the_way_out(chart_dir: str) -> None:
-    error = render_error(Path(chart_dir), {"dbMigrator.enabled": False})
+    error = render_error(
+        Path(chart_dir), {"dbMigrator.enabled": False, "workers.enabled": False}
+    )
     assert "vikunja.enabled requires dbMigrator.enabled=true" in error
     assert "vikunja.enabled=false" in error
     # Earlier messages still win.
     error = render_error(Path(chart_dir), {"rustfs.enabled": False})
     assert "dbMigrator.enabled requires rustfs.enabled=true" in error
-    both_off = {
+    all_off = {
         "dbMigrator.enabled": False,
         "vikunja.enabled": False,
+        "workers.enabled": False,
         "caddyTailscale.tailnet": "example.ts.net",
     }
-    render(Path(chart_dir), both_off, without_recipients=True)
+    render(Path(chart_dir), all_off, without_recipients=True)
     advice = (Path(chart_dir) / "templates/rustfs-secret.yaml").read_text()
-    assert "dbMigrator.enabled=false and vikunja.enabled=false" in advice
+    assert (
+        "dbMigrator.enabled=false, vikunja.enabled=false and workers.enabled=false"
+        in advice
+    )
 
 
 @pytest.mark.parametrize(
@@ -6636,6 +6720,230 @@ def test_sandboxed_containers_is_off_by_default_and_opt_in(chart_dir: str) -> No
     for kind, name in KATA_RESOURCES:
         obj = resource(enabled_docs, kind, name)
         assert obj["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+
+
+GUARD_ACCOUNT = f"{RELEASE}-temporal-guard"
+
+
+def test_token_guard_is_wired_only_on_the_frontend(chart_dir: str) -> None:
+    documents = render(
+        Path(chart_dir),
+        json_settings={"imagePullSecrets": [{"name": "registry-pull"}]},
+    )
+    deployments = temporal_deployments(documents)
+    policy = one_of_kind(documents, TOKEN_POLICY)
+    rule_name = policy["metadata"]["name"]
+
+    for role, deployment in deployments.items():
+        pod = deployment["spec"]["template"]["spec"]
+        if role != "frontend":
+            assert pod["serviceAccountName"] == f"{FULLNAME}-temporal-schema"
+            assert not pod.get("initContainers")
+            assert "imagePullSecrets" not in pod
+            assert "token-keys" not in {v["name"] for v in pod["volumes"]}
+            assert "kube-api-access" not in {v["name"] for v in pod["volumes"]}
+            continue
+
+        assert pod["serviceAccountName"] == GUARD_ACCOUNT
+        assert pod["imagePullSecrets"] == [{"name": "registry-pull"}]
+        (guard,) = pod["initContainers"]
+        assert guard["name"] == "token-guard"
+        assert guard["restartPolicy"] == "Always"
+        assert guard["image"].startswith("ghcr.io/agent-director/platform-worker:")
+        # Guard defaults to IfNotPresent even though workers.image.pullPolicy defaults to Always.
+        assert guard["imagePullPolicy"] == "IfNotPresent"
+        assert guard["command"] == ["python", "-m", "temporal_access.token_guard"]
+
+        args = dict(zip(guard["args"][::2], guard["args"][1::2], strict=True))
+        assert args == {
+            "--audience": f"{TEMPORAL_FRONTEND}.{NAMESPACE}.svc/rule-check",
+            "--policy": rule_name,
+            "--binding": rule_name,
+            "--namespace": NAMESPACE,
+            "--service-account": GUARD_ACCOUNT,
+            "--keys-file": "/run/temporal-token-keys/jwks.json",
+            "--port": "8086",
+            "--api-server": "https://kubernetes.default.svc",
+            "--token-file": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            "--ca-file": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+        }
+        assert guard["ports"] == [
+            {"name": "guard-probe", "containerPort": 8086, "protocol": "TCP"}
+        ]
+        assert guard["startupProbe"] == {
+            "httpGet": {"path": "/started", "port": "guard-probe"},
+            "periodSeconds": 5,
+            "failureThreshold": 720,
+        }
+        guard_startup_seconds = (
+            guard["startupProbe"]["periodSeconds"]
+            * guard["startupProbe"]["failureThreshold"]
+        )
+        namespace_job = temporal_jobs(documents)[f"{RELEASE}-temporal-namespace-1"]
+        assert namespace_job["spec"]["activeDeadlineSeconds"] >= guard_startup_seconds
+        assert namespace_job["spec"]["activeDeadlineSeconds"] == guard_startup_seconds
+
+        longer_docs = render(
+            Path(chart_dir), {"temporal.schema.activeDeadlineSeconds": 4200}
+        )
+        assert (
+            temporal_jobs(longer_docs)[f"{RELEASE}-temporal-namespace-1"]["spec"][
+                "activeDeadlineSeconds"
+            ]
+            == 4200
+        )
+        assert guard["readinessProbe"] == {
+            "httpGet": {"path": "/ready", "port": "guard-probe"},
+            "periodSeconds": 5,
+        }
+        assert guard["livenessProbe"] == {
+            "httpGet": {"path": "/alive", "port": "guard-probe"},
+            "periodSeconds": 15,
+        }
+
+        guard_mounts = {m["name"]: m for m in guard["volumeMounts"]}
+        assert guard_mounts["token-keys"]["mountPath"] == "/run/temporal-token-keys"
+        assert not guard_mounts["token-keys"].get("readOnly", False)
+        assert (
+            guard_mounts["kube-api-access"]["mountPath"]
+            == "/var/run/secrets/kubernetes.io/serviceaccount"
+        )
+        assert guard_mounts["kube-api-access"]["readOnly"] is True
+        assert guard_mounts["guard-tmp"]["mountPath"] == "/tmp"
+        assert "scratch" not in guard_mounts
+
+        (server,) = pod["containers"]
+        server_mounts = {m["name"]: m for m in server["volumeMounts"]}
+        assert server_mounts["token-keys"] == {
+            "name": "token-keys",
+            "mountPath": "/run/temporal-token-keys",
+            "readOnly": True,
+        }
+        assert "kube-api-access" not in server_mounts
+        assert "guard-tmp" not in server_mounts
+
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        assert volumes["token-keys"] == {
+            "name": "token-keys",
+            "emptyDir": {"sizeLimit": "1Mi"},
+        }
+        assert volumes["guard-tmp"] == {
+            "name": "guard-tmp",
+            "emptyDir": {"sizeLimit": "16Mi"},
+        }
+        projected = volumes["kube-api-access"]["projected"]["sources"]
+        assert projected == [
+            {"serviceAccountToken": {"expirationSeconds": 3600, "path": "token"}},
+            {
+                "configMap": {
+                    "name": "kube-root-ca.crt",
+                    "items": [{"key": "ca.crt", "path": "ca.crt"}],
+                }
+            },
+        ]
+
+
+def test_token_guard_rbac_is_least_privilege(chart_dir: str) -> None:
+    documents = render(Path(chart_dir))
+    role = resource(documents, "Role", GUARD_ACCOUNT)
+    assert role["metadata"]["namespace"] == NAMESPACE
+    assert role["rules"] == [
+        {
+            "apiGroups": [""],
+            "resources": ["serviceaccounts/token"],
+            "resourceNames": [GUARD_ACCOUNT],
+            "verbs": ["create"],
+        }
+    ]
+    binding = resource(documents, "RoleBinding", GUARD_ACCOUNT)
+    assert binding["metadata"]["namespace"] == NAMESPACE
+    assert binding["roleRef"] == {
+        "apiGroup": "rbac.authorization.k8s.io",
+        "kind": "Role",
+        "name": GUARD_ACCOUNT,
+    }
+    assert binding["subjects"] == [
+        {"kind": "ServiceAccount", "name": GUARD_ACCOUNT, "namespace": NAMESPACE}
+    ]
+
+
+def test_token_guard_network_policy_survives_disabled_callers(chart_dir: str) -> None:
+    documents = render(
+        Path(chart_dir),
+        {
+            "workers.enabled": False,
+            "temporal.server.config.namespaces.create": False,
+        },
+        json_settings={
+            "networkPolicy.kubeApiServer.cidrs": ["10.96.0.1/32", "2001:db8::1/128"]
+        },
+    )
+    netpol = resource(documents, "NetworkPolicy", workload("temporal-guard-netpol"))
+    assert netpol["spec"]["ingress"] == []
+    assert netpol["spec"]["egress"] == [
+        {
+            "to": [
+                {"ipBlock": {"cidr": "10.96.0.1/32"}},
+                {"ipBlock": {"cidr": "2001:db8::1/128"}},
+            ],
+            "ports": [{"protocol": "TCP", "port": 6443}],
+        }
+    ]
+
+    custom_port_docs = render(
+        Path(chart_dir),
+        {"networkPolicy.kubeApiServer.port": 443},
+    )
+    custom_netpol = resource(
+        custom_port_docs, "NetworkPolicy", workload("temporal-guard-netpol")
+    )
+    assert custom_netpol["spec"]["egress"][0]["ports"] == [
+        {"protocol": "TCP", "port": 443}
+    ]
+
+
+def test_token_guard_requires_kube_api_server_cidrs_and_refuses_port_8086(
+    chart_dir: str,
+) -> None:
+    chart = Path(chart_dir)
+    error = render_error(chart, without_kube_api_server=True)
+    assert "networkPolicy.kubeApiServer.cidrs" in error
+    assert "kubectl get endpointslice" in error
+
+    port_error = render_error(chart, {"temporal.server.frontend.service.port": 8086})
+    assert "8086" in port_error
+
+    for bad_cidr in (
+        "10.96.0.1",
+        "not-a-cidr",
+        "10.96.0.1/33",
+        "0.0.0.0/0",
+        "::/0",
+        "999.999.999.999/32",
+        "256.0.0.1/32",
+        ":::/128",
+        "1234/128",
+        "10.96.0.1/32\nextra",
+    ):
+        bad = render_error(
+            chart, json_settings={"networkPolicy.kubeApiServer.cidrs": [bad_cidr]}
+        )
+        assert SCHEMA_ERROR in bad, bad_cidr
+
+
+def test_token_guard_is_absent_in_kind_profile_without_api_cidrs(
+    chart_dir: str,
+) -> None:
+    documents = render(
+        Path(chart_dir),
+        {"temporal.enabled": False, "temporalDev.enabled": True},
+        without_kube_api_server=True,
+    )
+    names = {(d["kind"], d["metadata"]["name"]) for d in documents}
+    assert ("ServiceAccount", GUARD_ACCOUNT) not in names
+    assert ("Role", GUARD_ACCOUNT) not in names
+    assert ("RoleBinding", GUARD_ACCOUNT) not in names
+    assert ("NetworkPolicy", workload("temporal-guard-netpol")) not in names
 
 
 def test_unified_api_public_origin_and_absent_allowed_origins(chart_dir: str) -> None:

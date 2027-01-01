@@ -47,6 +47,7 @@ from contracts.run_events import (
     is_run_object_key,
     validate_event_payload,
 )
+from contracts.run_types import ObjectRef
 
 __all__ = [
     "MAX_JSON_DEPTH",
@@ -148,7 +149,8 @@ class RunEventRow(GuardedModel):
     The payload is re-validated from its plain JSON form against the strict model
     for ``event_type`` and stored in canonical form (``exclude_none=True``), so
     no free-text field or unvalidated instance can be written. When ``run_id`` is
-    present, ``payload_object_key`` must belong to that run.
+    present, ``payload_object_key`` and every ``ObjectRef`` of the payload must
+    belong to that run.
     """
 
     event_type: RunEventType
@@ -166,6 +168,11 @@ class RunEventRow(GuardedModel):
             self.payload_object_key, self.run_id
         ):
             raise ValueError("payload_object_key does not belong to this run")
+        for _, value in validated:
+            if isinstance(value, ObjectRef) and not is_run_object_key(
+                value.key, self.run_id
+            ):
+                raise ValueError("an object of the payload does not belong to this run")
         return self
 
 
@@ -461,9 +468,9 @@ def register_value_rule(
 ) -> None:
     """Reject a value of any type for which ``accepts`` is false.
 
-    For a column that is not text but is held to a text rule, such as a JSONB list
-    of strings. The column is not a registered JSONB validator, so it does not
-    count towards ``registered_json_columns``.
+    For a non-text column held to a write-time predicate, such as a positive
+    integer sequence or a JSONB list of strings. The column is not a registered
+    JSONB validator, so it does not count towards ``registered_json_columns``.
     """
     _add_rule(model_cls, column, _TextRule(name, accepts, text_only=False))
 
@@ -485,7 +492,7 @@ def _passes_guard(value: object) -> bool:
 
 def _is_text_list(value: object) -> bool:
     return isinstance(value, list) and all(
-        isinstance(item, str) and _is_storable_text(item) for item in value
+        isinstance(item, str) and is_storable_text(item) for item in value
     )
 
 
@@ -556,7 +563,7 @@ def json_depth_exceeds(value: object, limit: int = MAX_JSON_DEPTH) -> bool:
     return False
 
 
-def _is_storable_text(value: str) -> bool:
+def is_storable_text(value: str) -> bool:
     """Return whether PostgreSQL can store ``value``: no NUL and no lone surrogate."""
     try:
         value.encode("utf-8")
@@ -585,7 +592,7 @@ def _is_json_data(value: object) -> bool:
         elif isinstance(item, (list, tuple)):
             stack.extend(item)
         elif isinstance(item, str):
-            if not _is_storable_text(item):
+            if not is_storable_text(item):
                 return False
         elif isinstance(item, float):
             if not math.isfinite(item):
