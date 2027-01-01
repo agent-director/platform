@@ -17,7 +17,6 @@ from _fake_s3 import (
     FakeS3Request,
     FakeS3Server,
     b2_etag_behavior,
-    b2_if_none_match_behavior,
     rustfs_behavior,
 )
 
@@ -167,7 +166,6 @@ def test_upload_order_sends_dumps_first_and_set_json_age_last(tmp_path: Path) ->
         ]
         assert server.put_order(_RECENT_BUCKET) == expected
         assert report.uploads[0].keys == tuple(expected)
-        assert not report.uploads[0].skipped_existing
 
 
 def test_mid_upload_failure_leaves_no_set_json_age_in_bucket(tmp_path: Path) -> None:
@@ -285,15 +283,16 @@ def test_daily_validates_monthly_bucket_and_credentials_eagerly_on_day_4(
             )
 
 
-def test_if_none_match_monthly_prefix_and_day2_skip(tmp_path: Path) -> None:
-    profile = replace(offsite.B2_DEFAULT_PROFILE, if_none_match=True)
-    sealed_d1, _ = _make_sealed_folder(
+def test_monthly_days_1_and_2_keep_separate_prefixes_without_overwriting(
+    tmp_path: Path,
+) -> None:
+    sealed_d1, m1 = _make_sealed_folder(
         tmp_path,
         name="day1",
         taken_at="2026-12-01T04:00:00Z",
         stamp="20261201T040000Z-11111111",
     )
-    sealed_d2, _ = _make_sealed_folder(
+    sealed_d2, m2 = _make_sealed_folder(
         tmp_path,
         name="day2",
         taken_at="2026-12-02T04:00:00Z",
@@ -301,7 +300,7 @@ def test_if_none_match_monthly_prefix_and_day2_skip(tmp_path: Path) -> None:
     )
     with FakeS3Server(
         tmp_path,
-        b2_if_none_match_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
+        b2_etag_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
     ) as server:
         cfg = _config(
             server,
@@ -309,77 +308,31 @@ def test_if_none_match_monthly_prefix_and_day2_skip(tmp_path: Path) -> None:
             tier=offsite.Tier.DAILY,
             monthly_bucket=_MONTHLY_BUCKET,
             monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
-            profile=profile,
         )
         r1 = _run_upload(sealed_d1, cfg)
-        assert r1.uploads[1].prefix == "home/1234567890/2026-12/"
-        assert not r1.uploads[1].skipped_existing
+        assert r1.uploads[1].prefix == m1.prefix
 
         server.reset_requests()
         r2 = _run_upload(sealed_d2, cfg)
-        assert r2.uploads[1].prefix == "home/1234567890/2026-12/"
-        assert r2.uploads[1].skipped_existing is True
-        assert r2.uploads[1].keys == (
-            "home/1234567890/2026-12/platform.dump.age",
-            "home/1234567890/2026-12/vikunja.dump.age",
-        )
+        assert r2.uploads[1].prefix == m2.prefix
+        assert r2.uploads[1].prefix != r1.uploads[1].prefix
         monthly_puts = [req for req in server.requests if req.bucket == _MONTHLY_BUCKET]
         assert {req.access_key for req in monthly_puts} == {MONTHLY_ACCESS}
         assert {
             req.access_key for req in server.requests if req.bucket == _DAILY_BUCKET
         } == {WRITE_ACCESS}
-        # Only set.json.age sends If-None-Match: * on monthly, and returns 412.
-        assert [req.key for req in monthly_puts] == [
-            "home/1234567890/2026-12/platform.dump.age",
-            "home/1234567890/2026-12/vikunja.dump.age",
-            "home/1234567890/2026-12/set.json.age",
-        ]
-        assert monthly_puts[0].headers.get("if-none-match") is None
-        assert monthly_puts[1].headers.get("if-none-match") is None
-        assert monthly_puts[2].headers.get("if-none-match") == "*"
+        assert all(req.headers.get("if-none-match") is None for req in monthly_puts)
+        # Both day 1 and day 2 complete sets exist intact under distinct prefixes.
+        monthly_keys = set(server.keys(_MONTHLY_BUCKET))
+        assert f"{m1.prefix}platform.dump.age" in monthly_keys
+        assert f"{m1.prefix}set.json.age" in monthly_keys
+        assert f"{m2.prefix}platform.dump.age" in monthly_keys
+        assert f"{m2.prefix}set.json.age" in monthly_keys
 
 
-def test_if_none_match_retry_412_after_500_raises_never_promotes(
+def test_interrupted_upload_retry_seals_daily_and_monthly_cleanly(
     tmp_path: Path,
 ) -> None:
-    profile = replace(offsite.B2_DEFAULT_PROFILE, if_none_match=True)
-    sealed, _ = _make_sealed_folder(
-        tmp_path,
-        taken_at="2026-12-01T04:00:00Z",
-        stamp="20261201T040000Z-11111111",
-    )
-    with FakeS3Server(
-        tmp_path,
-        b2_if_none_match_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
-    ) as server:
-        # Monthly set.json.age fails with 500 on attempt 1, then gets 412 on attempt 2.
-        server.fail_key_suffix(
-            "2026-12/set.json.age", status=500, code="InternalError", count=1
-        )
-        server.fail_key_suffix(
-            "2026-12/set.json.age", status=412, code="PreconditionFailed", count=1
-        )
-        with pytest.raises(BackupUploadError, match="unverified 412"):
-            _run_upload(
-                sealed,
-                _config(
-                    server,
-                    bucket=_DAILY_BUCKET,
-                    tier=offsite.Tier.DAILY,
-                    monthly_bucket=_MONTHLY_BUCKET,
-                    monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
-                    profile=profile,
-                ),
-            )
-        assert "home/1234567890/2026-12/set.json.age" not in server.keys(
-            _MONTHLY_BUCKET
-        )
-
-
-def test_interrupted_upload_never_poisons_recent_or_monthly_with_if_none_match(
-    tmp_path: Path,
-) -> None:
-    profile = replace(offsite.B2_DEFAULT_PROFILE, if_none_match=True)
     sealed, manifest = _make_sealed_folder(
         tmp_path,
         taken_at="2026-12-01T04:00:00Z",
@@ -387,7 +340,7 @@ def test_interrupted_upload_never_poisons_recent_or_monthly_with_if_none_match(
     )
     with FakeS3Server(
         tmp_path,
-        b2_if_none_match_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
+        b2_etag_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
     ) as server:
         cfg = _config(
             server,
@@ -395,7 +348,6 @@ def test_interrupted_upload_never_poisons_recent_or_monthly_with_if_none_match(
             tier=offsite.Tier.DAILY,
             monthly_bucket=_MONTHLY_BUCKET,
             monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
-            profile=profile,
         )
         # First run: platform.dump.age uploads, vikunja.dump.age fails all 3 attempts.
         server.fail_key_suffix(
@@ -404,39 +356,14 @@ def test_interrupted_upload_never_poisons_recent_or_monthly_with_if_none_match(
         with pytest.raises(BackupUploadError):
             _run_upload(sealed, cfg)
         assert f"{manifest.prefix}set.json.age" not in server.keys(_DAILY_BUCKET)
+        assert f"{manifest.prefix}set.json.age" not in server.keys(_MONTHLY_BUCKET)
 
         # Second run with identical command succeeds and seals both daily and monthly.
         report = _run_upload(sealed, cfg)
-        assert not report.uploads[0].skipped_existing
-        assert not report.uploads[1].skipped_existing
-        assert f"{manifest.prefix}set.json.age" in server.keys(_DAILY_BUCKET)
-        assert "home/1234567890/2026-12/set.json.age" in server.keys(_MONTHLY_BUCKET)
-
-
-def test_default_if_none_match_false_keeps_unique_monthly_prefix(
-    tmp_path: Path,
-) -> None:
-    sealed, manifest = _make_sealed_folder(
-        tmp_path,
-        taken_at="2026-12-02T05:00:00Z",
-        stamp="20261202T050000Z-deadbeef",
-    )
-    assert offsite.B2_DEFAULT_PROFILE.if_none_match is False
-    with FakeS3Server(
-        tmp_path,
-        b2_etag_behavior(write_keys=frozenset({WRITE_ACCESS, MONTHLY_ACCESS})),
-    ) as server:
-        report = _run_upload(
-            sealed,
-            _config(
-                server,
-                bucket=_DAILY_BUCKET,
-                tier=offsite.Tier.DAILY,
-                monthly_bucket=_MONTHLY_BUCKET,
-                monthly_credentials=_creds(MONTHLY_ACCESS, MONTHLY_SECRET),
-            ),
-        )
+        assert report.uploads[0].prefix == manifest.prefix
         assert report.uploads[1].prefix == manifest.prefix
+        assert f"{manifest.prefix}set.json.age" in server.keys(_DAILY_BUCKET)
+        assert f"{manifest.prefix}set.json.age" in server.keys(_MONTHLY_BUCKET)
         assert report.uploads[1].prefix != "home/1234567890/2026-12/"
 
 
@@ -699,7 +626,6 @@ def test_concurrent_upload_on_same_locked_folder_raises_lock_timeout(
 def test_b2_default_profile_has_expected_configurable_defaults() -> None:
     profile = offsite.B2_DEFAULT_PROFILE
     assert profile.proof is UploadProof.ETAG_MD5
-    assert profile.if_none_match is False
     assert profile.max_single_put_bytes == 5 * 1024**3
     assert profile.part_size_bytes == 100 * 1024 * 1024
     assert profile.timeout_s > 0
@@ -793,6 +719,7 @@ def test_probe_target_b2_like_server_with_read_key_passes_and_recommends_etag_md
     assert report.passed is True
     assert report.versioning_enabled is True
     assert report.etag_matches_md5 is True
+    assert report.object_lock == "compliance"
     assert report.recommended_proof == UploadProof.ETAG_MD5.value
     assert report.read_key_saw_v1 is True
     assert report.bad_md5_put.status == "refused"
@@ -808,11 +735,71 @@ def test_probe_target_rustfs_like_server_recommends_sha256_echo(tmp_path: Path) 
             endpoint=server.endpoint,
             bucket="probe-throwaway",
             credentials=_creds(),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
             ca_bundle=server.ca_bundle,
         )
     assert report.passed is True
+    assert report.object_lock == "compliance"
     assert report.recommended_proof == UploadProof.SHA256_ECHO.value
-    assert report.recommended_if_none_match is True
+    assert report.if_none_match.status == "honoured"
+
+
+def test_probe_target_fails_when_object_lock_disabled_even_with_write_only_key(
+    tmp_path: Path,
+) -> None:
+    behavior = b2_etag_behavior(object_lock=False, enforce_key_permissions=True)
+    with FakeS3Server(tmp_path, behavior) as server:
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(WRITE_ACCESS, WRITE_SECRET),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
+            ca_bundle=server.ca_bundle,
+        )
+    assert report.versioning_enabled is True
+    assert report.write_key_delete_version.status == "denied"
+    assert report.read_key_saw_v1 is True
+    assert report.object_lock == "missing"
+    assert report.passed is False
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_lock"),
+    [
+        ({"object_lock_mode": "GOVERNANCE"}, "governance"),
+        ({"object_lock_retain_seconds": -60}, "missing"),
+    ],
+)
+def test_probe_target_rejects_governance_or_expired_object_lock(
+    tmp_path: Path,
+    overrides: dict[str, object],
+    expected_lock: str,
+) -> None:
+    with FakeS3Server(tmp_path, b2_etag_behavior(**overrides)) as server:
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(WRITE_ACCESS, WRITE_SECRET),
+            read_credentials=_creds(READ_ACCESS, READ_SECRET),
+            ca_bundle=server.ca_bundle,
+        )
+    assert report.object_lock == expected_lock
+    assert report.passed is False
+
+
+def test_probe_target_without_read_credentials_reports_not_measured_and_fails(
+    tmp_path: Path,
+) -> None:
+    with FakeS3Server(tmp_path, b2_etag_behavior()) as server:
+        report = offsite.probe_target(
+            endpoint=server.endpoint,
+            bucket="probe-throwaway",
+            credentials=_creds(WRITE_ACCESS, WRITE_SECRET),
+            ca_bundle=server.ca_bundle,
+        )
+    assert report.object_lock == "not_measured"
+    assert report.read_key_saw_v1 is None
+    assert report.passed is False
 
 
 def test_probe_target_fails_when_server_accepts_bad_content_md5(tmp_path: Path) -> None:
@@ -978,28 +965,6 @@ def test_probe_target_500_on_overwrite_or_delete_by_name_fails_passed(
         assert report.overwrite_put.status == "error"
     else:
         assert report.delete_by_name.status == "error"
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ("true", True),
-        ("TRUE", True),
-        (" 1 ", True),
-        ("yes", True),
-        ("false", False),
-        ("0", False),
-        ("No", False),
-    ],
-)
-def test_parse_bool_valid_and_invalid(raw: str, expected: bool) -> None:
-    assert offsite.parse_bool(raw, label="FLAG") is expected
-
-
-@pytest.mark.parametrize("bad", ["", "maybe", "2", "on", "off"])
-def test_parse_bool_rejects_ambiguous_values(bad: str) -> None:
-    with pytest.raises(BackupConfigError, match="FLAG"):
-        offsite.parse_bool(bad, label="FLAG")
 
 
 def test_offsite_config_monthly_validation_boundaries() -> None:

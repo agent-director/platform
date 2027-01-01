@@ -46,6 +46,8 @@ class FakeS3Behavior:
 
     versioned: bool = True
     object_lock: bool = True
+    object_lock_mode: Literal["COMPLIANCE", "GOVERNANCE"] = "COMPLIANCE"
+    object_lock_retain_seconds: int = 86_400
     verify_content_md5: bool = True
     accept_bad_md5: bool = False
     checksum_sha256_mode: Literal["echo", "omit", "reject"] = "echo"
@@ -81,14 +83,6 @@ def b2_etag_behavior(**overrides: Any) -> FakeS3Behavior:
             etag_mode="md5",
             if_none_match_mode="ignore",
         ),
-        **overrides,
-    )
-
-
-def b2_if_none_match_behavior(**overrides: Any) -> FakeS3Behavior:
-    """Backblaze B2-like server that also honours If-None-Match: *."""
-    return replace(
-        b2_etag_behavior(if_none_match_mode="honour"),
         **overrides,
     )
 
@@ -594,6 +588,14 @@ class FakeS3Server:
             headers["ETag"] = target.etag
         if self.behavior.versioned:
             headers["x-amz-version-id"] = target.version_id
+        if target.locked:
+            headers["x-amz-object-lock-mode"] = self.behavior.object_lock_mode
+            retain_until = dt.datetime.now(dt.UTC) + dt.timedelta(
+                seconds=self.behavior.object_lock_retain_seconds
+            )
+            headers["x-amz-object-lock-retain-until-date"] = retain_until.strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
         return 200, headers, target.body
 
     def _handle_delete(self, req: FakeS3Request) -> tuple[int, dict[str, str], bytes]:

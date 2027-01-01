@@ -540,21 +540,18 @@ director-db backup upload --from DIR --tier {recent,daily} --credentials DIR
                           [--monthly-credentials DIR] [--endpoint URL] [--region REGION]
                           [--bucket NAME] [--monthly-bucket NAME] [--ca-bundle PATH]
                           [--proof {sha256-echo,etag-md5,content-md5-only}]
-                          [--if-none-match | --no-if-none-match] [--storage-class CLASS]
-                          [--timeout SECONDS]
+                          [--storage-class CLASS] [--timeout SECONDS]
 director-db backup probe-target --credentials DIR --bucket NAME
                                 [--read-credentials DIR] [--endpoint URL]
                                 [--region REGION] [--ca-bundle PATH] [--timeout SECONDS]
 ```
 
-Both commands need no database (`PG*` variables are neither read nor required) and import `agent_director_db/offsite.py` lazily so the other CLI commands do not load the `ops` extra. Both accept `--endpoint` (default `$DB_BACKUP_S3_ENDPOINT`, must be `https://`), `--region` (default `$AWS_REGION` or `us-east-1`), and `--ca-bundle` (default `$AWS_CA_BUNDLE`; when omitted, the system trust store is used). `upload` also reads `$DB_BACKUP_OFFSITE_IF_NONE_MATCH` (`true`/`false`/`1`/`0`/`yes`/`no`) when neither `--if-none-match` nor `--no-if-none-match` is passed.
+Both commands need no database (`PG*` variables are neither read nor required) and import `agent_director_db/offsite.py` lazily so the other CLI commands do not load the `ops` extra. Both accept `--endpoint` (default `$DB_BACKUP_S3_ENDPOINT`, must be `https://`), `--region` (default `$AWS_REGION` or `us-east-1`), and `--ca-bundle` (default `$AWS_CA_BUNDLE`; when omitted, the system trust store is used).
 
 **Object naming and tiers.** `upload` reads `upload.json` from `--from` and uploads every listed file in exact manifest order, with `set.json.age` last, under `<installation>/<system_identifier>/<UTC time>-<8 hex>/`.
 
 - `--tier recent` uploads to `--bucket` (default `$DB_BACKUP_BUCKET`) only. Passing `--monthly-bucket` or `--monthly-credentials` is refused.
-- `--tier daily` uploads to `--bucket` (default `$DB_BACKUP_BUCKET`) and requires both `--monthly-bucket` (default `$DB_BACKUP_MONTHLY_BUCKET`, which must differ from `--bucket`) and `--monthly-credentials` on every run, even on UTC days 4 through 31. When `taken_at` in `upload.json` (in UTC) falls on day 1, 2, or 3, a second copy is also uploaded to the monthly bucket.
-- With `--if-none-match` enabled, the monthly prefix becomes `<installation>/<system_identifier>/<YYYY-MM>/` and `If-None-Match: *` is sent only on `set.json.age` (never on `recent`, `daily`, or dump files). An interrupted upload therefore never poisons a prefix; once all dumps are verified and uploaded, a `412 PreconditionFailed` on attempt 1 of monthly `set.json.age` skips overwriting the existing monthly commit (`skipped-existing`), while a `412` on any retry attempt (`>= 2`) always fails. Because days 2 and 3 still upload dump objects before `set.json.age` returns `412`, this mode requires versioning and Object Lock on the monthly bucket (so day 1's locked versions remain intact for version-aware restores) and does not save dump storage on days 2 and 3 under a write-only key.
-- With `--if-none-match` disabled (the default until measured), the monthly copy uses the normal `<UTC time>-<8 hex>/` prefix, so up to 3 separate monthly copies are kept per month (UTC days 1, 2, and 3) — up to 3× monthly bucket storage over the 365-day lock window.
+- `--tier daily` uploads to `--bucket` (default `$DB_BACKUP_BUCKET`) and requires both `--monthly-bucket` (default `$DB_BACKUP_MONTHLY_BUCKET`, which must differ from `--bucket`) and `--monthly-credentials` on every run, even on UTC days 4 through 31. When `taken_at` in `upload.json` (in UTC) falls on day 1, 2, or 3, a second copy is also uploaded to the monthly bucket under the same unique `<UTC time>-<8 hex>/` prefix, so up to 3 separate monthly copies are kept per month (up to 3× monthly bucket storage over the 365-day lock window) and later days never overwrite earlier dumps.
 
 **Proof of success.** `--proof` (or `$DB_BACKUP_OFFSITE_PROOF`) controls how a `PutObject` 2xx response is verified:
 
@@ -567,7 +564,6 @@ Both commands need no database (`PG*` variables are neither read nor required) a
 | Field | Default | Status |
 |---|---|---|
 | `proof` | `etag-md5` | not measured yet |
-| `if_none_match` | `False` | not measured yet (avoids partial `<YYYY-MM>/` collisions across days 1–3) |
 | `max_single_put_bytes` | `5 * 1024**3` (5 GiB) | S3 single-request `PutObject` limit |
 | `part_size_bytes` | `100 * 1024 * 1024` (100 MiB) | not measured yet (intended multipart part size for future large sets; B2 and S3 allow at most 10,000 parts) |
 | `timeout_s` | `600.0` | not measured yet (one deadline shared by all files and targets in a run) |
@@ -579,16 +575,16 @@ Both commands need no database (`PG*` variables are neither read nor required) a
 
 **Credentials and folder checks.** `--credentials`, `--monthly-credentials` and `--read-credentials` each name a directory holding two regular files: `accessKey` and `secretKey` (each one printable UTF-8 line, at most 1024 bytes). Symlinks are allowed inside credential directories so Kubernetes Secret mounts (via `..data`) work. Values are hidden from `repr` and never appear in logs, error messages or stdout.
 
-`--from` may be mounted read-only. `upload` opens it with `O_DIRECTORY | O_NOFOLLOW`, requires it to belong to the invoking user, and holds a non-blocking exclusive `flock` on it for the run. Before uploading anything, it reads `upload.json` (at most 64 KiB) and refuses unexpected or missing files, non-regular files or symlinks, empty files, files larger than `max_single_put_bytes`, files that do not start with the `age` v1 header (`age-encryption.org/v1\n`), and SHA-256 or MD5 mismatches against `upload.json`. On success, it logs and appends a summary line (`offsite upload tier=<tier> <role>:s3://<bucket>/<prefix>(<count>|skipped-existing) ...`) to `/dev/termination-log`.
+`--from` may be mounted read-only. `upload` opens it with `O_DIRECTORY | O_NOFOLLOW`, requires it to belong to the invoking user, and holds a non-blocking exclusive `flock` on it for the run. Before uploading anything, it reads `upload.json` (at most 64 KiB) and refuses unexpected or missing files, non-regular files or symlinks, empty files, files larger than `max_single_put_bytes`, files that do not start with the `age` v1 header (`age-encryption.org/v1\n`), and SHA-256 or MD5 mismatches against `upload.json`. On success, it logs and appends a summary line (`offsite upload tier=<tier> <role>:s3://<bucket>/<prefix>(<count>) ...`) to `/dev/termination-log`.
 
 **Measuring a B2 target (`probe-target`).** Run this one command against a throwaway bucket (for example, one with a 1-day Object Lock) once a Backblaze B2 account exists to measure its S3 checksum, `If-None-Match`, write-key, and Object Lock behaviour:
 
 ```sh
 director-db backup probe-target --endpoint https://<s3-endpoint> --bucket <throwaway-bucket> \
-  --credentials <write-key-dir> [--read-credentials <read-key-dir>]
+  --credentials <write-key-dir> --read-credentials <read-key-dir>
 ```
 
-`--bucket` is required explicitly and never falls back to `$DB_BACKUP_BUCKET`. The probe writes under a unique `probe-<UTC>-<8 hex>/` prefix, scopes all list calls to that prefix with `MaxKeys=10`, and checks valid `Content-MD5` upload, versioning (`VersionId`), ETag-vs-MD5, wrong `Content-MD5` refusal, `ChecksumSHA256` echo, `If-None-Match: *` behaviour, write-key denial of list/get/delete-version, overwrite plus delete-by-name, and (with `--read-credentials`) whether the original `v1` version survived intact. It prints a sanitized JSON `ProbeReport` to stdout (no credentials, raw responses, `str(exc)`, or payload bytes) including `recommended_proof`, `recommended_if_none_match`, and `passed`.
+`--bucket` is required explicitly and never falls back to `$DB_BACKUP_BUCKET`. The probe writes under a unique `probe-<UTC>-<8 hex>/` prefix, scopes all list calls to that prefix with `MaxKeys=10`, and checks valid `Content-MD5` upload, versioning (`VersionId`), ETag-vs-MD5, wrong `Content-MD5` refusal, `ChecksumSHA256` echo, `If-None-Match: *` behaviour, write-key denial of list/get/delete-version, overwrite plus delete-by-name, and (with `--read-credentials`) whether the original `v1` version survived intact and carries compliance-mode Object Lock (`ObjectLockMode == "COMPLIANCE"` with a future `ObjectLockRetainUntilDate`). It prints a sanitized JSON `ProbeReport` to stdout (no credentials, raw responses, `str(exc)`, or payload bytes) including `object_lock` (`compliance`, `governance`, `missing`, or `not_measured`), `recommended_proof`, and `passed`. Passing (`passed: true`, exit `0`) requires `--read-credentials` and `object_lock == "compliance"`; without `--read-credentials`, `object_lock` is `"not_measured"` and `passed` is `false`.
 
 **Exit codes.** `0` on success (`probe-target` exits `0` only when `passed` is true), `1` on error (configuration, verification, upload failure, timeout budget expiry, or `probe-target` reporting `passed: false`), `2` on invalid arguments (argparse), `75` (`EX_TEMPFAIL`) when another command holds the `flock` lock on `--from`, and `129` (`SIGHUP`), `130` (`SIGINT`), `131` (`SIGQUIT`) or `143` (`SIGTERM`) when interrupted by a signal.
 

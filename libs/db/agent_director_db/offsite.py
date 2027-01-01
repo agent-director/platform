@@ -43,9 +43,6 @@ _MAX_UPLOAD_MANIFEST_BYTES = 64 * 1024
 _HASH_CHUNK_BYTES = 1024 * 1024
 _PROBE_MAX_KEYS = 10
 
-_TRUE_STRINGS = frozenset({"true", "1", "yes"})
-_FALSE_STRINGS = frozenset({"false", "0", "no"})
-
 _logger = logging.getLogger("agent_director_db.offsite")
 
 
@@ -69,8 +66,6 @@ class OffsiteProfile:
 
     # not measured yet: conservative default matching B2 MD5 ETag behavior
     proof: UploadProof = UploadProof.ETAG_MD5
-    # not measured yet: False avoids partial <YYYY-MM>/ collisions across days 1-3
-    if_none_match: bool = False
     # S3 single-request PutObject limit (5 GiB)
     max_single_put_bytes: int = backup.MAX_SINGLE_PUT_BYTES
     # not measured yet: intended multipart part size (100 MiB) for future large sets
@@ -169,7 +164,6 @@ class TargetUpload:
     bucket: str
     prefix: str
     keys: tuple[str, ...]
-    skipped_existing: bool = False
 
 
 @dataclass(frozen=True)
@@ -226,19 +220,9 @@ class ProbeReport:
     read_key_list_versions: ProbeStep | None
     read_key_get_v1: ProbeStep | None
     read_key_saw_v1: bool | None
+    object_lock: str
     recommended_proof: str
-    recommended_if_none_match: bool
     passed: bool
-
-
-def parse_bool(raw: str, *, label: str) -> bool:
-    """Parse a strict boolean string; reject anything ambiguous."""
-    normalized = raw.strip().lower()
-    if normalized in _TRUE_STRINGS:
-        return True
-    if normalized in _FALSE_STRINGS:
-        return False
-    raise BackupConfigError(f"{label} must be one of true/false/1/0/yes/no")
 
 
 def _read_credential_file(directory: Path, name: str) -> str:
@@ -378,14 +362,6 @@ def _verify_folder_files(
     return verified
 
 
-def _monthly_prefix(manifest: backup_set.UploadManifest, *, if_none_match: bool) -> str:
-    if not if_none_match:
-        return manifest.prefix
-    taken_utc = manifest.taken_at.astimezone(UTC)
-    parent = manifest.prefix.rstrip("/").rsplit("/", 1)[0]
-    return f"{parent}/{taken_utc.strftime('%Y-%m')}/"
-
-
 def _build_targets(
     config: OffsiteConfig, manifest: backup_set.UploadManifest
 ) -> list[_TargetSpec]:
@@ -405,9 +381,7 @@ def _build_targets(
             _TargetSpec(
                 role="monthly",
                 bucket=config.monthly_bucket,
-                prefix=_monthly_prefix(
-                    manifest, if_none_match=config.profile.if_none_match
-                ),
+                prefix=manifest.prefix,
                 credentials=config.monthly_credentials,
             )
         )
@@ -416,8 +390,7 @@ def _build_targets(
 
 def _format_summary(report: UploadReport) -> str:
     parts = [
-        f"{item.role}:s3://{item.bucket}/{item.prefix}"
-        f"({'skipped-existing' if item.skipped_existing else len(item.keys)})"
+        f"{item.role}:s3://{item.bucket}/{item.prefix}({len(item.keys)})"
         for item in report.uploads
     ]
     return f"offsite upload tier={report.tier} " + " ".join(parts)
@@ -433,8 +406,9 @@ def upload_set(
 
     Dumps are uploaded in exact manifest order with ``set.json.age`` last. On
     ``Tier.DAILY`` when ``manifest.taken_at`` (in UTC) falls on day 1, 2, or 3,
-    a second copy is uploaded to ``monthly_bucket``. All files and targets share
-    one ``backup.Budget(config.profile.timeout_s)``.
+    a second copy is uploaded to ``monthly_bucket`` under the same unique
+    per-run prefix. All files and targets share one
+    ``backup.Budget(config.profile.timeout_s)``.
     """
     profile = config.profile
     budget = backup.Budget(profile.timeout_s)
@@ -457,7 +431,7 @@ def upload_set(
             region=config.region,
             ca_bundle=config.ca_bundle,
         )
-        dump_writer = backup.S3ObjectWriter(
+        writer = backup.S3ObjectWriter(
             conn,
             client=client,
             proof=profile.proof,
@@ -466,26 +440,9 @@ def upload_set(
             max_single_put_bytes=profile.max_single_put_bytes,
             connect_timeout_s=profile.connect_timeout_s,
         )
-        conditional_commit = target.role == "monthly" and profile.if_none_match
-        commit_writer = (
-            backup.S3ObjectWriter(
-                conn,
-                client=client,
-                proof=profile.proof,
-                if_none_match=True,
-                storage_class=profile.storage_class,
-                max_single_put_bytes=profile.max_single_put_bytes,
-                connect_timeout_s=profile.connect_timeout_s,
-            )
-            if conditional_commit
-            else dump_writer
-        )
         uploaded_keys: list[str] = []
-        skipped_existing = False
         for item in verified_files:
             folder.require()
-            is_commit = item.entry.name == backup_set.SEALED_SET_FILE
-            writer = commit_writer if is_commit else dump_writer
             key = f"{target.prefix}{item.entry.name}"
             outcome, attempt_used = backup.upload_with_retries(
                 writer,
@@ -500,15 +457,6 @@ def upload_set(
                 expected_stat=item.stat_key,
             )
             if outcome is backup.PutOutcome.ALREADY_EXISTS:
-                if conditional_commit and is_commit and attempt_used == 1:
-                    _logger.info(
-                        "skipping %s commit s3://%s/%s: already exists (412)",
-                        target.role,
-                        target.bucket,
-                        key,
-                    )
-                    skipped_existing = True
-                    break
                 raise BackupUploadError(
                     f"upload of {key} returned 412 PreconditionFailed on attempt "
                     f"{attempt_used}; refusing to treat an unverified 412 as success"
@@ -520,7 +468,6 @@ def upload_set(
                 bucket=target.bucket,
                 prefix=target.prefix,
                 keys=tuple(uploaded_keys),
-                skipped_existing=skipped_existing,
             )
         )
 
@@ -535,7 +482,7 @@ def upload_set(
     return report
 
 
-def _error_step(exc: BaseException, *, default_status: str = "error") -> ProbeStep:
+def _error_step(exc: BaseException) -> ProbeStep:
     from botocore.exceptions import ClientError
 
     if isinstance(exc, ClientError):
@@ -544,12 +491,12 @@ def _error_step(exc: BaseException, *, default_status: str = "error") -> ProbeSt
         code = error.get("Code")
         http_status = meta.get("HTTPStatusCode") if isinstance(meta, dict) else None
         return ProbeStep(
-            status=default_status,
+            status="error",
             http_status=http_status if isinstance(http_status, int) else None,
             error_code=code if code is not None else "unknown",
             error_type=type(exc).__name__,
         )
-    return ProbeStep(status=default_status, error_type=type(exc).__name__)
+    return ProbeStep(status="error", error_type=type(exc).__name__)
 
 
 def _is_denied(step: ProbeStep) -> bool:
@@ -859,6 +806,28 @@ def _probe_overwrite_and_delete(
     return overwrite_put, delete_by_name
 
 
+def _classify_object_lock(got: Any, *, now: datetime) -> str:
+    if not isinstance(got, dict):
+        return "missing"
+    mode = got.get("ObjectLockMode")
+    retain_until = got.get("ObjectLockRetainUntilDate")
+    if not isinstance(mode, str) or not isinstance(retain_until, datetime):
+        return "missing"
+    retain_utc = (
+        retain_until.replace(tzinfo=UTC)
+        if retain_until.tzinfo is None
+        else retain_until.astimezone(UTC)
+    )
+    if retain_utc <= now:
+        return "missing"
+    normalized = mode.upper()
+    if normalized == "COMPLIANCE":
+        return "compliance"
+    if normalized == "GOVERNANCE":
+        return "governance"
+    return "missing"
+
+
 def _probe_read_key_v1(
     ctx: _ProbeContext,
     read_credentials: S3Credentials,
@@ -866,7 +835,7 @@ def _probe_read_key_v1(
     v1_key: str,
     v1_version_id: str | None,
     v1_payload: bytes,
-) -> tuple[ProbeStep, ProbeStep, bool]:
+) -> tuple[ProbeStep, ProbeStep, bool, str]:
     try:
         with ctx.client(read_credentials, "read_key_list_versions") as client:
             listed = client.list_object_versions(
@@ -888,7 +857,7 @@ def _probe_read_key_v1(
         list_step = _error_step(exc)
 
     if v1_version_id is None:
-        return list_step, ProbeStep(status="skipped_no_version_id"), False
+        return list_step, ProbeStep(status="skipped_no_version_id"), False, "missing"
 
     try:
         with ctx.client(read_credentials, "read_key_get_v1") as client:
@@ -897,15 +866,16 @@ def _probe_read_key_v1(
             )
             data = _read_bounded_body(got.get("Body"), len(v1_payload) + 1)
         exact = data == v1_payload
+        object_lock = _classify_object_lock(got, now=datetime.now(UTC))
         get_step = ProbeStep(
             status="ok" if exact else "mismatch",
             http_status=_response_http_status(got),
         )
-        return list_step, get_step, saw_v1 and exact
+        return list_step, get_step, saw_v1 and exact, object_lock
     except BackupTimeoutError:
         raise
     except Exception as exc:  # noqa: BLE001 -- probe records sanitized failure
-        return list_step, _error_step(exc), False
+        return list_step, _error_step(exc), False, "not_measured"
 
 
 def probe_target(
@@ -982,9 +952,12 @@ def probe_target(
     read_key_list_versions: ProbeStep | None = None
     read_key_get_v1: ProbeStep | None = None
     read_key_saw_v1: bool | None = None
+    object_lock = "not_measured"
     if read_credentials is not None:
-        read_key_list_versions, read_key_get_v1, read_key_saw_v1 = _probe_read_key_v1(
-            ctx, read_credentials, prefix, v1_key, v1_version_id, v1_payload
+        read_key_list_versions, read_key_get_v1, read_key_saw_v1, object_lock = (
+            _probe_read_key_v1(
+                ctx, read_credentials, prefix, v1_key, v1_version_id, v1_payload
+            )
         )
 
     if checksum_sha256_put.status == "echoed":
@@ -993,7 +966,6 @@ def probe_target(
         recommended_proof = UploadProof.ETAG_MD5.value
     else:
         recommended_proof = UploadProof.CONTENT_MD5_ONLY.value
-    recommended_if_none_match = if_none_match.status == "honoured"
 
     passed = (
         valid_md5_put.status == "ok"
@@ -1006,7 +978,8 @@ def probe_target(
         and _is_denied(write_key_delete_version)
         and overwrite_put.status == "ok"
         and delete_by_name.status in {"hidden", "denied"}
-        and (read_key_saw_v1 is not False)
+        and read_key_saw_v1 is True
+        and object_lock == "compliance"
     )
     return ProbeReport(
         bucket=bucket,
@@ -1025,7 +998,7 @@ def probe_target(
         read_key_list_versions=read_key_list_versions,
         read_key_get_v1=read_key_get_v1,
         read_key_saw_v1=read_key_saw_v1,
+        object_lock=object_lock,
         recommended_proof=recommended_proof,
-        recommended_if_none_match=recommended_if_none_match,
         passed=passed,
     )

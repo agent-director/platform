@@ -588,16 +588,6 @@ def _cmd_backup_upload(args: argparse.Namespace) -> int:
     else:
         proof = offsite.B2_DEFAULT_PROFILE.proof
 
-    env_inm = os.environ.get("DB_BACKUP_OFFSITE_IF_NONE_MATCH")
-    if args.if_none_match is not None:
-        if_none_match = bool(args.if_none_match)
-    elif env_inm:
-        if_none_match = offsite.parse_bool(
-            env_inm, label="DB_BACKUP_OFFSITE_IF_NONE_MATCH"
-        )
-    else:
-        if_none_match = offsite.B2_DEFAULT_PROFILE.if_none_match
-
     storage_class = (
         args.storage_class
         if args.storage_class is not None
@@ -606,7 +596,6 @@ def _cmd_backup_upload(args: argparse.Namespace) -> int:
     profile = dataclasses.replace(
         offsite.B2_DEFAULT_PROFILE,
         proof=proof,
-        if_none_match=if_none_match,
         storage_class=storage_class,
         timeout_s=args.timeout,
     )
@@ -634,12 +623,11 @@ def _cmd_backup_upload(args: argparse.Namespace) -> int:
         )
     for item in report.uploads:
         _logger.info(
-            "uploaded role=%s bucket=%s prefix=%s files=%d skipped_existing=%s",
+            "uploaded role=%s bucket=%s prefix=%s files=%d",
             item.role,
             item.bucket,
             item.prefix,
             len(item.keys),
-            item.skipped_existing,
         )
     return EXIT_OK
 
@@ -864,24 +852,6 @@ def _add_backup_parser(
         help="upload verification mode (default: $DB_BACKUP_OFFSITE_PROOF or "
         "the B2 profile default)",
     )
-    inm_group = upload.add_mutually_exclusive_group()
-    inm_group.add_argument(
-        "--if-none-match",
-        dest="if_none_match",
-        action="store_const",
-        const=True,
-        default=None,
-        help="use a <YYYY-MM>/ monthly prefix and send If-None-Match: * on monthly "
-        "set.json.age (default: $DB_BACKUP_OFFSITE_IF_NONE_MATCH or profile default)",
-    )
-    inm_group.add_argument(
-        "--no-if-none-match",
-        dest="if_none_match",
-        action="store_const",
-        const=False,
-        default=None,
-        help="keep unique per-run monthly prefixes and do not send If-None-Match: *",
-    )
     upload.add_argument(
         "--storage-class",
         metavar="CLASS",
@@ -913,8 +883,9 @@ def _add_backup_parser(
         "--read-credentials",
         type=_parse_folder,
         metavar="DIR",
-        help="optional folder holding 'accessKey' and 'secretKey' for a read key "
-        "to verify the original object version survived overwrite and delete",
+        help="folder holding 'accessKey' and 'secretKey' for a read key to verify "
+        "the original object version survived overwrite/delete and carries "
+        "compliance-mode Object Lock (required for passed=true)",
     )
     probe.add_argument(
         "--endpoint",

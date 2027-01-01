@@ -790,7 +790,6 @@ def test_backup_upload_cli_and_env_precedence(
     monkeypatch.setenv("DB_BACKUP_MONTHLY_BUCKET", "monthly-bucket")
     monkeypatch.setenv("AWS_CA_BUNDLE", str(ca_file))
     monkeypatch.setenv("DB_BACKUP_OFFSITE_PROOF", "sha256-echo")
-    monkeypatch.setenv("DB_BACKUP_OFFSITE_IF_NONE_MATCH", "yes")
     monkeypatch.setenv("DB_BACKUP_OFFSITE_STORAGE_CLASS", "STANDARD_IA")
 
     # Env vars apply when CLI flags are omitted.
@@ -816,7 +815,6 @@ def test_backup_upload_cli_and_env_precedence(
     assert cfg.monthly_bucket == "monthly-bucket"
     assert cfg.ca_bundle == ca_file
     assert cfg.profile.proof is UploadProof.SHA256_ECHO
-    assert cfg.profile.if_none_match is True
     assert cfg.profile.storage_class == "STANDARD_IA"
 
     # CLI flags override env vars, and recent ignores DB_BACKUP_MONTHLY_BUCKET.
@@ -833,7 +831,6 @@ def test_backup_upload_cli_and_env_precedence(
                 str(creds),
                 "--proof",
                 "content-md5-only",
-                "--no-if-none-match",
                 "--storage-class",
                 "GLACIER",
             ]
@@ -843,7 +840,6 @@ def test_backup_upload_cli_and_env_precedence(
     cfg2 = captured[-1]
     assert cfg2.monthly_bucket is None
     assert cfg2.profile.proof is UploadProof.CONTENT_MD5_ONLY
-    assert cfg2.profile.if_none_match is False
     assert cfg2.profile.storage_class == "GLACIER"
 
     # Invalid env values exit 1 with clear error messages.
@@ -864,25 +860,6 @@ def test_backup_upload_cli_and_env_precedence(
         == 1
     )
     assert "DB_BACKUP_OFFSITE_PROOF" in capsys.readouterr().err
-
-    monkeypatch.delenv("DB_BACKUP_OFFSITE_PROOF")
-    monkeypatch.setenv("DB_BACKUP_OFFSITE_IF_NONE_MATCH", "maybe")
-    assert (
-        cli.main(
-            [
-                "backup",
-                "upload",
-                "--from",
-                str(src),
-                "--tier",
-                "recent",
-                "--credentials",
-                str(creds),
-            ]
-        )
-        == 1
-    )
-    assert "DB_BACKUP_OFFSITE_IF_NONE_MATCH" in capsys.readouterr().err
 
 
 def test_backup_upload_happy_path_and_error_mappings(
@@ -977,11 +954,11 @@ def test_backup_probe_target_requires_explicit_bucket_and_emits_json(
             ),
             overwrite_put=step,
             delete_by_name=offsite.ProbeStep(status="hidden", http_status=200),
-            read_key_list_versions=None,
-            read_key_get_v1=None,
-            read_key_saw_v1=None,
+            read_key_list_versions=step,
+            read_key_get_v1=step,
+            read_key_saw_v1=True,
+            object_lock="compliance",
             recommended_proof="etag-md5",
-            recommended_if_none_match=False,
             passed=True,
         )
 
