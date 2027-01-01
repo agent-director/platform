@@ -140,9 +140,9 @@ def _descendant_pids(root_pid: int) -> list[int]:
         children_map.setdefault(ppid, []).append(pid)
 
     # A command that keeps replacing itself can be missed by every walk, which is slow on
-    # a busy machine. Its newest process soon becomes a child of the supervisor, so those
-    # children are read last. The supervisor has one thread, which makes this file the
-    # whole list, and the kernel skips none of them unless some are reaped meanwhile. A
+    # a busy machine. A process whose parent has ended is a child of the supervisor, so
+    # those children are read last. The supervisor has one thread, which makes this file
+    # the whole list, and the kernel skips none unless some are reaped meanwhile. A
     # kernel without CONFIG_PROC_CHILDREN has no such file; then only the walk counts.
     with suppress(OSError):
         children = Path(f"/proc/{root_pid}/task/{root_pid}/children").read_bytes()
@@ -760,7 +760,11 @@ class _ProcessTree:
                 self.child_rc = os.waitstatus_to_exitcode(wait_status)
 
     def _scan(self) -> set[int]:
-        """Find the PIDs to signal. Scan again each time: old PIDs may be in use again."""
+        """Find the PIDs to signal. Scan again each time: old PIDs may be in use again.
+
+        A child cannot lose its PID before reap(). A deeper descendant can, if its parent
+        reaps it between the scan and the signal, so signal at once.
+        """
         pids = set(_descendant_pids(os.getpid()))
         if self.child_rc is None:
             pids.add(self._child_pid)
