@@ -9,6 +9,7 @@ import signal
 import sys
 import tomllib
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import NoReturn
 
@@ -27,6 +28,11 @@ from sandbox_exec.runner import (
 )
 
 PROTOCOL_VERSION = 1
+
+_FAILURES = {
+    "run": "the supervisor did not start",
+    "cancel": "not confirmed, processes may be left",
+}
 
 
 class _RefusedError(Exception):
@@ -118,11 +124,31 @@ def _exec_command(
     os.execvpe(command[0], command, env)
 
 
+def _open_missing_streams() -> None:
+    """Take the numbers 0 to 2 when the caller has closed them.
+
+    Otherwise the next file gets one of them, and a child process that replaces its
+    standard streams closes that file: for `run`, the lock of the run.
+    """
+    for fd, name, mode in ((0, "stdin", "r"), (1, "stdout", "w"), (2, "stderr", "w")):
+        if getattr(sys, name) is None:
+            # Read-only, so that output which reaches nobody is an error.
+            os.open(os.devnull, os.O_RDONLY)
+            setattr(sys, name, open(fd, mode, closefd=False))  # noqa: SIM115
+
+
+def _report(reason: str) -> None:
+    with suppress(OSError):
+        sys.stderr.write(f"sandbox-exec: {reason}\n")
+        sys.stderr.flush()
+
+
 def _discard_output() -> None:
-    """Point both streams at /dev/null, so that the last flush finds no closed pipe."""
+    """Point stdout and stderr at /dev/null, so that the last flush cannot fail."""
     null_fd = os.open(os.devnull, os.O_WRONLY)
-    for stream in (sys.stdout, sys.stderr):
-        os.dup2(null_fd, stream.fileno())
+    os.dup2(null_fd, 1)
+    os.dup2(null_fd, 2)
+    os.close(null_fd)
 
 
 def main(
@@ -131,6 +157,7 @@ def main(
     env_file: Path | None = None,
 ) -> int:
     """Entry point for the sandbox-exec CLI."""
+    _open_missing_streams()
     raw_argv = sys.argv[1:] if argv is None else list(argv)
     opt_argv, cmd_argv = _split_command_args(raw_argv)
     parser = _build_parser()
@@ -148,16 +175,19 @@ def main(
         return EXIT_REFUSED
 
     try:
-        return _dispatch(ns, cmd_argv, env_file)
+        code = _dispatch(ns, cmd_argv, env_file)
+        sys.stdout.flush()
     except _RefusedError:
         return EXIT_REFUSED
     except OSError as exc:
-        if subcommand == "follow":
-            # Its streams carry the command's own bytes and nothing else.
-            _discard_output()
-        else:
-            sys.stderr.write(f"sandbox-exec: {exc.strerror or 'I/O error'}\n")
+        # The streams of follow carry the command's own bytes and nothing else.
+        if subcommand != "follow":
+            _report(exc.strerror or "I/O error")
+        _discard_output()
         return EXIT_FAILED
+    if code == EXIT_FAILED:
+        _report(_FAILURES[subcommand])
+    return code
 
 
 def _dispatch(

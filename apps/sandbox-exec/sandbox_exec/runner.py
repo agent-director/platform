@@ -906,7 +906,12 @@ def supervise_main(argv: Sequence[str] | None = None) -> int:
     stderr_fd = _open_regular(dir_fd, "stderr", os.O_WRONLY)
 
     def is_cancelled() -> bool:
-        return sigterm_received or _exists_in_dir(dir_fd, "cancel.flag")
+        # Without its lock file, as in a deleted folder, nobody could find the run.
+        return (
+            sigterm_received
+            or _exists_in_dir(dir_fd, "cancel.flag")
+            or not _exists_in_dir(dir_fd, "runner.lock")
+        )
 
     def write_result(status: str, **fields: Any) -> None:
         _write_json_atomic(

@@ -378,3 +378,55 @@ def test_cli_an_unreadable_env_file_is_a_failure(
     assert main([*args, "true"], env_file=env_file) == EXIT_FAILED
     assert capfd.readouterr().err == "sandbox-exec: Is a directory\n"
     assert not runs.exists()
+
+
+def _cli_in_shell(redirection: str, *argv: str) -> subprocess.CompletedProcess[bytes]:
+    shell = ["sh", "-c", f'exec "$@" {redirection}', "sh"]
+    command = [*shell, sys.executable, "-m", "sandbox_exec.cli", *argv]
+    return subprocess.run(command, capture_output=True, check=False, timeout=60)
+
+
+@pytest.mark.parametrize("closed", ["<&-", "<&- >&- 2>&-"])
+def test_cli_run_keeps_its_lock_when_the_caller_closed_its_streams(
+    tmp_path: Path, closed: str
+) -> None:
+    runs = tmp_path / "runs"
+    args = _run_args(runs, "closed-1")
+    assert _cli_in_shell(closed, *args, "sleep", "60").returncode == EXIT_OK
+    try:
+        status = _cli("status", f"--runs={runs}", "--id=closed-1")
+        assert status.returncode == EXIT_STILL_RUNNING
+    finally:
+        assert main(["cancel", f"--runs={runs}", "--id=closed-1"]) == EXIT_OK
+
+
+def test_cli_output_that_cannot_be_written_is_a_failure(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    script = "echo out; echo err >&2"
+    assert main([*_run_args(runs, "lost-1"), "sh", "-c", script]) == EXIT_OK
+    run = (f"--runs={runs}", "--id=lost-1")
+    assert _cli("follow", *run).stdout == b"out\n"
+    for closed, subcommand in (
+        (">&-", "status"),
+        (">&-", "follow"),
+        ("2>&-", "follow"),
+    ):
+        proc = _cli_in_shell(closed, subcommand, *run)
+        assert proc.returncode == EXIT_FAILED, (closed, subcommand)
+        assert b"Traceback" not in proc.stderr
+
+
+def test_cli_says_why_run_and_cancel_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    runs = tmp_path / "runs"
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "executable", "/usr/bin/false")
+        assert main([*_run_args(runs, "why-1"), "true"]) == EXIT_FAILED
+    assert capfd.readouterr().err == "sandbox-exec: the supervisor did not start\n"
+    (runs / "dead-1").mkdir()
+    assert main(["cancel", f"--runs={runs}", "--id=dead-1"]) == EXIT_FAILED
+    reason = "sandbox-exec: not confirmed, processes may be left\n"
+    assert capfd.readouterr().err == reason

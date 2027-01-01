@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -1450,7 +1451,7 @@ def test_the_command_does_not_start_when_run_has_gone_away(tmp_path: Path) -> No
     """`run` frees the id unless it hears from the supervisor, which must then give up."""
     run_dir = tmp_path / "runs" / "gone-1"
     run_dir.mkdir(parents=True)
-    for name in ("stdout", "stderr"):
+    for name in ("stdout", "stderr", "runner.lock"):
         (run_dir / name).touch()
     marker = tmp_path / "started"
     spec = {
@@ -1500,7 +1501,7 @@ def test_a_run_cancelled_before_its_command_starts_never_starts_it(
 ) -> None:
     run_dir = tmp_path / "runs" / "early-1"
     run_dir.mkdir(parents=True)
-    for name in ("stdout", "stderr", "cancel.flag"):
+    for name in ("stdout", "stderr", "runner.lock", "cancel.flag"):
         (run_dir / name).touch()
     marker = tmp_path / "started"
     spec = {
@@ -2472,3 +2473,24 @@ def test_output_from_a_pipe_that_is_still_open_counts_as_cut(tmp_path: Path) -> 
     finally:
         for fd in (read_fd, write_fd, out_fd):
             os.close(fd)
+
+
+def test_a_command_does_not_outlive_its_deleted_run_folder(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    pid_file = tmp_path / "pid"
+    script = (
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(f'{{os.getpid()}}\\n')\n"
+        "time.sleep(60)\n"
+    )
+    assert _start(runs_dir, "deleted-1", script) == EXIT_OK
+    pid = int(_wait_for_text(pid_file))
+    shutil.rmtree(runs_dir / "deleted-1")
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        assert time.monotonic() < deadline, "The command is still running"
+        time.sleep(0.02)

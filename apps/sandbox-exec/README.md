@@ -28,7 +28,8 @@ A supervisor process starts the command and adopts everything that the command l
 
 - When the command ends by itself, its background processes are ended too. One that keeps stdout or stderr open is waited for, so `server &` without a redirection runs until the timeout and the status is `timed_out`, without the command's exit code.
 - To end a run, the supervisor sends `SIGTERM` to every process, then after 10 seconds `SIGKILL` until nothing is left, one PID at a time (never a process group or `pidfd_open`). Processes started during those 10 seconds only get `SIGKILL`.
-- If the supervisor itself dies, or cannot save output, the status is `lost`. After a `lost` run, `cancel` exits with `8`, because processes may still be running. Stop the sandbox to end them.
+- If the supervisor itself dies, or cannot save output, the status is `lost`. That is also the status when `run` was killed before the command started, so `lost` does not tell whether the command ran, and its `ID` stays taken. After a `lost` run, `cancel` exits with `8`, because processes may still be running. Stop the sandbox to end them.
+- If the folder of a run or its `runner.lock` is deleted, the supervisor ends the run as `cancel` does.
 
 ### Environment layering
 
