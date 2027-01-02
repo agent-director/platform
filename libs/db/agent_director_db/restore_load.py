@@ -401,7 +401,9 @@ class _ScratchSession:
             chunk = os.read(self.client.stdout.fileno(), 65536)
             if not chunk:
                 if self.client.wait(timeout=self.budget.remaining("psql")) == 2:
-                    raise DatabaseUnavailable("scratch connection unavailable")
+                    raise DatabaseUnavailable(
+                        "scratch connection unavailable. Check connectivity and retry the backup check"
+                    )
                 raise RestoreLoadError("scratch psql session failed")
             line.extend(chunk)
         return json.loads(line)
