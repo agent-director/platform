@@ -521,6 +521,15 @@ Other exit codes are those of "Migrations and the `director-db` CLI". An error t
 
 ### Restore check
 
+As a database administrator, connect to `postgres` and create the scratch database for a dedicated, unprivileged login. Use `template0` because the default Spilo template adds extensions that the empty-database check refuses. For example, with an existing login named `restore_check`, run
+
+```sql
+CREATE DATABASE restore_check_new OWNER restore_check TEMPLATE template0;
+REVOKE CONNECT ON DATABASE restore_check_new FROM PUBLIC;
+```
+
+To move an existing check, pause it, choose an unused `restore_check_*` name and run the same steps. Set `PGDATABASE` to the new name and keep `PGUSER` set to its owner. Verify a fresh backup there before resuming scheduled checks. Leave the old database intact for inspection. Even a previous success comment causes refusal, and clearing it cannot establish that the database is safe.
+
 ```sh
 director-db backup check --work DIR [--max-bytes BYTES] [--lock-timeout SECONDS] [--timeout SECONDS]
 ```
@@ -539,7 +548,9 @@ Install matching `psql` and `pg_restore` clients. A single `psql` session checks
 
 Use only trusted archives from `backup dump`. Its `--schema=public` dumps exclude large objects, and the filter skips extension creation. Archives containing large objects are refused because their SQL includes a commit. Sequence changes apply only to sequences created by the load. Budget disk space for the largest restored database plus WAL and catalog overhead. PostgreSQL holds locks on restored objects until each savepoint rolls back, so a large schema can exhaust the server's lock table.
 
-Size violations, differences and damaged archives exit `1` and remove the plain files. Retryable lock timeouts and connection failures exit `75` and keep the plain files. After rollback and successful removal of plain files, the check appends a summary to `/dev/termination-log`.
+After acquiring the advisory lock, the restore budget starts. Before loading any archive, the check compares each dump's size and SHA-256 with `plain_bytes` and `plain_sha256` in `facts.json`. Older facts without those fields are refused. Run `backup dump` and `backup seal --keep-plain` again to produce a verifiable set.
+
+Size violations, missing measurements, differences and damaged archives exit `1` and remove the plain files. Lock waits that time out, lost connections and resource failures exit `75` and keep the plain files. For SQLSTATE `53200`, check shared memory and `max_locks_per_transaction` before retrying. After rollback and successful removal of plain files, the check appends a summary to `/dev/termination-log`.
 
 ### Off-site copies
 

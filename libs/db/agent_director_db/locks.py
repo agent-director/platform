@@ -81,6 +81,10 @@ class DatabaseUnavailable(LockTimeout):
     """
 
 
+def retryable_sqlstate(state: str) -> bool:
+    return state in _LOCK_STATES or state[:2] in _TRANSIENT_CLASSES
+
+
 def transient_error(error: DBAPIError, action: str) -> LockTimeout | None:
     """The retryable error that ``error`` stands for, or ``None`` when it is not one.
 
@@ -98,7 +102,7 @@ def transient_error(error: DBAPIError, action: str) -> LockTimeout | None:
             "a lock timed out or a deadlock was detected, and the open transaction "
             f"was rolled back; retry the {action}"
         )
-    if isinstance(state, str) and state[:2] in _TRANSIENT_CLASSES:
+    if isinstance(state, str) and retryable_sqlstate(state):
         return DatabaseUnavailable(
             "the database was unavailable or interrupted the work (SQLSTATE class "
             f"{state[:2]}); retry the {action}"

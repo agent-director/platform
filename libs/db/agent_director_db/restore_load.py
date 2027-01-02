@@ -20,13 +20,14 @@ import os
 import re
 import select
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, BinaryIO, Final
 
 from psycopg import sql
 from sqlalchemy import Connection
@@ -36,6 +37,7 @@ from agent_director_db.backup_types import (
     DEFAULT_BACKUP_LOCK_TIMEOUT_S,
     DEFAULT_CHECK_MAX_BYTES,
     DEFAULT_CHECK_TIMEOUT_S,
+    BackupSetError,
     BackupTimeoutError,
     RestoreLoadError,
     RestorePreflightError,
@@ -47,6 +49,7 @@ from agent_director_db.locks import (
     RESTORE_CHECK_LOCK_KEY,
     DatabaseUnavailable,
     LockTimeout,
+    retryable_sqlstate,
 )
 from agent_director_db.termination import hold_signals, write_termination_message
 
@@ -376,6 +379,31 @@ class _ScratchSession:
 
     client: subprocess.Popen[bytes]
     budget: backup.Budget
+    errors: BinaryIO
+
+    def finish(self) -> None:
+        """Drain psql on EOF, producer failure, a broken pipe or final rollback."""
+        self.client.communicate(timeout=self.budget.remaining("psql"))
+        status = self.client.returncode
+        if not status:
+            return
+        # Never log the server's message, which can include a row or SQL text.
+        self.errors.seek(0)
+        state = ""
+        for line in self.errors:
+            match = re.search(rb"(?:ERROR|FATAL|PANIC):\s+([0-9A-Z]{5})\s*$", line)
+            if match:
+                state = match[1].decode("ascii")
+        detail = f"PostgreSQL SQLSTATE {state}" if state else f"psql exit {status}"
+        if state == "53200":
+            detail += (
+                " (out of memory. Check max_locks_per_transaction and shared memory)"
+            )
+        if status == 2 or status < 0 or retryable_sqlstate(state):
+            raise DatabaseUnavailable(
+                f"{detail}. Check the server and retry the backup check"
+            )
+        raise RestoreLoadError(f"scratch restore failed ({detail})")
 
     def send(self, command: str) -> None:
         assert self.client.stdin is not None
@@ -400,10 +428,7 @@ class _ScratchSession:
                 raise BackupTimeoutError("scratch query timed out")
             chunk = os.read(self.client.stdout.fileno(), 65536)
             if not chunk:
-                if self.client.wait(timeout=self.budget.remaining("psql")) == 2:
-                    raise DatabaseUnavailable(
-                        "scratch connection unavailable. Check connectivity and retry the backup check"
-                    )
+                self.finish()
                 raise RestoreLoadError("scratch psql session failed")
             line.extend(chunk)
         return json.loads(line)
@@ -435,6 +460,7 @@ class _ScratchSession:
                 check=False,
             )
             if result.returncode:
+                self.finish()
                 raise RestoreLoadError(f"pg_restore failed for {archive.name}")
             self.send(r"\o")
 
@@ -472,42 +498,57 @@ def _scratch_session(
 ) -> Generator[_ScratchSession]:
     psql = backup.resolve_tool("psql", env.get("PATH"))
     with contextlib.ExitStack() as stack:
+        errors = stack.enter_context(tempfile.TemporaryFile())
         with hold_signals():
             client = stack.enter_context(
                 subprocess.Popen(
-                    [psql, "-XqAtw", "-v", "ON_ERROR_STOP=1", "-f", "-"],
+                    [
+                        psql,
+                        "-XqAtw",
+                        "-v",
+                        "ON_ERROR_STOP=1",
+                        "-v",
+                        "VERBOSITY=sqlstate",
+                        "-f",
+                        "-",
+                    ],
                     env=env,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    stderr=errors,
                 )
             )
             # On failure or interruption disconnect without committing.
             stack.callback(client.kill)
+        session = _ScratchSession(client, backup.Budget(lock_timeout_s), errors)
         try:
-            session = _ScratchSession(client, backup.Budget(timeout_s))
-            deadline = time.monotonic() + lock_timeout_s
             lock = sql.SQL("SELECT pg_try_advisory_lock({}) AS acquired").format(
                 sql.Literal(RESTORE_CHECK_LOCK_KEY)
             )
-            while not session.query(lock)[0]["acquired"]:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise LockTimeout("timed out waiting for restore-check lock")
-                time.sleep(min(DEFAULT_POLL_INTERVAL_S, remaining))
+            try:
+                while not session.query(lock)[0]["acquired"]:
+                    time.sleep(
+                        min(
+                            DEFAULT_POLL_INTERVAL_S,
+                            session.budget.remaining("restore-check lock"),
+                        )
+                    )
+            except BackupTimeoutError:
+                raise LockTimeout("timed out waiting for restore-check lock") from None
             session.budget = backup.Budget(timeout_s)
             session.send(
                 "BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL search_path = pg_catalog;"
             )
             yield session
             session.send("ROLLBACK;")
-            client.communicate(timeout=session.budget.remaining("scratch rollback"))
-            if client.returncode:
-                raise RestoreLoadError("scratch rollback failed")
+            session.finish()
         except subprocess.TimeoutExpired:
             raise BackupTimeoutError("scratch restore timed out") from None
         except BrokenPipeError:
-            raise RestoreLoadError("scratch psql session failed") from None
+            session.finish()
+            raise DatabaseUnavailable(
+                "scratch connection lost. Retry the backup check"
+            ) from None
 
 
 def _verify_scratch_database(session: _ScratchSession, env: Mapping[str, str]) -> int:
@@ -536,7 +577,8 @@ def _verify_scratch_database(session: _ScratchSession, env: Mapping[str, str]) -
         )
     if row["comment"] is not None:
         raise RestorePreflightError(
-            f"database {database!r} carries a database mark or foreign comment"
+            f"database {database!r} carries a database mark or foreign comment. "
+            "Preserve it and select a new scratch database created from template0."
         )
 
     # PostgreSQL allocates user objects from FirstNormalObjectId (16384).
@@ -573,7 +615,7 @@ def _verify_scratch_database(session: _ScratchSession, env: Mapping[str, str]) -
     if session.query(query)[0]["present"]:
         raise RestorePreflightError(
             f"refusing scratch database {database!r}: it is not empty. "
-            "Inspect and preserve any data, then provision an empty scratch database."
+            "Inspect and preserve any data, then provision an empty scratch database from template0."
         )
     return int(row["version"])
 
@@ -614,6 +656,13 @@ def check_set(
         checked: dict[backup_set.DatabaseName, digests.DatabaseDigests] = {}
         with _scratch_session(env, lock_timeout_s, timeout_s) as session:
             server_num = _verify_scratch_database(session, env)
+            for name, expected in facts.databases.items():
+                try:
+                    backup_set.verify_plain_dump(
+                        folder, backup_set.dump_name(name), expected, session.budget
+                    )
+                except BackupSetError as exc:
+                    raise RestoreLoadError(str(exc)) from None
             for name, expected in facts.databases.items():
                 archive = folder.path / backup_set.dump_name(name)
                 session.send("SAVEPOINT archive;")

@@ -631,8 +631,7 @@ class _Dumper:
             source.environ,
             budget,
         )
-        measured = _measure(self._folder, name, budget)
-        _require_recorded(self._folder, name, facts, *measured)
+        verify_plain_dump(self._folder, name, facts, budget)
         return replace(dumped, facts=facts)
 
     def _dump_locked(
@@ -924,6 +923,18 @@ def _require_recorded(
             f"{name} in {folder.path} is not the file that was checked: its size or "
             "SHA-256 differs; run 'backup dump' again"
         )
+
+
+def verify_plain_dump(
+    folder: Folder, name: str, facts: DatabaseFacts, budget: backup.Budget
+) -> None:
+    """Verify the exact dump recorded by backup dump, including its schema."""
+    if facts.plain_sha256 is None or facts.plain_bytes is None:
+        raise BackupSetError(
+            f"{FACTS_FILE} lacks plain_sha256 and plain_bytes for {name}. "
+            "Run 'backup dump' again to record them."
+        )
+    _require_recorded(folder, name, facts, *_measure(folder, name, budget))
 
 
 def _sizes(folder: Folder, names: Iterable[str]) -> list[int]:

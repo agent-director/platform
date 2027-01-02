@@ -211,6 +211,8 @@ for line in sys.stdin:
         ;;
       get)
         if [[ "$2" == values ]]; then
+          if [[ "${HELM_DEBUG:-}" == true ]]; then echo "diagnostic on stderr" >&2; fi
+          if [[ "${FAIL_STAGE:-}" == installed-values ]]; then echo "release access denied" >&2; exit 1; fi
           if [[ -f "$FAKE_ROOT/installed-values.json" ]]; then
             cat "$FAKE_ROOT/installed-values.json"
             exit 0
@@ -1285,7 +1287,7 @@ def test_migration_logs_are_printed_when_the_platform_wait_fails(
 
 
 BACKUP_LINE = (
-    "backup s3://db-backups/vikunja/unit.dump.age"
+    "backup s3://db-backups/migration-backups/vikunja/unit.dump.age"
     f" sha256(cipher)={'a' * 64} sha256(plain)={'b' * 64}"
 )
 KEEP_BACKUP_LINE = "Keep this line off the cluster"
@@ -1297,7 +1299,7 @@ def test_a_backup_of_the_task_tracker_is_printed_after_the_rollout(
     harness.env["FAKE_PREPARE_LOG"] = (
         "INFO vikunja schema state: status=BEHIND\n"
         f"{BACKUP_LINE}\n"
-        "INFO backup stored key=vikunja/unit.dump.age\n"
+        "INFO backup stored key=migration-backups/vikunja/unit.dump.age\n"
     )
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode == 0, result.stderr
@@ -4928,6 +4930,7 @@ def test_deploy_allows_unchanged_buckets_and_refuses_unknown_values(
     harness: ScriptHarness,
 ) -> None:
     installed = harness.root / "installed-values.json"
+    harness.env["HELM_DEBUG"] = "true"
     installed.write_text("{}")
     assert harness.run("deploy.sh", "deploy").returncode != 0
     assert cluster_changes(harness) == []
@@ -4941,4 +4944,14 @@ def test_deploy_allows_unchanged_buckets_and_refuses_unknown_values(
             }
         )
     )
-    assert harness.run("deploy.sh", "deploy").returncode == 0
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0
+    assert "diagnostic on stderr" not in result.stderr
+
+
+def test_failed_bucket_lookup_shows_helm_diagnostic(harness: ScriptHarness) -> None:
+    harness.env["FAIL_STAGE"] = "installed-values"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert "release access denied" in result.stderr
+    assert cluster_changes(harness) == []

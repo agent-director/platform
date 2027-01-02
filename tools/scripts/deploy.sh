@@ -63,12 +63,14 @@ IMAGE_POLICY_NOTE=
 # True when the pre-upgrade token rule check found the live rule missing, changed, or unreadable.
 TOKEN_RULE_BROKEN_BEFORE=false
 TOKEN_RULE_ERR_FILE=
+BUCKET_ERR_FILE=
 remove_private_files() {
     if [[ -n "$PRIVATE_VALUES_FILE" ]]; then rm -f "$PRIVATE_VALUES_FILE"; fi
     if [[ -n "$SUBSTRATE_VALUES_FILE" ]]; then rm -f "$SUBSTRATE_VALUES_FILE"; fi
     if [[ -n "$KIND_VERIFY_CONFIG" ]]; then rm -f "$KIND_VERIFY_CONFIG"; fi
     if [[ -n "$IMAGE_POLICY_DIRECTORY" ]]; then rm -rf "$IMAGE_POLICY_DIRECTORY"; fi
     if [[ -n "$TOKEN_RULE_ERR_FILE" ]]; then rm -f "$TOKEN_RULE_ERR_FILE"; fi
+    if [[ -n "$BUCKET_ERR_FILE" ]]; then rm -f "$BUCKET_ERR_FILE"; fi
 }
 print_token_rule_broken_before() {
     if [[ "$TOKEN_RULE_BROKEN_BEFORE" == true ]]; then
@@ -947,8 +949,11 @@ check_bucket_names() {
     # Use computed values so an old chart default counts even without an override.
     # The rest of the release values can include credentials. Never log them.
     local values installed proposed
-    if ! values=$(helm_context get values "$RELEASE_NAME" --namespace "$NAMESPACE" --all -o json 2>&1); then
-        if [[ "$values" == *"release: not found"* ]]; then return 0; fi
+    mkdir -p "$ROOT/.cache/deploy"
+    BUCKET_ERR_FILE=$(umask 077; mktemp "$ROOT/.cache/deploy/bucket-err.XXXXXXXX")
+    if ! values=$(helm_context get values "$RELEASE_NAME" --namespace "$NAMESPACE" --all -o json 2>"$BUCKET_ERR_FILE"); then
+        if grep -qi 'release: not found' "$BUCKET_ERR_FILE"; then return 0; fi
+        cat "$BUCKET_ERR_FILE" >&2
         fail "Cannot read installed buckets for $RELEASE_NAME. Check Helm release access and retry."
     fi
     installed=$(run jq -er '[.rustfs.snapshotBucket, .rustfs.dbBackupBucket] |

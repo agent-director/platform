@@ -6,7 +6,7 @@ import shutil
 import signal
 import threading
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -75,7 +75,7 @@ def scratch_target(pg_server: PgServer) -> Iterator[ScratchEnv]:
     with pg_server.admin_connection() as conn:
         conn.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(name)))
         conn.execute(
-            sql.SQL("CREATE DATABASE {} OWNER {}").format(
+            sql.SQL("CREATE DATABASE {} OWNER {} TEMPLATE template0").format(
                 sql.Identifier(name), sql.Identifier(name)
             )
         )
@@ -596,7 +596,20 @@ def test_check_restores_seeded_platform_and_vikunja_and_rolls_back(
     assert _work_names(second_work) == set()
 
 
-def _mutate_facts(work: Path, mutator: Any) -> None:
+def _record_changed_dump(work: Path) -> None:
+    # Exercise the archive parser even after the file integrity check.
+    import hashlib
+
+    raw = (work / "platform.dump").read_bytes()
+    _mutate_facts(
+        work,
+        lambda data: data["databases"]["platform"].update(
+            plain_bytes=len(raw), plain_sha256=hashlib.sha256(raw).hexdigest()
+        ),
+    )
+
+
+def _mutate_facts(work: Path, mutator: Callable[[dict[str, Any]], None]) -> None:
     facts_path = work / backup_set.FACTS_FILE
     data = json.loads(facts_path.read_text(encoding="utf-8"))
     mutator(data)
@@ -679,6 +692,7 @@ def test_check_fails_on_broken_and_truncated_dump_and_rolls_back(
 ) -> None:
     dump_path = seeded_backup.work / "platform.dump"
     dump_path.write_bytes(corrupt_fn(dump_path.read_bytes()))
+    _record_changed_dump(seeded_backup.work)
 
     with (
         backup_set.Folder(seeded_backup.work) as folder,
@@ -1270,6 +1284,7 @@ def test_check_rejects_large_object_archive_before_embedded_commit(
         env=source,
         check=True,
     )
+    _record_changed_dump(seeded_backup.work)
     with (
         backup_set.Folder(seeded_backup.work) as folder,
         pytest.raises(RestoreLoadError, match="large objects"),
@@ -1309,10 +1324,143 @@ def test_lost_backend_aborts_the_whole_check(
     monkeypatch.setattr(digests, "compare", interrupt_second)
     with (
         backup_set.Folder(seeded_backup.work) as folder,
-        pytest.raises((RestoreLoadError, DatabaseUnavailable)),
+        pytest.raises(DatabaseUnavailable),
     ):
         restore_load.check_set(scratch_target.env, folder)
     assert len(sessions) == 2 and sessions[0] == sessions[1]
+    assert _work_names(seeded_backup.work) == {
+        "platform.dump",
+        "vikunja.dump",
+        "facts.json",
+    }
     assert messages == []
     assert _foreign_objects(scratch_target.env) == []
     assert_database_metadata_unchanged(scratch_target)
+
+
+@pytest.mark.parametrize("legacy_comment", [False, True])
+def test_move_to_template0_keeps_old_scratch_intact(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    pg_server: PgServer,
+    tmp_path: Path,
+    legacy_comment: bool,
+) -> None:
+    old = scratch_target
+    with connect(old.superuser) as conn:
+        if legacy_comment:
+            conn.execute(
+                sql.SQL(
+                    "COMMENT ON DATABASE {} IS 'agent-director restore-check v1 status=ok checked_at=2026-12-30T12:00:00.123456Z taken_at=2026-12-30T11:30:00.000000Z databases=platform,vikunja'"
+                ).format(sql.Identifier(old.database))
+            )
+        else:
+            run_sql(conn, "CREATE EXTENSION hstore")
+    retry = tmp_path / "fresh"
+    shutil.copytree(seeded_backup.work, retry)
+    with (
+        backup_set.Folder(seeded_backup.work) as folder,
+        pytest.raises(RestorePreflightError, match="template0"),
+    ):
+        restore_load.check_set(old.env, folder)
+    fresh = old.database + "_new"
+    with pg_server.admin_connection() as admin:
+        admin.execute(
+            sql.SQL("CREATE DATABASE {} OWNER {} TEMPLATE template0").format(
+                sql.Identifier(fresh), sql.Identifier(old.role)
+            )
+        )
+    try:
+        with backup_set.Folder(retry) as folder:
+            restore_load.check_set({**old.env, "PGDATABASE": fresh}, folder)
+    finally:
+        _drop_database(pg_server, fresh)
+    with connect(old.env) as conn:
+        assert conn.execute(
+            "SELECT shobj_description(oid,'pg_database') IS NOT NULL OR EXISTS (SELECT FROM pg_extension WHERE extname='hstore') FROM pg_database WHERE datname=current_database()"
+        ).fetchone() == (True,)
+
+
+@pytest.mark.parametrize("change", ["constraint", "size", "legacy"])
+def test_check_verifies_dump_before_load(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    change: str,
+) -> None:
+    work = seeded_backup.work
+    if change == "constraint":
+        path = work / "vikunja.dump"
+        raw = path.read_bytes()
+        assert b"PRIMARY KEY" in raw
+        path.write_bytes(raw.replace(b"PRIMARY KEY", b"UNIQUE     ", 1))
+    else:
+
+        def edit(data: dict[str, Any]) -> None:
+            db = data["databases"]["vikunja"]
+            if change == "size":
+                db["plain_bytes"] += 1
+            else:
+                del db["plain_sha256"], db["plain_bytes"]
+
+        _mutate_facts(work, edit)
+    with (
+        backup_set.Folder(work) as folder,
+        pytest.raises(RestoreLoadError, match="backup dump"),
+    ):
+        restore_load.check_set(scratch_target.env, folder)
+
+
+def test_lock_timeout_is_independent_of_restore_budget(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+) -> None:
+    with (
+        connect(scratch_target.env) as other,
+        backup_set.Folder(seeded_backup.work) as folder,
+    ):
+        other.execute(
+            "SELECT pg_advisory_lock(%s)", (restore_load.RESTORE_CHECK_LOCK_KEY,)
+        )
+        with pytest.raises(LockTimeout, match="restore-check lock"):
+            restore_load.check_set(
+                scratch_target.env, folder, lock_timeout_s=0.4, timeout_s=0.1
+            )
+    assert _work_names(seeded_backup.work) == {
+        "platform.dump",
+        "vikunja.dump",
+        "facts.json",
+    }
+
+
+@pytest.mark.parametrize(
+    ("state", "code"), [("53200", 75), ("08006", 75), ("23514", 1)]
+)
+def test_psql_reports_only_sqlstate_and_preserves_retry_inputs(
+    seeded_backup: SeededBackup,
+    scratch_target: ScratchEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    state: str,
+    code: int,
+) -> None:
+    for key, value in scratch_target.env.items():
+        monkeypatch.setenv(key, value)
+    send = restore_load._ScratchSession.send
+
+    def fail(self: restore_load._ScratchSession, command: str) -> None:
+        send(self, command)
+        if command == "SAVEPOINT archive;":
+            send(
+                self,
+                f"DO $$ BEGIN RAISE EXCEPTION 'private row contents' USING ERRCODE = '{state}'; END $$;",
+            )
+
+    monkeypatch.setattr(restore_load._ScratchSession, "send", fail)
+    assert cli.main(["backup", "check", "--work", str(seeded_backup.work)]) == code
+    err = capsys.readouterr().err
+    assert state in err and "private row contents" not in err
+    if state == "53200":
+        assert "max_locks_per_transaction" in err
+    assert _work_names(seeded_backup.work) == (
+        {"platform.dump", "vikunja.dump", "facts.json"} if code == 75 else set()
+    )
