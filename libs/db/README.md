@@ -525,23 +525,21 @@ Other exit codes are those of "Migrations and the `director-db` CLI". An error t
 director-db backup check --work DIR [--max-bytes BYTES] [--lock-timeout SECONDS] [--timeout SECONDS]
 ```
 
-`director-db backup check` restores the plain dumps that `backup seal --keep-plain` left in `--work` into a dedicated scratch database (`restore_check`) one database after the other, compares every table and sequence against `facts.json` (`digests.compare`), empties the scratch database again, and deletes the plain files.
+`director-db backup check` restores the plain dumps that `backup seal --keep-plain` left in `--work` into a dedicated scratch database (`restore_check`) one database after the other, compares every table and sequence against `facts.json` (`digests.compare`), rolls back the transaction, and deletes the plain files.
 
 | Setting | Meaning |
 |---|---|
-| `PG*` | Server, TLS settings, scratch database (`restore_check` or `restore_check_<suffix>`) and its non-superuser owner role (`restore_check` or `restore_check_<suffix>`). Any live database name, live role, superuser/privileged role, or database carrying an `agent-director v1` mark is refused before any DDL runs |
+| `PG*` | Server, TLS settings, scratch database (`restore_check` or `restore_check_<suffix>`) and its non-superuser owner role (`restore_check` or `restore_check_<suffix>`). Any live database name, live role, superuser/privileged role, or database carrying a comment is refused before any DDL runs |
 | `--work DIR` | Private folder written by `backup dump` and kept by `backup seal --keep-plain`. Plain files are deleted on success, non-retryable error and signal interruption, and kept on retryable exit `75` failures |
-| `--max-bytes BYTES` | Default `2147483648` (2 GiB). Refuses a database or dump above this size so the scratch copy does not fill the shared database volume |
+| `--max-bytes BYTES` | Default `2147483648` (2 GiB). Refuses a database or dump above this size as a preflight limit. Allow additional space for indexes, catalog growth and WAL |
 | `--lock-timeout SECONDS` | Default `300`. How long to wait on the scratch database's session advisory lock (`RESTORE_CHECK_LOCK_KEY`); exits `75` on expiry |
 | `--timeout SECONDS` | Default `1200`. One time budget for restoring and hashing every database in the set; exits `1` on expiry |
 
-The scratch owner needs `CONNECT` to the maintenance database `postgres` on the same server. Install matching `psql` and `pg_restore` clients. The check opens a `psql` session per archive and uses the maintenance connection to temporarily disable new scratch connections. It refuses other sessions, prepared transactions and nonempty databases, even after a successful check. A database comment alone never authorizes deleting data.
+Install matching `psql` and `pg_restore` clients. A single `psql` session checks the database owner and refuses any user object in any schema, including large objects, before loading data. It streams filtered `pg_restore --no-owner --no-privileges` output into one repeatable-read transaction. Each dump gets a savepoint. The check compares its tables and sequences in that transaction and rolls back to the savepoint before the next dump. At the end it rolls back the transaction. Disconnecting also aborts the transaction. Other sessions retain access throughout.
 
-The check marks the empty database, revokes `PUBLIC` access, streams filtered `pg_restore --no-owner --no-privileges` output into each waiting session and compares table and sequence digests. Only the uninterrupted, exclusive session may run `DROP OWNED` to clean up its own restore. If the process dies or loses its connection, inspect the scratch database before retrying. If connections remain disabled, first confirm the check has stopped and run `ALTER DATABASE restore_check ALLOW_CONNECTIONS true` from `postgres`, substituting the actual scratch name. Preserve any data and provision a fresh empty scratch database if objects remain.
+Use only trusted archives from `backup dump`. Its `--schema=public` dumps exclude large objects, and the filter skips extension creation. Archives containing large objects are refused because their SQL includes a commit. Sequence changes apply only to sequences created by the load. Budget disk space for the largest restored database plus WAL and catalog overhead. PostgreSQL holds locks on restored objects until each savepoint rolls back, so a large schema can exhaust the server's lock table.
 
-Size violations exit `1` before connecting to the scratch database (after deleting the plain files); differences and damaged or truncated archives exit `1` after deleting the plain files and attempting in-session cleanup. Retryable lock timeouts and transient database errors exit `75` and keep the plain files so the check can be retried.
-
-On success, the check records its result in the scratch database's comment (`COMMENT ON DATABASE <scratch> IS 'agent-director restore-check v1 status=ok checked_at=<UTC> taken_at=<UTC> databases=<names>'`, readable cluster-wide from `pg_shdescription` without connecting to `restore_check`) and appends the same summary line to `/dev/termination-log`.
+Size violations, differences and damaged archives exit `1` and remove the plain files. Retryable lock timeouts and connection failures exit `75` and keep the plain files. After rollback and successful removal of plain files, the check appends a summary to `/dev/termination-log`.
 
 ### Off-site copies
 

@@ -522,23 +522,7 @@ def _cmd_backup_seal(args: argparse.Namespace) -> int:
 def _cmd_backup_check(args: argparse.Namespace) -> int:
     from agent_director_db import backup_set, restore_load
 
-    scratch_needs_cleanup = False
-
-    def mark_locked() -> None:
-        nonlocal scratch_needs_cleanup
-        scratch_needs_cleanup = True
-
-    def mark_cleaned() -> None:
-        nonlocal scratch_needs_cleanup
-        scratch_needs_cleanup = False
-
     with backup_set.Folder(args.work) as work:
-
-        def cleanup() -> None:
-            if scratch_needs_cleanup:
-                restore_load.cleanup_scratch(os.environ)
-            work.discard()
-
         checked = run_until_signal(
             lambda: restore_load.check_set(
                 os.environ,
@@ -546,10 +530,8 @@ def _cmd_backup_check(args: argparse.Namespace) -> int:
                 max_bytes=args.max_bytes,
                 lock_timeout_s=args.lock_timeout,
                 timeout_s=args.timeout,
-                on_scratch_locked=mark_locked,
-                on_scratch_cleaned=mark_cleaned,
             ),
-            cleanup=cleanup,
+            cleanup=work.discard,
         )
     for name, db_digests in checked.items():
         _logger.info("checked %s: %d tables", name, len(db_digests.tables))
@@ -779,7 +761,7 @@ def _add_backup_parser(
     check = backup_commands.add_parser(
         "check",
         help="restore the plain dumps into the scratch database, compare every "
-        "table and sequence with facts.json, empty it and delete the plain files",
+        "table and sequence with facts.json, roll back and delete the plain files",
     )
     check.add_argument(
         "--work",

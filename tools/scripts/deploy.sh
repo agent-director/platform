@@ -826,6 +826,7 @@ json.dump({
     "rustfsTrustConfigMap": rustfs_trust_cm["metadata"]["name"],
     "rustfsTrustKey": ca_key(rustfs_trust_cm),
     "rustfsSnapshotBucket": rustfs_snapshot_bucket,
+    "rustfsBackupBucket": rustfs_bucket_env.get("DB_BACKUP_BUCKET", ""),
     "apiService": api_svc["metadata"]["name"],
     "apiPort": str(api_svc["spec"]["ports"][0]["port"]),
     "temporalService": temporal_svc,
@@ -942,6 +943,23 @@ check_token_rule_after() {
     fi
 }
 
+check_bucket_names() {
+    # Use computed values so an old chart default counts even without an override.
+    # The rest of the release values can include credentials. Never log them.
+    local values installed proposed
+    if ! values=$(helm_context get values "$RELEASE_NAME" --namespace "$NAMESPACE" --all -o json 2>&1); then
+        if [[ "$values" == *"release: not found"* ]]; then return 0; fi
+        fail "Cannot read installed buckets for $RELEASE_NAME. Check Helm release access and retry."
+    fi
+    installed=$(run jq -er '[.rustfs.snapshotBucket, .rustfs.dbBackupBucket] |
+        select(all(.[]; type == "string" and length > 0)) | join(", ")' <<< "$values" 2>/dev/null) ||
+        fail "Cannot identify installed buckets for $RELEASE_NAME. Check the release values and retry."
+    proposed=$(run jq -er '[.rustfsSnapshotBucket, .rustfsBackupBucket] | join(", ")' <<< "$CONTRACT")
+    if [[ "$installed" != "$proposed" ]]; then
+        fail "Refusing bucket change (snapshots, backups) from [$installed] to [$proposed]. Follow 'Moving buckets' in charts/platform/README.md before upgrading."
+    fi
+}
+
 deploy() {
     validate_helm_options
     validate_image_policy_values
@@ -953,6 +971,7 @@ deploy() {
     build_substrate_options
     build_platform_options
     resolve_platform_contract
+    check_bucket_names
     if [[ "$MOCK_TAILNET" == true ]]; then
         # A template can depend on whether the release is installed or upgraded.
         check_mock_render --is-upgrade > /dev/null

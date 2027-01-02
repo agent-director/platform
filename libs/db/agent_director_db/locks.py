@@ -278,25 +278,6 @@ def release_migration_shared_lock(conn: Connection) -> None:
     )
 
 
-def acquire_restore_check_lock(
-    conn: Connection,
-    *,
-    timeout_s: float,
-    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
-    deadline: float | None = None,
-) -> None:
-    """Take the session-level restore-check lock on the scratch database."""
-    _poll_for_lock(
-        conn,
-        "SELECT pg_try_advisory_lock(:key)",
-        timeout_s=timeout_s,
-        poll_interval_s=poll_interval_s,
-        deadline=deadline,
-        key=RESTORE_CHECK_LOCK_KEY,
-        label="restore-check lock",
-    )
-
-
 def _poll_for_lock(
     conn: Connection,
     statement: str,

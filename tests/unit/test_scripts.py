@@ -210,6 +210,14 @@ for line in sys.stdin:
         printf '%s\n' 'apiVersion: apiextensions.k8s.io/v1'
         ;;
       get)
+        if [[ "$2" == values ]]; then
+          if [[ -f "$FAKE_ROOT/installed-values.json" ]]; then
+            cat "$FAKE_ROOT/installed-values.json"
+            exit 0
+          fi
+          echo "Error: release: not found" >&2
+          exit 1
+        fi
         [[ "$2" == manifest ]] || exit 93
         revision=
         args=("$@")
@@ -676,7 +684,11 @@ class ScriptHarness:
                                         {
                                             "name": "BUCKET",
                                             "value": "substrate-snapshots",
-                                        }
+                                        },
+                                        {
+                                            "name": "DB_BACKUP_BUCKET",
+                                            "value": "platform-db-backups",
+                                        },
                                     ],
                                 }
                             ]
@@ -2316,6 +2328,10 @@ def normal_deploy_commands() -> list[str]:
             (
                 "kubectl get endpointslice --namespace default"
                 " --selector kubernetes.io/service-name=kubernetes -o json"
+            ),
+            (
+                "helm get values release-unit --namespace platform-unit --all -o json"
+                + kube
             ),
             (
                 "helm get manifest release-unit --namespace platform-unit"
@@ -4883,3 +4899,46 @@ def test_generated_substrate_storage_wins_over_overrides(
     assert result.returncode == 0, result.stderr
     (command,) = substrate_upgrades(harness)
     assert command.index(str(override)) < command.index("/substrate-values.")
+
+
+@pytest.mark.parametrize(
+    ("setting", "proposed"),
+    [
+        ("snapshotBucket", "substrate-snapshots"),
+        ("dbBackupBucket", "platform-db-backups"),
+    ],
+)
+def test_bucket_change_refused_before_migrations(
+    harness: ScriptHarness, setting: str, proposed: str
+) -> None:
+    buckets = {
+        "snapshotBucket": "substrate-snapshots",
+        "dbBackupBucket": "platform-db-backups",
+    }
+    buckets[setting] = "old-bucket"
+    (harness.root / "installed-values.json").write_text(json.dumps({"rustfs": buckets}))
+    result = harness.run("deploy.sh", "deploy")
+    assert cluster_changes(harness) == []
+    assert result.returncode != 0
+    assert "old-bucket" in result.stderr and proposed in result.stderr
+    assert "charts/platform/README.md" in result.stderr
+
+
+def test_deploy_allows_unchanged_buckets_and_refuses_unknown_values(
+    harness: ScriptHarness,
+) -> None:
+    installed = harness.root / "installed-values.json"
+    installed.write_text("{}")
+    assert harness.run("deploy.sh", "deploy").returncode != 0
+    assert cluster_changes(harness) == []
+    installed.write_text(
+        json.dumps(
+            {
+                "rustfs": {
+                    "snapshotBucket": "substrate-snapshots",
+                    "dbBackupBucket": "platform-db-backups",
+                }
+            }
+        )
+    )
+    assert harness.run("deploy.sh", "deploy").returncode == 0

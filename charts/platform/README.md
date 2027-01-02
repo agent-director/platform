@@ -358,6 +358,14 @@ RustFS serves TLS only (`RUSTFS_TLS_PATH=/opt/tls`; probes use `scheme: HTTPS`; 
 
 `charts/agent-substrate` takes the CA from `rustfs.trustConfigMap` and `rustfs.trustKey`. `deploy.sh` waits for the platform's trust ConfigMap to be populated, copies it into the substrate namespace and passes both values. When RustFS moves to TLS, substrate snapshots fail until the substrate release follows, because its endpoint changes to `https://`. `deploy.sh` upgrades the substrate release even when the platform upgrade fails after that point. Operators who upgrade the platform release without `deploy.sh` should expect snapshot failures for as long as the platform release's wait takes, and must upgrade the substrate release afterwards.
 
+### Moving buckets
+
+`deploy.sh` refuses changes to either installed bucket name before upgrading. A rename would leave the old bucket's expiry in place, and pending migrations need a working backup destination before the post-upgrade hook runs. For a planned move, use a maintenance window.
+
+1. Pause writers. Remove lifecycle rules from the old buckets and verify that no expiry remains.
+2. Create the new buckets without expiry. Copy and verify snapshots and dumps, preserving keys and saved digests. Keep the originals until recovery is verified.
+3. Grant the backup writer access to the new `migration-backups/` prefix before starting any migration. Manually upgrade the platform release with the new names and update the substrate snapshot location. Verify the hook, writer and snapshot access before resuming writes. Use the same names on subsequent deploys.
+
 ### Rotating the RustFS root key or certificate
 
 RustFS reads both only at start. The `checksum/secrets` annotation on its Deployment covers the two Secrets, so an upgrade that generates new values restarts RustFS, and an unchanged upgrade does not. The first upgrade to a chart version with this annotation restarts it once.
