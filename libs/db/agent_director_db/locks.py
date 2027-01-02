@@ -81,6 +81,10 @@ class DatabaseUnavailable(LockTimeout):
     """
 
 
+def retryable_sqlstate(state: str) -> bool:
+    return state in _LOCK_STATES or state[:2] in _TRANSIENT_CLASSES
+
+
 def transient_error(error: DBAPIError, action: str) -> LockTimeout | None:
     """The retryable error that ``error`` stands for, or ``None`` when it is not one.
 
@@ -98,7 +102,7 @@ def transient_error(error: DBAPIError, action: str) -> LockTimeout | None:
             "a lock timed out or a deadlock was detected, and the open transaction "
             f"was rolled back; retry the {action}"
         )
-    if isinstance(state, str) and state[:2] in _TRANSIENT_CLASSES:
+    if isinstance(state, str) and retryable_sqlstate(state):
         return DatabaseUnavailable(
             "the database was unavailable or interrupted the work (SQLSTATE class "
             f"{state[:2]}); retry the {action}"
@@ -275,25 +279,6 @@ def release_migration_shared_lock(conn: Connection) -> None:
     """Release the shared session lock that ``conn`` took."""
     conn.execute(
         text("SELECT pg_advisory_unlock_shared(:key)"), {"key": MIGRATION_LOCK_KEY}
-    )
-
-
-def acquire_restore_check_lock(
-    conn: Connection,
-    *,
-    timeout_s: float,
-    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
-    deadline: float | None = None,
-) -> None:
-    """Take the session-level restore-check lock on the scratch database."""
-    _poll_for_lock(
-        conn,
-        "SELECT pg_try_advisory_lock(:key)",
-        timeout_s=timeout_s,
-        poll_interval_s=poll_interval_s,
-        deadline=deadline,
-        key=RESTORE_CHECK_LOCK_KEY,
-        label="restore-check lock",
     )
 
 

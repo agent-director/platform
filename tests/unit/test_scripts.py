@@ -210,6 +210,16 @@ for line in sys.stdin:
         printf '%s\n' 'apiVersion: apiextensions.k8s.io/v1'
         ;;
       get)
+        if [[ "$2" == values ]]; then
+          if [[ "${HELM_DEBUG:-}" == true ]]; then echo "diagnostic on stderr" >&2; fi
+          if [[ "${FAIL_STAGE:-}" == installed-values ]]; then echo "release access denied" >&2; exit 1; fi
+          if [[ -f "$FAKE_ROOT/installed-values.json" ]]; then
+            cat "$FAKE_ROOT/installed-values.json"
+            exit 0
+          fi
+          echo "Error: release: not found" >&2
+          exit 1
+        fi
         [[ "$2" == manifest ]] || exit 93
         revision=
         args=("$@")
@@ -253,8 +263,8 @@ for line in sys.stdin:
         fi
         if [[ -n "${FAKE_SUBSTRATE_VALUES_CAPTURE:-}" && " $* " == *' charts/agent-substrate '* ]]; then
           args=("$@")
-          for ((i=0; i<${#args[@]}; i++)); do
-            if [[ "${args[$i]}" == -f && $((i + 1)) -lt ${#args[@]} ]]; then
+          for ((i=${#args[@]}-2; i>=0; i--)); do
+            if [[ "${args[$i]}" == -f ]]; then
               cp "${args[$((i + 1))]}" "$FAKE_SUBSTRATE_VALUES_CAPTURE"
               break
             fi
@@ -676,7 +686,11 @@ class ScriptHarness:
                                         {
                                             "name": "BUCKET",
                                             "value": "substrate-snapshots",
-                                        }
+                                        },
+                                        {
+                                            "name": "DB_BACKUP_BUCKET",
+                                            "value": "platform-db-backups",
+                                        },
                                     ],
                                 }
                             ]
@@ -1273,7 +1287,7 @@ def test_migration_logs_are_printed_when_the_platform_wait_fails(
 
 
 BACKUP_LINE = (
-    "backup s3://db-backups/vikunja/unit.dump.age"
+    "backup s3://db-backups/migration-backups/vikunja/unit.dump.age"
     f" sha256(cipher)={'a' * 64} sha256(plain)={'b' * 64}"
 )
 KEEP_BACKUP_LINE = "Keep this line off the cluster"
@@ -1285,7 +1299,7 @@ def test_a_backup_of_the_task_tracker_is_printed_after_the_rollout(
     harness.env["FAKE_PREPARE_LOG"] = (
         "INFO vikunja schema state: status=BEHIND\n"
         f"{BACKUP_LINE}\n"
-        "INFO backup stored key=vikunja/unit.dump.age\n"
+        "INFO backup stored key=migration-backups/vikunja/unit.dump.age\n"
     )
     result = harness.run("deploy.sh", "deploy")
     assert result.returncode == 0, result.stderr
@@ -2318,6 +2332,10 @@ def normal_deploy_commands() -> list[str]:
                 " --selector kubernetes.io/service-name=kubernetes -o json"
             ),
             (
+                "helm get values release-unit --namespace platform-unit --all -o json"
+                + kube
+            ),
+            (
                 "helm get manifest release-unit --namespace platform-unit"
                 " --kube-context kind-owned-unit"
                 " --kubeconfig ROOT/.cache/clusters/owned-unit/kubeconfig"
@@ -2426,8 +2444,8 @@ def normal_deploy_commands() -> list[str]:
             *["kubectl apply --namespace substrate-unit -f -"] * 4,
             (
                 "helm upgrade --install substrate-release-unit charts/agent-substrate"
-                f" -f ROOT/.cache/deploy/substrate-values.TEMP {substrate}"
-                f" --set ateapi.service.port=50051 --wait {cluster}"
+                f" -f - {substrate} --set ateapi.service.port=50051"
+                f" -f ROOT/.cache/deploy/substrate-values.TEMP --wait {cluster}"
             ),
             *(
                 command
@@ -4867,3 +4885,73 @@ def test_deploy_token_rule_signal_during_upgrade_and_catchup_prints_last_line(
     )
     assert rc2 == 143
     assert _last_stderr_line(stderr2) == REMEMBERED_TOKEN_RULE_LINE
+
+
+def test_generated_substrate_storage_wins_over_overrides(
+    substrate_chart_harness: ScriptHarness,
+) -> None:
+    harness = substrate_chart_harness
+    override = harness.root / "conflicting-values.yaml"
+    override.write_text(
+        "database: {user: other, name: other}\n"
+        "ateapi: {snapshotLocation: 's3://platform-db-backups'}\n"
+    )
+    harness.env["SUBSTRATE_VALUES"] = str(override)
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0, result.stderr
+    (command,) = substrate_upgrades(harness)
+    assert command.index(str(override)) < command.index("/substrate-values.")
+
+
+@pytest.mark.parametrize(
+    ("setting", "proposed"),
+    [
+        ("snapshotBucket", "substrate-snapshots"),
+        ("dbBackupBucket", "platform-db-backups"),
+    ],
+)
+def test_bucket_change_refused_before_migrations(
+    harness: ScriptHarness, setting: str, proposed: str
+) -> None:
+    buckets = {
+        "snapshotBucket": "substrate-snapshots",
+        "dbBackupBucket": "platform-db-backups",
+    }
+    buckets[setting] = "old-bucket"
+    (harness.root / "installed-values.json").write_text(json.dumps({"rustfs": buckets}))
+    result = harness.run("deploy.sh", "deploy")
+    assert cluster_changes(harness) == []
+    assert result.returncode != 0
+    assert "old-bucket" in result.stderr and proposed in result.stderr
+    assert "charts/platform/README.md" in result.stderr
+
+
+def test_deploy_allows_unchanged_buckets_and_refuses_unknown_values(
+    harness: ScriptHarness,
+) -> None:
+    installed = harness.root / "installed-values.json"
+    harness.env["HELM_DEBUG"] = "true"
+    installed.write_text("{}")
+    assert harness.run("deploy.sh", "deploy").returncode != 0
+    assert cluster_changes(harness) == []
+    installed.write_text(
+        json.dumps(
+            {
+                "rustfs": {
+                    "snapshotBucket": "substrate-snapshots",
+                    "dbBackupBucket": "platform-db-backups",
+                }
+            }
+        )
+    )
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode == 0
+    assert "diagnostic on stderr" not in result.stderr
+
+
+def test_failed_bucket_lookup_shows_helm_diagnostic(harness: ScriptHarness) -> None:
+    harness.env["FAIL_STAGE"] = "installed-values"
+    result = harness.run("deploy.sh", "deploy")
+    assert result.returncode != 0
+    assert "release access denied" in result.stderr
+    assert cluster_changes(harness) == []

@@ -380,7 +380,7 @@ The sequence is fixed:
 3. `pg_dump --format=custom --schema=public --compress=zstd:3` (the file is `0600`), so Spilo's helper schemas never enter the dump. A test fails if any non-extension `platform` object exists outside `public` or any large object exists. The dump is snapshot-consistent and runs while the advisory lock is held and the API is stopped by `Recreate`.
 4. `pg_restore --list` must exit 0 and list `public.alembic_version`; nothing that fails is ever encrypted or uploaded.
 5. Encrypt with age, then unlink the plaintext at once. Plaintext exists on node disk only briefly.
-6. Upload with a single `PutObject` of the open file (up to three attempts, all inside the budget): `ChecksumSHA256` and `Content-MD5` come from the same read pass, and success requires the server to echo the SHA-256 we sent. A bare 2xx is never trusted. Every backup uses a fresh key, `<database>/<from>_to_<to>/<UTC timestamp>-<cipher sha256[:12]>.dump.age`.
+6. Upload with a single `PutObject` of the open file (up to three attempts, all inside the budget): `ChecksumSHA256` and `Content-MD5` come from the same read pass, and success requires the server to echo the SHA-256 we sent. A bare 2xx is never trusted. Every backup uses a fresh key, `migration-backups/<database>/<from>_to_<to>/<UTC timestamp>-<cipher sha256[:12]>.dump.age`.
 7. Print the receipt line (stdout and termination message) and write `receipt.json` (`0600`: revisions, key, digests, time) directly in the scratch directory, outside the `backup-<id>` directories that the stale cleanup removes. The scratch `emptyDir` survives container restarts and ends with the pod.
 8. Remove the per-run directory, whatever happened.
 
@@ -388,7 +388,7 @@ The sequence is fixed:
 
 **Receipt reuse.** A migration that keeps failing restarts the container, and each start would otherwise upload a new dump. With `DB_BACKUP_REUSE_POD_RECEIPT=1` (set by the chart on `db-migrate` and `vikunja-prepare` only) a restart in the same pod finds `receipt.json` for the same target revision, skips the dump and migrates against the dump that was already taken, which is also the right restore point after a partial apply. A new pod has an empty scratch volume and takes a new dump, so a stuck migration uploads one object per pod. A receipt whose key names another database is not reused, and `run_backup_selftest` always takes a new dump.
 
-**Reuse by another database.** `PgDumpBackup` and `build_hook` accept a keyword-only `version_table` argument (default `"alembic_version"`), which must be 1 to 63 lowercase ASCII letters or underscores (`[a-z_]+`); any other value raises `ValueError`. `verify_archive` checks `pg_restore --list` for `TABLE public <version_table>` and names `public.<version_table>` in `BackupVerificationError` if it is missing. Backup object keys already use `PGDATABASE` as their prefix (`<database>/<from>_to_<to>/...`). `director-db vikunja prepare` passes `version_table="migration"`. A database that shares the platform runtime and probe grant model must also re-assert grants with `helpers.baseline_grant_statements(owner, runtime_roles, probe, *, alembic_version_exists)`.
+**Reuse by another database.** `PgDumpBackup` and `build_hook` accept a keyword-only `version_table` argument (default `"alembic_version"`), which must be 1 to 63 lowercase ASCII letters or underscores (`[a-z_]+`); any other value raises `ValueError`. `verify_archive` checks `pg_restore --list` for `TABLE public <version_table>` and names `public.<version_table>` in `BackupVerificationError` if it is missing. Backup keys include `PGDATABASE` under the migration prefix (`migration-backups/<database>/<from>_to_<to>/...`). `director-db vikunja prepare` passes `version_table="migration"`. A database that shares the platform runtime and probe grant model must also re-assert grants with `helpers.baseline_grant_statements(owner, runtime_roles, probe, *, alembic_version_exists)`.
 
 ### Keys
 
@@ -521,23 +521,36 @@ Other exit codes are those of "Migrations and the `director-db` CLI". An error t
 
 ### Restore check
 
+As a database administrator, connect to `postgres` and create the scratch database for a dedicated, unprivileged login. Use `template0` because the default Spilo template adds extensions that the empty-database check refuses. For example, with an existing login named `restore_check`, run
+
+```sql
+CREATE DATABASE restore_check_new OWNER restore_check TEMPLATE template0;
+REVOKE CONNECT ON DATABASE restore_check_new FROM PUBLIC;
+```
+
+To move an existing check, pause it, choose an unused `restore_check_*` name and run the same steps. Set `PGDATABASE` to the new name and keep `PGUSER` set to its owner. Verify a fresh backup there before resuming scheduled checks. Leave the old database intact for inspection. Even a previous success comment causes refusal, and clearing it cannot establish that the database is safe.
+
 ```sh
 director-db backup check --work DIR [--max-bytes BYTES] [--lock-timeout SECONDS] [--timeout SECONDS]
 ```
 
-`director-db backup check` restores the plain dumps that `backup seal --keep-plain` left in `--work` into a dedicated scratch database (`restore_check`) one database after the other, compares every table and sequence against `facts.json` (`digests.compare`), empties the scratch database again, and deletes the plain files.
+`director-db backup check` restores the plain dumps that `backup seal --keep-plain` left in `--work` into a dedicated scratch database (`restore_check`) one database after the other, compares every table and sequence against `facts.json` (`digests.compare`), rolls back the transaction, and deletes the plain files.
 
 | Setting | Meaning |
 |---|---|
-| `PG*` | Server, TLS settings, scratch database (`restore_check` or `restore_check_<suffix>`) and its non-superuser owner role (`restore_check` or `restore_check_<suffix>`). Any live database name, live role, superuser/privileged role, or database carrying an `agent-director v1` mark is refused before any DDL runs |
+| `PG*` | Server, TLS settings, scratch database (`restore_check` or `restore_check_<suffix>`) and its non-superuser owner role (`restore_check` or `restore_check_<suffix>`). Any live database name, live role, superuser/privileged role, or database carrying a comment is refused before any DDL runs |
 | `--work DIR` | Private folder written by `backup dump` and kept by `backup seal --keep-plain`. Plain files are deleted on success, non-retryable error and signal interruption, and kept on retryable exit `75` failures |
-| `--max-bytes BYTES` | Default `2147483648` (2 GiB). Refuses a database or dump above this size so the scratch copy does not fill the shared database volume |
+| `--max-bytes BYTES` | Default `2147483648` (2 GiB). Refuses a database or dump above this size as a preflight limit. Allow additional space for indexes, catalog growth and WAL |
 | `--lock-timeout SECONDS` | Default `300`. How long to wait on the scratch database's session advisory lock (`RESTORE_CHECK_LOCK_KEY`); exits `75` on expiry |
 | `--timeout SECONDS` | Default `1200`. One time budget for restoring and hashing every database in the set; exits `1` on expiry |
 
-Before loading, the check revokes `PUBLIC` access on the scratch database (`REVOKE ALL ON DATABASE ... FROM PUBLIC`) and empties it with `DROP OWNED BY <scratch_role> CASCADE`, so leftovers from an earlier killed run do not disturb the next check. Each archive is loaded through `restore_load.load(..., privileges=False)` (`pg_restore --no-owner --no-privileges --exit-on-error` with the shared archive filter, never `--create`, `--clean` or `--role`), then hashed with `digests.snapshot_digests` and compared with `facts.json`. Size violations exit `1` before connecting to the scratch database (after deleting the plain files); differences and damaged or truncated archives exit `1` after emptying the scratch database and deleting the plain files. Retryable lock timeouts and transient database errors exit `75` and keep the plain files so the check can be retried.
+Install matching `psql` and `pg_restore` clients. A single `psql` session checks the database owner and refuses any user object in any schema, including large objects, before loading data. It streams filtered `pg_restore --no-owner --no-privileges` output into one repeatable-read transaction. Each dump gets a savepoint. The check compares its tables and sequences in that transaction and rolls back to the savepoint before the next dump. At the end it rolls back the transaction. Disconnecting also aborts the transaction. Other sessions retain access throughout.
 
-On success, the check records its result in the scratch database's comment (`COMMENT ON DATABASE <scratch> IS 'agent-director restore-check v1 status=ok checked_at=<UTC> taken_at=<UTC> databases=<names>'`, readable cluster-wide from `pg_shdescription` without connecting to `restore_check`) and appends the same summary line to `/dev/termination-log`.
+Use only trusted archives from `backup dump`. Its `--schema=public` dumps exclude large objects, and the filter skips extension creation. Archives containing large objects are refused because their SQL includes a commit. Sequence changes apply only to sequences created by the load. Budget disk space for the largest restored database plus WAL and catalog overhead. PostgreSQL holds locks on restored objects until each savepoint rolls back, so a large schema can exhaust the server's lock table.
+
+After acquiring the advisory lock, the restore budget starts. Before loading any archive, the check compares each dump's size and SHA-256 with `plain_bytes` and `plain_sha256` in `facts.json`. Older facts without those fields are refused. Run `backup dump` and `backup seal --keep-plain` again to produce a verifiable set.
+
+Size violations, missing measurements, differences and damaged archives exit `1` and remove the plain files. Lock waits that time out, lost connections and resource failures exit `75` and keep the plain files. For SQLSTATE `53200`, check shared memory and `max_locks_per_transaction` before retrying. After rollback and successful removal of plain files, the check appends a summary to `/dev/termination-log`.
 
 ### Off-site copies
 
@@ -1076,7 +1089,7 @@ Only rows in `public.migration` whose `id` is exactly 14 digits count toward `db
 - **`UNMANAGED`**: `public.migration` does not exist and `public` holds non-extension objects. Refused with `UnmanagedSchemaError` (exit `1`), naming the objects, so Vikunja cannot initialize over unbacked-up data.
 - **`CURRENT`**: `db_head == expected_head` and `db_count == expected_count`. No backup is taken; the `ops` extra is not imported and no `DB_BACKUP_*` variable is read.
 - **`AHEAD`**: `db_head > expected_head`, or `db_head == expected_head` and `db_count > expected_count`. Refused with `VikunjaSchemaAheadError` (exit `1`) before any backup or write. The message states that the image is older than the database, that deploying the newer chart fixes it, and that going back requires the restore procedure in the chart README.
-- **`BEHIND`**: any other managed state (including an older head with a higher count, or an empty `public.migration` table). Calls `backup.build_hook` lazily with `version_table="migration"`, so the dump is verified to contain `public.migration` in its table of contents and uploaded under `<PGDATABASE>/<db_head or "none">_to_<expected_head>/<UTC timestamp>-<cipher sha256[:12]>.dump.age`. If the backup fails or expires, `prepare` exits `1` so migrations do not run.
+- **`BEHIND`**: any other managed state (including an older head with a higher count, or an empty `public.migration` table). Calls `backup.build_hook` lazily with `version_table="migration"`, so the dump is verified to contain `public.migration` in its table of contents and uploaded under `migration-backups/<PGDATABASE>/<db_head or "none">_to_<expected_head>/<UTC timestamp>-<cipher sha256[:12]>.dump.age`. If the backup fails or expires, `prepare` exits `1` so migrations do not run.
 
 **Interrupted-installation hint.** When the database is `BEHIND`, `public.migration` contains a `SCHEMA_INIT` row or no numbered migration at all (the table exists but is empty, which is what a pod replaced while `vikunja migrate` creates the schema leaves), and every other table in `public` is empty (Vikunja writes no row to them before its first migration), `prepare` logs a warning that the first installation was probably interrupted, that the database holds no data, and that recreating it is the fix. It logs the warning before it tries the dump, and the status stays `BEHIND`, so the dump is still attempted. It never repairs or deletes anything. On a first installation the dump cannot succeed, because the bucket and the backup writer come from a hook that runs only after the pod is ready (see the chart README, "Interrupted first installation").
 

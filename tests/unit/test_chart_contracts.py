@@ -3741,7 +3741,7 @@ BACKUP_POLICY = {
         {
             "Effect": "Allow",
             "Action": ["s3:PutObject"],
-            "Resource": ["arn:aws:s3:::platform-db-backups/*"],
+            "Resource": ["arn:aws:s3:::platform-db-backups/migration-backups/*"],
         }
     ],
 }
@@ -4631,6 +4631,65 @@ def bucket_init_job(documents: list[Manifest]) -> Manifest:
     ]["spec"]
 
 
+@pytest.mark.parametrize("migrator", [True, False])
+def test_snapshot_expiry_is_removed_even_on_bucket_swap(
+    chart_dir: str, migrator: bool
+) -> None:
+    documents = render(
+        Path(chart_dir),
+        {
+            "rustfs.snapshotBucket": "platform-db-backups",
+            "rustfs.dbBackupBucket": "substrate-snapshots",
+            "dbMigrator.enabled": migrator,
+            "workers.enabled": migrator,
+            "vikunja.enabled": migrator,
+        },
+    )
+    pod = bucket_init_job(documents)
+    steps = [step["args"] for step in pod.get("initContainers", [])]
+    assert steps[:2] == [
+        ["bucket", "create", "--ignore-existing", "rfs/platform-db-backups"],
+        ["bucket", "lifecycle", "rule", "remove", "--all", "rfs/platform-db-backups"],
+    ]
+    if not migrator:
+        assert len(steps) == 5
+        assert "put-bucket-lifecycle" not in pod["containers"][0]["args"][0]
+
+
+@pytest.mark.parametrize("readback", ["present", "denied", "absent"])
+def test_lifecycle_readback_requires_absence(chart_dir: str, readback: str) -> None:
+    pod = bucket_init_job(render(Path(chart_dir)))
+    verify = next(
+        step for step in pod["initContainers"] if step["name"] == "verify-expiry"
+    )
+    env = environment(verify)
+    fake_aws = """
+    aws() {
+        echo "$2 $3" >&2
+        case "$3:$READBACK" in
+            --bucket=platform-db-backups:present) return 0 ;;
+            --bucket=platform-db-backups:denied) echo "(AccessDenied)" >&2 ;;
+            *) echo "(NoSuchLifecycleConfiguration)" >&2 ;;
+        esac
+        return 1
+    }
+    """
+    result = subprocess.run(
+        [*verify["command"], fake_aws + verify["args"][0]],
+        env={
+            "BUCKET": env["BUCKET"],
+            "DB_BACKUP_BUCKET": env["DB_BACKUP_BUCKET"],
+            "READBACK": readback,
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert (result.returncode == 0) == (readback == "absent")
+    if readback != "absent":
+        assert env["DB_BACKUP_BUCKET"] in result.stderr and "retry" in result.stderr
+
+
 def test_backup_bucket_policy_lifecycle_and_rc_steps(chart_dir: str) -> None:
     documents = render(Path(chart_dir), {"dbMigrator.backupRetentionDays": 14})
     pod = bucket_init_job(documents)
@@ -4660,7 +4719,7 @@ def test_backup_bucket_policy_lifecycle_and_rc_steps(chart_dir: str) -> None:
             {
                 "ID": "expire-dumps",
                 "Status": "Enabled",
-                "Filter": {"Prefix": ""},
+                "Filter": {"Prefix": "migration-backups/"},
                 "Expiration": {"Days": 14},
                 "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1},
             }
@@ -4673,7 +4732,17 @@ def test_backup_bucket_policy_lifecycle_and_rc_steps(chart_dir: str) -> None:
     assert admin_image.startswith("docker.io/rustfs/rc:")
     assert "@sha256:" in admin_image
     steps = {step["name"]: step for step in pod["initContainers"]}
-    assert list(steps) == ["rc-user-add", "rc-policy-create", "rc-policy-attach"]
+    assert list(steps) == [
+        "rc-snapshot-create",
+        "rc-snapshot-clear-expiry",
+        "rc-backup-create",
+        "rc-backup-clear-expiry",
+        "verify-expiry",
+        "rc-user-add",
+        "rc-policy-create",
+        "rc-policy-attach",
+    ]
+    assert steps.pop("verify-expiry")["image"] == aws["image"]
     for step in steps.values():
         assert step["image"] == admin_image
         assert step["securityContext"]["readOnlyRootFilesystem"] is True
@@ -4752,6 +4821,11 @@ def test_rustfs_root_key_consumers_are_an_exhaustive_allowlist(chart_dir: str) -
     assert rustfs_root_consumers(platform) == {
         (workload("rustfs"), "rustfs"),
         (f"{FULLNAME}-rustfs-bucket-init", "create-bucket"),
+        (f"{FULLNAME}-rustfs-bucket-init", "rc-snapshot-create"),
+        (f"{FULLNAME}-rustfs-bucket-init", "rc-snapshot-clear-expiry"),
+        (f"{FULLNAME}-rustfs-bucket-init", "rc-backup-create"),
+        (f"{FULLNAME}-rustfs-bucket-init", "rc-backup-clear-expiry"),
+        (f"{FULLNAME}-rustfs-bucket-init", "verify-expiry"),
         (f"{FULLNAME}-rustfs-bucket-init", "rc-user-add"),
         (f"{FULLNAME}-rustfs-bucket-init", "rc-policy-create"),
         (f"{FULLNAME}-rustfs-bucket-init", "rc-policy-attach"),
@@ -6330,6 +6404,20 @@ def test_vikunja_objects_are_absent_when_it_is_disabled_but_its_database_stays(
 
 
 @pytest.mark.parametrize(
+    "field",
+    ["appUser", "workerUser", "probeUser", "substrateUser", "substrateDatabase"],
+)
+@pytest.mark.parametrize(
+    "name", ["restore_check", "restore_check_live", "restore_checker"]
+)
+def test_restore_check_prefix_is_reserved(
+    chart_dir: str, field: str, name: str
+) -> None:
+    error = render_error(Path(chart_dir), {f"database.{field}": name})
+    assert SCHEMA_ERROR in error and f"database/{field}" in error
+
+
+@pytest.mark.parametrize(
     "key", ["database.substrateUser", "database.substrateDatabase"]
 )
 def test_the_vikunja_names_stay_reserved_when_it_is_disabled(
@@ -7005,3 +7093,40 @@ def test_unified_api_public_origin_and_absent_allowed_origins(chart_dir: str) ->
         {"caddyTailscale.enabled": True, "caddyTailscale.tailnet": ""},
     )
     assert "caddyTailscale.tailnet is required" in error
+
+
+@pytest.mark.parametrize("field", ["user", "name"])
+@pytest.mark.parametrize("value", ["restore_check", "restore_check_live"])
+def test_substrate_reserves_scratch_names(
+    chart_dir: str, field: str, value: str
+) -> None:
+    error = render_error(chart_path(chart_dir, SUBSTRATE), {f"database.{field}": value})
+    assert f"database/{field}" in error
+
+
+def test_lifecycle_excludes_future_snapshot_keys(chart_dir: str) -> None:
+    pod = bucket_init_job(render(Path(chart_dir)))
+    config = environment(pod["containers"][0])["DB_BACKUP_LIFECYCLE"]
+    (rule,) = json.loads(config)["Rules"]
+    assert not "snapshots/new".startswith(rule["Filter"]["Prefix"])
+    assert rule["Filter"]["Prefix"] == "migration-backups/"
+
+
+def test_expiry_cleared_and_verified_before_writer_provisioning(chart_dir: str) -> None:
+    steps = bucket_init_job(render(Path(chart_dir)))["initContainers"]
+    args = [step["args"] for step in steps]
+    clear = args.index(
+        ["bucket", "lifecycle", "rule", "remove", "--all", "rfs/platform-db-backups"]
+    )
+    verify = next(
+        i
+        for i, step in enumerate(steps)
+        if "get-bucket-lifecycle-configuration" in step["args"][0]
+    )
+    provision = next(i for i, step in enumerate(steps) if step["name"] == "rc-user-add")
+    assert clear < verify < provision
+
+
+def test_legacy_objects_do_not_block_prefix_expiry(chart_dir: str) -> None:
+    pod = bucket_init_job(render(Path(chart_dir)))
+    assert "list-objects" not in json.dumps(pod)

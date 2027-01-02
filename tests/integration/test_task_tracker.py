@@ -725,7 +725,7 @@ def test_a_pending_migration_is_backed_up_and_a_downgrade_is_refused(
         ),
         timeout=240,
     )
-    stored = re.search(r"backup stored key=(vikunja/\S+)", output)
+    stored = re.search(r"backup stored key=(migration-backups/vikunja/\S+)", output)
     assert stored is not None, output
     bucket = required_value(integration_env.lifecycle, "dbBackupBucket")
     # The line that deploy.sh shows to the operator.

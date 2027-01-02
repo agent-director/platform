@@ -35,7 +35,7 @@ _FROZEN_MARGIN_S = 60.0
 
 _logger = logging.getLogger("agent_director_db.digests")
 
-_RELATIONS: Final = sql.SQL(
+RELATIONS: Final = sql.SQL(
     """
     SELECT c.relname
     FROM pg_catalog.pg_class AS c
@@ -56,7 +56,7 @@ _CLIENT_CHECKS: Final = {
 
 # Everything that changes the text of a row, so that the client, the server's
 # configuration and the role's settings have no influence on a digest.
-_TEXT_SETTINGS: Final = {
+TEXT_SETTINGS: Final = {
     "TimeZone": "UTC",
     "DateStyle": "ISO, YMD",
     "IntervalStyle": "postgres",
@@ -118,7 +118,7 @@ def run_sql(
 
 
 def _relations(connection: Connection, kind: str) -> list[str]:
-    rows = _run(connection, _RELATIONS.format(kind=sql.Literal(kind))).all()
+    rows = _run(connection, RELATIONS.format(kind=sql.Literal(kind))).all()
     return [row[0] for row in rows]
 
 
@@ -150,26 +150,28 @@ def _lock_tables(connection: Connection, names: list[str]) -> None:
     _run(connection, sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE").format(targets))
 
 
-def _table_digest(connection: Connection, name: str) -> TableDigest:
+def table_digest_query(name: str) -> sql.Composed:
     # "t.*" is always the whole row; a plain "t" would be a column of that name.
-    row = _run(
-        connection,
-        sql.SQL(
-            "SELECT count(*), "
-            "coalesce(sum(hashtextextended((t.*)::text, 0)), 0)::text "
-            "FROM ONLY {} AS t"
-        ).format(sql.Identifier("public", name)),
-    ).one()
+    return sql.SQL(
+        "SELECT count(*) AS rows, "
+        "coalesce(sum(hashtextextended((t.*)::text, 0)), 0)::text AS digest "
+        "FROM ONLY {} AS t"
+    ).format(sql.Identifier("public", name))
+
+
+def sequence_state_query(name: str) -> sql.Composed:
+    return sql.SQL("SELECT last_value, is_called FROM {}").format(
+        sql.Identifier("public", name)
+    )
+
+
+def _table_digest(connection: Connection, name: str) -> TableDigest:
+    row = _run(connection, table_digest_query(name)).one()
     return TableDigest(rows=row[0], digest=row[1])
 
 
 def _sequence_state(connection: Connection, name: str) -> SequenceState:
-    row = _run(
-        connection,
-        sql.SQL("SELECT last_value, is_called FROM {}").format(
-            sql.Identifier("public", name)
-        ),
-    ).one()
+    row = _run(connection, sequence_state_query(name)).one()
     return SequenceState(last_value=row[0], is_called=row[1])
 
 
@@ -235,7 +237,7 @@ def _attempt(
         if during is not None:
             _limit_statement(connection, remaining("the dump"))
             during(snapshot)
-        for name, value in _TEXT_SETTINGS.items():
+        for name, value in TEXT_SETTINGS.items():
             _set_local(connection, name, value)
         digests: dict[str, TableDigest] = {}
         for table in tables:
